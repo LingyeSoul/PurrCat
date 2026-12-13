@@ -13,9 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -69,10 +66,10 @@ fun AgentSetupScreen(app: GaliaisApplication) {
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("选择你的 Agent", style = MaterialTheme.typography.headlineSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+                    Text("选择你的 Agent", style = SolTheme.typography.headlineSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
                     Text(
                         "先确认下载来源，再按需安装。所有 Agent 均在此页或设置中下载安装。",
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = SolTheme.typography.bodyMedium,
                         color = G.inkMuted,
                     )
                 }
@@ -82,12 +79,12 @@ fun AgentSetupScreen(app: GaliaisApplication) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 if (runtime.ready) "本地运行环境已就绪" else "正在准备本地运行环境",
-                                style = MaterialTheme.typography.titleSmall,
+                                style = SolTheme.typography.titleSmall,
                                 color = G.ink,
                             )
                             Text(
                                 if (runtime.ready) "可以安装 Agent；国内网络建议使用镜像并确认代理。" else "环境准备完成后即可安装；也可以先配置网络并稍后设置。",
-                                style = MaterialTheme.typography.bodySmall,
+                                style = SolTheme.typography.bodySmall,
                                 color = G.inkMuted,
                             )
                         }
@@ -132,11 +129,11 @@ fun AgentSetupScreen(app: GaliaisApplication) {
 
                 Text(
                     "OMP 需要先安装 Bun 运行时，再安装 OMP npm 包；首次安装下载与解包时间较长。",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
                 error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger)
+                    Text(it, style = SolTheme.typography.bodySmall, color = G.danger)
                 }
                 Spacer(Modifier.height(8.dp))
             }
@@ -150,7 +147,7 @@ fun AgentSetupScreen(app: GaliaisApplication) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (installing) {
-                    Text("安装进行中，完成后即可进入 Solbraid。", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                    Text("安装进行中，完成后即可进入 Solbraid。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                 }
                 PrimaryPillButton("完成，进入 Solbraid", onClick = ::finish, enabled = !installing, modifier = Modifier.fillMaxWidth())
                 SecondaryPillButton("稍后设置", onClick = ::finish, enabled = !installing, modifier = Modifier.fillMaxWidth())
@@ -191,10 +188,10 @@ private fun AgentSetupCard(
             AgentAppIcon(engine = agent.engineKind, size = 38.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(agent.name, style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+                    Text(agent.name, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
                     TagPill(agent.vendor, fg = G.inkMuted, bg = G.surfaceSubtle)
                 }
-                Text(sizeLabel, style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                Text(sizeLabel, style = SolTheme.typography.labelSmall, color = G.inkMuted)
             }
             when {
                 installing -> TagPill("安装中…", fg = G.warning, bg = G.warningTint)
@@ -212,12 +209,12 @@ private fun AgentSetupCard(
             if (runtimeReady) {
                 CliUpdateControls(app = app, agentId = agent.id, showCheck = true, showVersionLine = true)
             } else {
-                Text("启动运行环境后可检查并安装", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text("启动运行环境后可检查并安装", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
         }
         status?.installError?.takeIf { it.isNotBlank() }?.let {
             Spacer(Modifier.height(6.dp))
-            Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger)
+            Text(it, style = SolTheme.typography.bodySmall, color = G.danger)
         }
     }
 }

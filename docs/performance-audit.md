@@ -52,16 +52,42 @@ mechanically converted into nested lazy lists.
 - progressive history publication, ordering, overlapping pages, version numbering,
   retry after failure/cancellation, cursor cycles, and equal-hash source strings.
 
-The completed Android unit suite contains 139 passing tests. The latest stress
+The original responsiveness audit passed 139 Android unit tests. Its stress
 run reported 5 ms for grouping 1500 files, 151 ms for uncached statistics over
 600,000 lines, 1 ms for cached statistics, 34 ms for indexing a 100,000-line
 patch, and 61 ms for indexing the mixed large-text sample. These are worker
 computation timings, not UI frame measurements.
 
-Run `:app:testDebugUnitTest :app:assembleRelease` with the project's local SDK,
-ABI, and signing options. Release packaging also verifies bundled runtime and
-native files. Timings printed by the tests are diagnostic; correctness assertions
-and generous timeouts avoid tying tests to one phone's CPU speed.
+## APK build times
+
+Local ARM64 measurements on 2026-12-12 used one ABI, a 4 GiB Gradle heap,
+three workers and downloaded dependencies. The timer covers the build script
+through signing, package verification and SHA-256 calculation. Both variants
+passed the same 929 unit tests. Unchanged tasks may reuse verified outputs.
+
+| Build | Change | Elapsed |
+| --- | --- | ---: |
+| Fast Debug | Fresh checkout, fresh JVM, all 56 tasks forced to run | 428.4 s |
+| Fast Debug | One Kotlin UI string per run, build script | 49.0 s and 46.8 s |
+| Fast Debug | One Kotlin UI string, local build API | 102.3 s |
+| Fast Debug | Build configuration, settings, UI and scripts | 92.4 s |
+| Fast Debug | No changes | 1.7 s |
+| Standard Debug | R8 reran with compiled Kotlin available | 164.2 s |
+| Release | Runtime script only | 31.3 s |
+| Release | No changes | 3.2 s |
+| Release | Full Kotlin compilation and R8 | 424.8 s |
+
+All runs above kept the offline tools compressed. Standard Debug and Release
+produced 520 MiB APKs. Fast Debug produced a 553 MiB APK. The 60-second
+target was reached in some incremental runs and missed in others.
+
+To repeat the test, warm up [Fast Debug](building.md#快速构建),
+edit a visible string in a Kotlin source file and rebuild with the same flags.
+Check that Kotlin compilation, unit tests, packaging and verification ran.
+Record unchanged builds separately. Use the [Release command](building.md#正式签名与构建)
+to share one compilation between testing and packaging. For the full Release
+build, Kotlin took 181.5 s and R8 took 206.2 s. The independent fresh Debug
+run spent 281.1 s compiling Kotlin. Machine load varied between runs.
 
 ## Device checks
 
@@ -85,3 +111,40 @@ Device interaction status: reading the current app tree succeeded, but the
 subsequent diff-drawer click and tree requests returned a cancelled control
 request. The interactive checklist above has not been certified in this run.
 No screenshot or shell input workaround was used.
+
+## Optional Agents, project mounts and image previews
+
+These checks used the [isolated acceptance APK](device-testing.md#optional-agents-external-workspaces-and-tool-images)
+on an ARM64 Android 16 phone with PRoot. They cover the paths below. The earlier
+diff drawer and terminal checklist remains separate.
+
+| Priority | Risk | Verification |
+| --- | --- | --- |
+| P0 | A missing Agent or a disconnected channel takes down the workspace | A fresh install reported zero Agents. File, command, search and Git checks passed. Simulating a Claude disconnect left Codex and workspace commands available. Claude reconnected independently. |
+| P0 | Project access extends outside the selected directory or survives removal | A test directory and its sibling were isolated. DocumentsUI granted access to the test folder. An edit changed the original. Detaching removed the grant and guest access, and preserved the file. |
+| P1 | An install starts without consent or adds another Agent | Opening and cancelling all four confirmations left the installation empty. Separate downloads installed Codex 0.177.3, Antigravity 1.5.29, Pi 0.74.2 and Claude Code 2.1.346 in sequence. After each step the installer test checked the complete installed set. After restarting it matched all four command versions to the app records. |
+| P1 | A stale path shows the wrong image or exposes an internal file path | The test opened a full preview, zoomed, deleted the original, checked the missing-file message and retried after restoring it. Replacing the PNG at the same path and restoring its timestamp invalidated the thumbnail. |
+| P2 | Expanding a tool record repeatedly decodes the same image or lays out the entire list | The 250-record trace composed 21 rows at the sampling point. Repeated reads of the same small PNG reused the decoded bitmap. The three timing samples below still include slow frames. |
+
+The instrumented Debug target used ART speed compilation, a secondary display
+and a generated 1080 × 2376 PNG. The test paced the Compose clock during six
+collapse and expand cycles per run. FrameMetrics reports the window's total
+frame duration. The first thumbnail and reopen measurements include time in
+the instrumentation harness.
+
+| Run | First thumbnail | Median reopen | Frames | Median frame | P95 frame | Over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 168 ms | 117 ms | 368 | 6.54 ms | 14.92 ms | 0 |
+| 2 | 165 ms | 134 ms | 372 | 7.22 ms | 21.34 ms | 4 |
+| 3 | 165 ms | 148 ms | 372 | 7.23 ms | 23.68 ms | 0 |
+
+Two decodes may run concurrently. Local thumbnails for files up to 2 MiB
+share a 24 MiB bitmap cache with immutable message images. Each lookup opens
+the file and hashes its contents on a worker. Larger files use sampled decoding
+from a file descriptor. Full previews reopen the local source and sample images
+above 4096 pixels per side or 8 megapixels. The local file limit is 48 MiB.
+
+Two samples exceeded the 16.67 ms frame budget at P95. Check scrolling on a
+physical display with a production build before drawing frame rate conclusions.
+Root mode, removable media, cloud providers and authenticated model turns
+remain outside this device run.

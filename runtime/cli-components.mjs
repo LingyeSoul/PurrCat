@@ -42,6 +42,42 @@ function assertId(id) { if (!IDS.includes(id)) throw new Error("未知 CLI"); re
 function uninstalled(id) {
   return {id, version: null, installed: false, release: null, binary: null, sdkDirectory: null, sdkVersion: null};
 }
+export function bundledCliInstallation(id) {
+  assertId(id);
+  const abi = process.arch === "arm64" ? "arm64-v8a" : "x86_64";
+  const present = cliComponents.native[abi].some(entry => entry.name === "libbin_" + id + ".so" && entry.source === "offline");
+  return {
+    id, version: present ? cliComponents.engines[id] : "", installed: present, bundled: present, release: null,
+    binary: id === "claude" ? "/opt/galiais-codex/claude/current/claude" : "/opt/galiais-codex/usr/lib/chatgpt/resources/" + BIN_NAMES[id],
+    ...(id === "claude" ? {sdkVersion: cliComponents.sdk.version, sdkDirectory: "/opt/galiais-codex/claude-sdk-" + cliComponents.sdk.version} : {}),
+  };
+}
+const bundled = bundledCliInstallation;
+
+// First installs use the exact paired versions and hashes shipped in the signed APK.
+// Later updates continue to use upstream release metadata.
+export function recommendedCliRelease(id, arch = process.arch) {
+  assertId(id);
+  if (arch !== "arm64") return null;
+  const abi = "arm64-v8a";
+  const version = cliComponents.engines[id];
+  const files = Object.entries(cliComponents.buildComponents[abi]).filter(([, spec]) => spec.engine === id).map(([name, spec]) => {
+    const target = cliComponents.native[abi].find(entry => entry.name === name);
+    const digest = spec.sha512hex || spec.sha256 || target?.sha256;
+    const url = spec.url.replaceAll("{version}", version);
+    if (!target || !/^https:\/\//.test(url) || !new RegExp("^[0-9a-f]{" + (spec.sha512hex ? 128 : 64) + "}$").test(digest)) {
+      throw new Error("安装清单无效");
+    }
+    return {name: name === "libbin_codex_code_mode_host.so" ? "codex-code-mode-host" : BIN_NAMES[id],
+      url, digest, algorithm: spec.sha512hex ? "sha512" : "sha256", archive: Boolean(spec.member),
+      size: spec.member ? undefined : target.size, unpackedSize: target.size, unpackedSha256: target.sha256};
+  });
+  if (files.length !== (id === "codex" ? 2 : 1)) throw new Error("安装清单不完整");
+  const sdk = cliComponents.sdk;
+  if (id === "claude") files.push({name: "sdk", sdk: true, algorithm: "sha512", encoding: "base64",
+    digest: sdk.sha512, url: "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-" + sdk.version + ".tgz"});
+  return {id, version, files, sourceUrl: files[0].url, ...(id === "claude" ? {sdkVersion: sdk.version} : {})};
+}
 async function readJson(file, fallback = null) {
   try { return JSON.parse(await fs.readFile(file, "utf8")); }
   catch (error) { if (error.code === "ENOENT") return fallback; throw error; }
@@ -65,28 +101,34 @@ async function overrideBinaryUnusable(id) {
 }
 
 export async function resolveCliInstallation(id) {
+  const fallback = bundled(id);
   try {
     const active = await readJson(activeFile(id));
     if (!active) return uninstalled(id);
     if (!VERSION.test(active.version) || !RELEASE_DIR.test(active.release)) throw new Error("更新记录格式无效");
+    // 若 APK 升级已内置同版本或更高版本的 CLI，优先采用内置默认版本，避免停留在冗余旧覆写或误显示「恢复内置」
+    if (fallback.bundled && compareCliVersions(active.version, fallback.version) <= 0) return fallback;
     const directory = path.join(CLI_ROOT, id, "versions", active.release);
     const actual = await fs.realpath(directory);
     if (actual !== directory) throw new Error("更新目录不能是符号链接");
     const complete = await readJson(path.join(directory, "release.json"));
     if (complete?.id !== id || complete.version !== active.version) throw new Error("更新组件不完整");
     const binary = path.join(directory, BIN_NAMES[id]);
-    if (!(await fs.lstat(binary)).isFile()) throw new Error("更新的执行文件缺失");
-    if (id === "codex" && !(await fs.lstat(path.join(directory, "codex-code-mode-host"))).isFile()) throw new Error("Code Mode Host 缺失");
+    for (const name of id === "codex" ? ["codex", "codex-code-mode-host"] : [BIN_NAMES[id]]) {
+      const stat = await fs.lstat(path.join(directory, name));
+      if (!stat.isFile() || stat.size === 0 || !(stat.mode & 0o111)) throw new Error(name + " 不可执行");
+    }
     const sdkDirectory = id === "claude" ? path.join(directory, "sdk") : null;
     if (sdkDirectory) {
-      if (await fs.realpath(sdkDirectory) !== sdkDirectory || !(await fs.lstat(path.join(sdkDirectory, "sdk.mjs"))).isFile()) throw new Error("Claude SDK 缺失");
+      if (await fs.realpath(sdkDirectory) !== sdkDirectory || !(await fs.lstat(path.join(sdkDirectory, "sdk.mjs"))).isFile() ||
+          !(await fs.lstat(path.join(sdkDirectory, "core.mjs"))).isFile()) throw new Error("Claude SDK 缺失");
       const metadata = await readJson(path.join(sdkDirectory, "package.json"));
       if (!VERSION.test(complete.sdkVersion || "") || metadata?.version !== complete.sdkVersion || metadata?.claudeCodeVersion !== active.version) throw new Error("Claude CLI 与 SDK 不匹配");
     }
     return {...uninstalled(id), installed: true, version: active.version, binary, release: active.release,
       ...(sdkDirectory ? {sdkDirectory, sdkVersion: complete.sdkVersion} : {})};
   } catch (error) {
-    return {...uninstalled(id), warning: "已安装版本不可用：" + error.message};
+    return {...fallback, installed: Boolean(fallback.bundled), warning: (fallback.bundled ? "已使用内置版本 · " : "安装不完整，请重新安装 · ") + error.message};
   }
 }
 
@@ -109,7 +151,7 @@ export function compareCliVersions(left, right) {
 
 export async function cliPathDirectories() {
   const selected = await Promise.all(IDS.map(resolveCliInstallation));
-  return [...new Set(selected.filter(item => item?.binary).map(item => path.dirname(item.binary)))];
+  return [...new Set(selected.filter(item => item.version).map(item => path.dirname(item.binary)))];
 }
 
 export function applyClaudeProviderEnv(env, params, id) {
@@ -258,7 +300,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       const hdrArgs = extraHeaders.flatMap(h => ["-H", h]);
       return (await run(curlBin, [...curlArgs(), ...hdrArgs, "--proto", "=https", "--proto-redir", "=https", "--max-time", "25", "--max-filesize", "4194304", url], {env: environment()})).stdout.trim();
     }
-    const headers = {"User-Agent": "Solbraid-CLI-Updater/1.0"};
+    const headers = {"User-Agent": "PurrCat-CLI-Updater/1.0"};
     for (const h of extraHeaders) {
       const idx = h.indexOf(":");
       if (idx > 0) headers[h.slice(0, idx).trim()] = h.slice(idx + 1).trim();
@@ -278,17 +320,25 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         // download cache) can never become usable again. Drop the stale record so
         // the agent returns to a clean "not installed" state instead of reporting
         // an unusable installation forever.
-        if (current.warning && !current.installed && await overrideBinaryUnusable(id)) {
+        if (current.warning && !current.version && await overrideBinaryUnusable(id)) {
           await fs.rm(activeFile(id), {force: true}).catch(error => {
             throw new Error("无法清理失效的 CLI 更新记录：" + error.message, {cause: error});
           });
           current = await resolveCliInstallation(id);
           running.set(id, current);
         }
+        const recommended = current.version ? null : recommendedCliRelease(id);
+        if (recommended) candidates.set(id, {...recommended, pinned: true});
+        const cachedBytes = recommended ? await measureCachedBytes(path.join(CLI_ROOT, id, ".cache", recommended.version), recommended.files).catch(() => 0) : 0;
         if (!statuses.has(id)) publish(id, {currentVersion: current.version || "", installedVersion: current.version || "",
-          latestVersion: null, phase: "idle", checkedAt: null, updateAvailable: false, pendingRestart: false, error: current.warning || null});
+          bundled: current.bundled, canRestore: bundled(id).bundled && (!current.bundled || Boolean(current.warning)),
+          latestVersion: recommended?.version ?? null, cachedBytes, phase: "idle", checkedAt: null, updateAvailable: Boolean(recommended), pendingRestart: false, error: current.warning || null});
         if (current.warning) continue;
-        const active = await readJson(activeFile(id));
+        let active = await readJson(activeFile(id));
+        if (bundled(id).bundled && active && VERSION.test(active.version || "") && compareCliVersions(active.version, bundled(id).version) <= 0) {
+          await fs.rm(activeFile(id), {force: true}).catch(() => {});
+          active = null;
+        }
         const directory = path.join(CLI_ROOT, id, "versions");
         let entries;
         try { entries = await fs.readdir(directory, {withFileTypes: true}); }
@@ -460,17 +510,21 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       const knownTotal = release.files.every(f => f.size) ? release.files.reduce((sum, f) => sum + f.size, 0) : null;
       return publish(id, {phase: "idle", checkedAt: Date.now(), latestVersion: release.version,
         installedVersion: installed.version || "", updateAvailable: !installed.version || compareCliVersions(release.version, installed.version) > 0,
-        pendingRestart: (installed.release || null) !== (running.get(id).release || null),
+        bundled: installed.bundled, canRestore: bundled(id).bundled && (!installed.bundled || Boolean(installed.warning)), pendingRestart: (installed.release || null) !== (running.get(id).release || null),
         cachedBytes, totalBytes: knownTotal, speedBytesPerSec: 0, detail: null,
         sourceUrl: release.sourceUrl, error: installed.warning || null});
     } catch (error) {
-      candidates.delete(id);
-      return publish(id, {phase: "failed", error: redactNetworkText(error.message), updateAvailable: false});
+      const pinned = !statuses.get(id)?.installedVersion && recommendedCliRelease(id);
+      if (pinned) candidates.set(id, {...pinned, pinned: true});
+      else candidates.delete(id);
+      return publish(id, {phase: "failed", error: redactNetworkText(error.message), latestVersion: pinned?.version ?? null, updateAvailable: Boolean(pinned)});
     }
   }
   async function check({agentId} = {}) {
     if (agentId) return {updates: [await checkOne(agentId)]};
-    const results = await Promise.allSettled(IDS.map(checkOne));
+    await initialize();
+    const installed = IDS.filter(id => statuses.get(id).installedVersion);
+    const results = await Promise.allSettled(installed.map(checkOne));
     for (const result of results) if (result.status === "rejected") throw result.reason;
     return {updates: results.map(result => result.value)};
   }
@@ -497,7 +551,9 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     });
   }
 
-  async function extractNative(archive, destination, name, owned, member) {
+  async function extractNative(archive, destination, file, owned) {
+    const {name, unpackedSize, unpackedSha256} = file;
+    const member = file.member || "";
     const tarBin = (await resolveToolBinary(TAR_CANDIDATES)) || "/usr/bin/tar";
     const listed = await run(tarBin, ["-tzf", archive], {env: environment()}, owned);
     const entries = listed.stdout.trim().split(/\r?\n/);
@@ -520,12 +576,18 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       child.once("error", reject);
       child.once("close", code => code === 0 ? resolve() : reject(new Error(stderr || "CLI 解包失败")));
     });
+    const digest = unpackedSha256 ? createHash("sha256") : null;
     const guard = new Transform({transform(chunk, encoding, done) {
       size += chunk.length;
-      if (size > 700 * 1024 * 1024) done(new Error("CLI 解包超过大小上限")); else done(null, chunk);
+      if (size > (unpackedSize || 700 * 1024 * 1024)) return done(new Error("CLI 解包超过大小上限"));
+      digest?.update(chunk);
+      done(null, chunk);
     }});
     try {
       await Promise.all([ended, pipeline(child.stdout, guard, createWriteStream(destination, {flags: "wx", mode: 0o700}))]);
+      if (unpackedSize && size !== unpackedSize || digest && digest.digest("hex") !== unpackedSha256) {
+        throw new Error("解包组件校验失败");
+      }
     } finally {
       clearTimeout(timeout);
       signal(child);
@@ -597,7 +659,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     if (before.release !== running.get(id).release) throw new Error("请先重启环境，使已安装的版本生效");
     await checks.get(id);
     let release = candidates.get(id);
-    if (!release || Date.now() - release.checkedAt > 10 * 60_000) { await checkOne(id); release = candidates.get(id); }
+    if (!release || (!release.pinned && Date.now() - release.checkedAt > 10 * 60_000)) { await checkOne(id); release = candidates.get(id); }
     if (!release || release.version !== version || !statuses.get(id).updateAvailable) throw new Error("可用版本已变化，请重新检查更新");
     const owned = {id, controller: new AbortController(), child: null, children: new Set(), cancelled: false, phase: "downloading"};
     operation = owned;
@@ -625,7 +687,9 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         }
       }
       const space = await fs.statfs(root);
-      const required = Math.max(1024 * 1024 * 1024, release.files.reduce((sum, file) => sum + (file.size || 150 * 1024 * 1024), 0) * 4);
+      const required = release.files.reduce((sum, file) =>
+        sum + (file.sdk ? 80 * 1024 * 1024 : (file.unpackedSize || file.size || 256 * 1024 * 1024) * (file.unpackedSize ? 2 : 3)),
+        64 * 1024 * 1024);
       if (space.bavail * space.bsize < required) throw new Error("存储空间不足，更新至少需要 " + Math.ceil(required / 1024 / 1024) + " MB");
       stage = await fs.mkdtemp(path.join(root, ".staging-"));
       const initialCached = await measureCachedBytes(cacheDir, release.files).catch(() => 0);
@@ -653,7 +717,11 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       for (let idx = 0; idx < release.files.length; idx++) {
         const file = release.files[idx];
         const completedBefore = completedBytes;
-        const fileLabel = release.files.length > 1 ? `(${idx + 1}/${release.files.length}) ` : "";
+        const fileLabel = release.files.length > 1 ? `${idx + 1}/${release.files.length} · ` : "";
+        if (idx > 0) {
+          cancelled();
+          publish(id, {phase: "downloading", speedBytesPerSec: 0, detail: `${fileLabel}正在连接下载源`});
+        }
         const res = await download(
           file,
           cacheDir,
@@ -676,16 +744,21 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         );
         completedBytes += res.size;
         cancelled();
-        publish(id, {downloadedBytes: completedBytes, totalBytes: knownTotalBytes, speedBytesPerSec: 0, detail: `${fileLabel}正在解包与校验`});
+        const component = file.sdk ? "Claude SDK" : file.name === "codex-code-mode-host" ? "代码模式组件" : "主程序";
+        publish(id, {phase: file.sdk || file.archive ? "extracting" : "verifying", downloadedBytes: completedBytes,
+          totalBytes: knownTotalBytes, speedBytesPerSec: 0, detail: fileLabel + component});
         if (file.sdk) await extractSdk(res.path, path.join(stage, "sdk"), release);
         else if (Array.isArray(file.members)) {
-          for (const member of file.members) await extractNative(res.path, path.join(stage, member.name), member.name, owned, member.member);
+          for (const member of file.members) await extractNative(res.path, path.join(stage, member.name), {name: member.name, member: member.member}, owned);
         }
-        else if (file.archive) await extractNative(res.path, path.join(stage, file.name), file.name, owned, file.member);
+        else if (file.archive) {
+          const target = path.join(stage, file.name);
+          await extractNative(res.path, target, file, owned);
+        }
         else await publishCliPayload(res.path, path.join(stage, file.name));
       }
       cancelled();
-      publish(id, {phase: "verifying", speedBytesPerSec: 0, detail: "正在校验可执行文件与版本号"});
+      publish(id, {phase: "verifying", speedBytesPerSec: 0, detail: "可执行文件和版本号"});
       for (const name of id === "codex" ? ["codex", "codex-code-mode-host"] : [BIN_NAMES[id]]) await verifyBinary(path.join(stage, name));
       const validationHome = path.join(stage, ".validation");
       await fs.mkdir(validationHome);
@@ -696,7 +769,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       await fs.rm(validationHome, {recursive: true, force: true});
       cancelled();
       owned.phase = "publishing";
-      publish(id, {phase: "publishing", speedBytesPerSec: 0, detail: "正在写入新版本"});
+      publish(id, {phase: "publishing", speedBytesPerSec: 0, detail: "写入新版本"});
       await writeJson(path.join(stage, "release.json"), {id, version: release.version, sdkVersion: release.sdkVersion || null, sourceUrl: release.sourceUrl});
       const directoryName = release.version + "-" + randomUUID().slice(0, 8);
       publishedDir = path.join(root, "versions", directoryName);
@@ -705,7 +778,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       committed = true;
       await fs.rm(cacheRoot, {recursive: true, force: true}).catch(() => {});
       return {update: publish(id, {
-        phase: "completed", installedVersion: release.version,
+        phase: "completed", installedVersion: release.version, bundled: false, canRestore: bundled(id).bundled,
         updateAvailable: false, pendingRestart: true, cachedBytes: 0, speedBytesPerSec: 0, detail: null, error: null,
       })};
     } catch (error) {
@@ -747,14 +820,34 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     return {ok: true, cancelled: true};
   }
 
+  async function restore({agentId}) {
+    const id = assertId(agentId);
+    if (!bundled(id).bundled) throw new Error("当前安装包未预装此 Agent");
+    if (operation || installationReserved) throw new Error("请先结束当前更新任务");
+    installationReserved = true;
+    try {
+      const running = await initialize();
+      await checks.get(id);
+      const root = path.dirname(activeFile(id));
+      try { if (await fs.realpath(root) !== root) throw new Error("CLI 更新目录不能是符号链接"); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      await fs.rm(activeFile(id), {force: true});
+      return {update: publish(id, {phase: "completed", installedVersion: cliComponents.engines[id], bundled: true, canRestore: false,
+        pendingRestart: !running.get(id).bundled, updateAvailable: false, error: null})};
+    } finally { installationReserved = false; }
+  }
+
   async function markApplied(id) {
     const valid = assertId(id);
     const running = await initialize();
     const resolved = await resolveCliInstallation(valid);
+    if (!resolved.version || resolved.warning) throw new Error(resolved.warning || "请先安装 Agent");
     running.set(valid, resolved);
     return publish(valid, {
       currentVersion: resolved.version || "",
       installedVersion: resolved.version || "",
+      bundled: resolved.bundled,
+      canRestore: bundled(valid).bundled && (!resolved.bundled || Boolean(resolved.warning)),
       pendingRestart: false,
       error: resolved.warning || null,
     });
@@ -768,5 +861,5 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }, 2000).unref();
   }
-  return {check, status, install, cancel, markApplied, close};
+  return {check, status, install, cancel, restore, markApplied, close};
 }

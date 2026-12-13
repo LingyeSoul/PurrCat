@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.util.Log
 import com.galiais.agent.MainActivity
+import com.galiais.agent.statusIcon
 import com.galiais.agent.VmRuntimeService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -426,11 +427,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     val claude = ClaudeEngine(this)
     private val clonedNativeAdapters = mutableMapOf<String, EngineAdapter>()
     val hub = AgentHubController(this)
+    internal val agentStore = SuperAgentStore(runtime.app)
+    internal val executionJournal = ExecutionJournal(this)
+    internal val executionRegistry = ExecutionRegistry()
     val delegation = DelegationCoordinator(this)
     val extensions = ExtensionRepository(runtime, settings, ::notify) { codex.reloadMcpServers() }
     val envSsh = EnvSshRepository(runtime, settings, ::notify, ::nativeCliOptions) { codex.reloadMcpServers() }
     val cliUpdates = CliUpdateRepository(this)
     val superAgent = SuperAgentCoordinator(this, runtime, settings)
+    val maintenance = MaintenanceCoordinator(this)
     private var wasReady = false
     private var lastReadyMode: String? = null
     private var startupSyncJob: Job? = null
@@ -511,6 +516,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     init {
+        maintenance.initialize()
         AgentCatalog.setClonedProfiles(settings.state.value.agentProfiles)
         scope.launch {
             settings.state.map { it.agentProfiles }.distinctUntilChanged().collect { profiles ->
@@ -550,6 +556,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 if (runtime.isServiceReady) notify("同步自定义服务商失败：${error.message}")
                             }
                             if (!runtime.isServiceReady) return@launch
+                            try { cliUpdates.refresh() }
+                            catch (cancel: CancellationException) { throw cancel }
+                            catch (error: Exception) { Log.w("GALIAIS", "读取本地 Agent 安装状态失败", error) }
+                            if (!runtime.isServiceReady) return@launch
                             try { hub.configureAndProbe() }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) {
@@ -577,8 +587,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             catch (error: Exception) { Log.w("GALIAIS", "拉取 Host 插件快照失败", error) }
                             try { syncSelfBuildConfigNow() }
                             catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) { Log.w("GALIAIS", "同步本机自迭代配置失败", error) }
-                            try { superAgent.loadPersisted() }
+                            catch (error: Exception) { Log.w("GALIAIS", "同步本机构建设置失败", error) }
+                            try { superAgent.loadPersisted(); maintenance.ready() }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) { Log.w("GALIAIS", "恢复工单失败", error) }
                             try { cliUpdates.refresh() }
@@ -600,6 +610,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     deltaFlushJob?.cancel(); flushAllStreamingDeltas()
                     syncedProvidersFingerprint = null
                     recoveryReloadKeys.clear()
+                    maintenance.disconnected()
                     delegation.reset(); superAgent.resetActiveJobs(); envSsh.resetRuntimeState(); cliUpdates.disconnected(); codex.reset(); claude.reset(); clonedNativeAdapters.values.forEach { it.reset() }; hub.reset()
                     requestsFlow.value = emptyList()
                     val modeChanged = lastReadyMode != null && settings.state.value.effectiveRuntimeMode != lastReadyMode
@@ -679,12 +690,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             is PendingRequest.Elicitation -> first.message.take(120)
             is PendingRequest.PermissionGrant -> first.reason ?: "请求额外权限"
         }
+        val icon = ctx.statusIcon(approval = true)
         val builder = Notification.Builder(ctx, VmRuntimeService.APPROVAL_CHANNEL)
-            .setSmallIcon(com.galiais.agent.R.drawable.ic_notif_approval)
-            .setContentTitle("${first.engine.label} · ${first.title}" + if (list.size > 1) "（共 ${list.size} 项）" else "")
+            .setSmallIcon(icon)
+            .setContentTitle("${first.engine.label} · ${first.title}" + if (list.size > 1) " · 共 ${list.size} 项" else "")
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(Notification.Builder(ctx, VmRuntimeService.APPROVAL_CHANNEL)
-                .setSmallIcon(com.galiais.agent.R.drawable.ic_notif_approval)
+                .setSmallIcon(icon)
                 .setContentTitle("有待处理审批").build())
             .setContentText(detail)
             .setStyle(Notification.BigTextStyle().bigText(detail))
@@ -752,6 +764,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 }
                 val nativeEngineIds = nativeEngines.mapTo(HashSet()) { it.kind.id }
                 for (engine in nativeEngines) {
+                    if (!hub.isInstalled(engine.kind.id)) continue
                     if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
                     val previous = conversationsFlow.value
                     val listed = try {
@@ -2108,7 +2121,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         } catch (error: TurnFailedAfterDeliveryException) {
             restoreAttachments = false
             val reason = error.message ?: error.javaClass.simpleName
-            Log.w("GALIAIS", "编辑重发失败（消息已送达）", error)
+            Log.w("GALIAIS", "消息已送达，编辑重发失败", error)
             notify("编辑重发失败：$reason")
         } catch (error: Exception) {
             if (reverted && pendingClientId != null) rollbackOptimisticMessageIfStillPending(activeTargetKey, pendingClientId)
@@ -2277,9 +2290,9 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun setReasoningSummary(key: ConversationKey, summary: String) = launchOperation("切换推理摘要失败") {
-        require(summary in REASONING_SUMMARIES)
         if (key.engine.isClaudeFamily) claudeFor(key.engine).setReasoningSummary(key, summary)
         else {
+            require(summary in REASONING_SUMMARIES)
             update(key) { it.copy(reasoningSummary = summary) }
             if (key.engine.isCodexFamily && state(key)?.running == true) {
                 codexFor(key.engine).updateActiveTurnSettings(key, summary = summary)
@@ -2557,6 +2570,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 "agent-hub" -> { hub.reset(); envSsh.resetRuntimeState() }
                 else -> if (event.engine.isCodexFamily || event.engine.isClaudeFamily) adapter(event.engine).reset()
             }
+            val disconnected = event.params.optBoolean("disconnected")
+            if (disconnected) cliUpdates.engineDisconnected(channel)
             fun affected(kind: EngineKind) = restartAffects(event.engine, kind)
             requestsFlow.value = requestsFlow.value.filterNot { affected(it.engine) }
             flushAllStreamingDeltas()
@@ -2569,12 +2584,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 update(key) { it.copy(running = false, activeTurnId = null, loaded = false,
                     items = it.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
                     loadingEarlier = false, historyCursor = null) }
-                upsertItem(key, TimelineItem.Notice("engine-restarted", "引擎已重启，请核对上一轮执行结果", error = true))
+                upsertItem(key, TimelineItem.Notice("engine-restarted",
+                    if (disconnected) "引擎已断开，请在 Agent 管理页重新加载" else "引擎已重启，请核对上一轮执行结果", error = true))
             }
         } else {
             if (channel == "gateway" || channel == "codex") syncProviderConfigurations(force = true)
             if (channel == "gateway") hub.configureAndProbe()
             if (channel == "agent-hub") {
+                cliUpdates.refresh()
                 hub.configureAndProbe()
                 envSsh.syncAllOnReady()
                 extensions.syncNow()
@@ -2604,6 +2621,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     internal suspend fun syncProviderConfigurations(force: Boolean = false) {
         if (!runtime.snapshot.value.ready) return
         syncProvidersNow(force)
+        if (runtime.snapshot.value.engineInfo?.has("codex") != true) return
         val st = settings.state.value
         val groups = st.routingGroups.filter { it.targets.isNotEmpty() }.mapNotNull { st.provider(it.virtualProviderId) }
         val allProviders = st.providers + groups
@@ -2831,7 +2849,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             }
             if (nextKey != key) {
                 onMigrated(nextKey)
-                notify("已切换服务商为「$targetName」（已保留会话上下文）")
+                notify("已切换至「$targetName」，会话上下文已保留")
             } else {
                 notify("已切换服务商为「$targetName」")
             }
@@ -2927,7 +2945,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             when (item) {
                 is TimelineItem.UserMessage -> {
                     sb.appendLine("## 用户")
-                    if (item.imageCount > 0) sb.appendLine("_（附带 ${item.imageCount} 张图片）_")
+                    if (item.imageCount > 0) sb.appendLine("_附带 ${item.imageCount} 张图片_")
                     sb.appendLine(item.text)
                     sb.appendLine()
                 }
@@ -2952,7 +2970,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     sb.appendLine()
                 }
                 is TimelineItem.CommandRun -> {
-                    sb.appendLine("### 终端命令 `${item.command}`" + (item.exitCode?.let { " (exit $it)" } ?: ""))
+                    sb.appendLine("### 终端命令 `${item.command}`" + (item.exitCode?.let { " · 退出码 $it" } ?: ""))
                     if (item.output.isNotBlank()) {
                         sb.appendLine("```")
                         sb.appendLine(item.output.takeLast(8000))
@@ -2963,7 +2981,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 is TimelineItem.FileEdit -> {
                     sb.appendLine("### 文件修改")
                     for (c in item.changes) {
-                        sb.appendLine("#### `${c.path}` (${c.kind})")
+                        sb.appendLine("#### `${c.path}` · ${c.kind}")
                         sb.appendLine("```diff")
                         sb.appendLine(c.diff)
                         sb.appendLine("```")

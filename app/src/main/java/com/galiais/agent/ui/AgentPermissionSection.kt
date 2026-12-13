@@ -5,9 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -21,7 +18,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentPermissionState
 import com.galiais.agent.engine.PERMISSION_CAPABLE_AGENTS
@@ -79,15 +75,15 @@ fun AgentPermissionSection(app: GaliaisApplication, agentId: String) {
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.accent, modifier = Modifier.size(18.dp))
+                SolIcon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.accent, modifier = Modifier.size(18.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         "${permissionAgentLabel(agentId)} 默认权限",
-                        style = MaterialTheme.typography.titleSmall,
+                        style = SolTheme.typography.titleSmall,
                         color = G.ink,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(permissionConfigHint(agentId), style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                    Text(permissionConfigHint(agentId), style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
                 TagPill(
                     if (loading) "读取中…" else state?.currentLabel ?: "未配置",
@@ -97,11 +93,11 @@ fun AgentPermissionSection(app: GaliaisApplication, agentId: String) {
             }
 
             if (!runtime.ready) {
-                Text("启动本地运行环境后可读取和修改权限。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text("启动本地运行环境后可读取和修改权限。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             } else if (state != null) {
                 val current = state!!
                 if (current.detail.isNotBlank()) {
-                    Text(current.detail, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                    Text(current.detail, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     current.options.forEach { option ->
@@ -132,8 +128,8 @@ fun AgentPermissionSection(app: GaliaisApplication, agentId: String) {
                 if (current.effective.isNotBlank()) {
                     Text(
                         "当前写入：${current.effective}",
+                        style = SolTheme.typography.labelSmall,
                         fontFamily = Mono,
-                        fontSize = 11.sp,
                         color = G.inkSubtle,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -163,18 +159,18 @@ fun AgentPermissionSection(app: GaliaisApplication, agentId: String) {
                                 }
                             },
                         )
-                        Text("恢复首次接管前的值，其他设置保持不变。", style = MaterialTheme.typography.bodySmall, color = G.inkSubtle)
+                        Text("恢复首次接管前的值，其他设置保持不变。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
                     }
                 }
             } else if (!loading) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("读取失败", style = MaterialTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
+                    Text("读取失败", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
                     CompactActionButton(text = "重试", tonal = true, onClick = { refreshTick++ })
                 }
             }
 
             if (error.isNotBlank()) {
-                Text(error, style = MaterialTheme.typography.bodySmall, color = G.danger)
+                Text(error, style = SolTheme.typography.bodySmall, color = G.danger)
             }
         }
     }

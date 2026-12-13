@@ -78,7 +78,7 @@ test "$(id -u)" = 0
 test -f "$root/.galiais-ready"
 test -f "$base/native-lib.path"
 IFS= read -r nlib < "$base/native-lib.path"
-test -f "$nlib/libbin_node.so" && test -f "$nlib/libpayload_npm.so"
+test -f "$nlib/libbin_node.so" && test -f "$nlib/libbin_rg.so" && test -f "$nlib/libpayload_npm.so"
 
 uid=$(stat -c %u "$base")
 mkdir -p "$root/home/agent/.galiais/vm" "$root/home/agent/workspace" "$root/opt/galiais-native" "$root/tmp"
@@ -92,12 +92,11 @@ grep -q "^appdata:x:$uid:" "$root/etc/group" || printf 'appdata:x:%s:\n' "$uid" 
 grep -q '^inet:' "$root/etc/group" || printf 'inet:x:3003:agent\n' >> "$root/etc/group"
 printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
 
-echo "GALIAIS_PROGRESS 30 正在配置 Node.js"
+echo "GALIAIS_PROGRESS 30 正在配置 Node.js 和共享工具"
 resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
 mkdir -p "$resources"
 ln -sf /opt/galiais-native/libbin_node.so "$resources/node"
 ln -sf /opt/galiais-native/libbin_rg.so "$resources/rg"
-ln -sf /opt/galiais-native/libbin_antigravity.so "$resources/agy"
 prepare_npm_payload --prepare-npm "$root" "$nlib/libpayload_npm.so"
 cat > "$resources/npm" << 'EOF'
 #!/bin/sh

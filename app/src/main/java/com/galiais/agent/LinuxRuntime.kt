@@ -1,5 +1,6 @@
 package com.galiais.agent
 
+import com.galiais.agent.BuildConfig.APP_NAME
 import android.content.Context
 import android.os.Process
 import android.os.SystemClock
@@ -57,6 +58,7 @@ data class EnvironmentStatus(
     val chrootInstalled: Boolean = false,
     val vmProvisioned: Boolean = false,
     val sshTrusted: Boolean = false,
+    val codexInstalled: Boolean = false,
     val claudeInstalled: Boolean = false,
     val antigravityInstalled: Boolean = false,
     val daemonSocketPresent: Boolean = false,
@@ -222,8 +224,10 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         val chrootOk = File(root, ".galiais-ready").isFile
         val vmOk = vmProvisioned
         val sshOk = chrootOk && File(root, "etc/ssl/certs/ca-certificates.crt").isFile
-        val claudeOk = File(root, "home/agent/.galiais/cli/claude/active.json").isFile
-        val antigravityOk = File(root, "home/agent/.galiais/cli/antigravity/active.json").isFile
+        fun installed(id: String) = File(root, "home/agent/.galiais/cli/$id/active.json").isFile
+        val codexOk = installed("codex")
+        val claudeOk = installed("claude")
+        val antigravityOk = installed("antigravity")
         val daemonSock = symlinkOrFileExists(daemonSocketFile)
         val chrootBytes = if (root.exists()) allocatedBytes(root) else 0L
         val vmBytes = if (workspace.exists()) allocatedBytes(workspace) else 0L
@@ -239,6 +243,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             chrootInstalled = chrootOk,
             vmProvisioned = vmOk,
             sshTrusted = sshOk,
+            codexInstalled = codexOk,
             claudeInstalled = claudeOk,
             antigravityInstalled = antigravityOk,
             daemonSocketPresent = daemonSock,
@@ -456,12 +461,15 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         val rootStat = try { Os.lstat(rootFile.absolutePath) } catch (_: Exception) { return 0L }
         val rootDev = rootStat.st_dev
         val skippedMounts = setOf("galiais-native", "proc", "dev", "sys")
+        val codexMount = File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/codex")
+        val externalMountPrefix = root.path + com.galiais.agent.engine.fs.DIRECT_PREFIX
         val seenInodes = HashSet<Long>()
         var total = 0L
         val stack = ArrayDeque<File>()
         stack.addLast(rootFile)
         while (stack.isNotEmpty()) {
             val current = stack.removeLast()
+            if (current == codexMount || current.path.startsWith(externalMountPrefix)) continue
             val stat = try { Os.lstat(current.absolutePath) } catch (_: Exception) { continue }
             if (OsConstants.S_ISLNK(stat.st_mode)) continue
             if (current != rootFile && (stat.st_dev != rootDev || current.name in skippedMounts)) continue
@@ -485,12 +493,12 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         check(!ready) { "Linux 已安装，无需重复安装" }
         onProgress(0.08f, if (isProot) "正在检查 PRoot 组件" else "正在检查 Root 与 chroot 权限")
         if (isProot) {
-            check(prootBinariesPresent(context)) { "安装包缺少内置 PRoot 组件（libproot.so / libproot-loader.so）" }
+            check(prootBinariesPresent(context)) { "安装包缺少 PRoot 组件 libproot.so 或 libproot-loader.so" }
         } else {
             requireRoot(control)
         }
         val rootfsTar = File(context.applicationInfo.nativeLibraryDir, "libpayload_rootfs.so")
-        check(rootfsTar.isFile) { "安装包缺少 Linux 系统文件（libpayload_rootfs.so）" }
+        check(rootfsTar.isFile) { "安装包缺少 Linux 系统文件 libpayload_rootfs.so" }
         check(context.filesDir.usableSpace > 1_000_000_000L) { "至少需要 1 GB 可用空间" }
         val stagePrefix = if (isProot) "linux-proot-install-" else "linux-install-"
         val stage = File(context.filesDir, "$stagePrefix${newId()}")
@@ -714,7 +722,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
                 file.delete()
                 throw IllegalStateException(
                     if (isProot) "无法启动免 Root PRoot 脚本进程"
-                    else "未找到可调用的 su。请在 KernelSU 等管理器中为 Solbraid 授权 Root 后重试，或切换为免 Root 模式。",
+                    else "未找到可调用的 su。请在 KernelSU 等管理器中为 $APP_NAME 授权 Root 后重试，或切换为免 Root 模式。",
                     error,
                 )
             }

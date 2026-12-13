@@ -7,10 +7,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -121,14 +117,14 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                 }
                 Text(
                     browserUi.title.ifBlank { "暂无打开的网页" },
-                    style = MaterialTheme.typography.titleSmall,
+                    style = SolTheme.typography.titleSmall,
                     color = G.ink,
                     fontWeight = FontWeight.Medium,
                 )
                 if (browserUi.url.isNotBlank()) {
                     Text(
                         browserUi.url,
-                        style = MaterialTheme.typography.labelSmall,
+                        style = SolTheme.typography.labelSmall,
                         fontFamily = Mono,
                         color = G.inkMuted,
                     )
@@ -141,7 +137,7 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                     ) {
                         Text(
                             message,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = SolTheme.typography.labelSmall,
                             color = G.danger,
                             modifier = Modifier.padding(10.dp),
                         )
@@ -149,7 +145,7 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                 }
                 Text(
                     "并发上限 ${cfg.maxSessions} 个会话 · 每个会话 ${cfg.maxTabsPerSession} 个标签",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -172,7 +168,7 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
         SectionLabel("打开与截图")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Agent 开始浏览时", style = MaterialTheme.typography.labelMedium, color = G.ink)
+                Text("Agent 开始浏览时", style = SolTheme.typography.labelMedium, color = G.ink)
                 SegmentedPillBar(
                     options = listOf(
                         BROWSER_OPEN_MODE_AUTO to "自动打开面板",
@@ -192,11 +188,11 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                     } else {
                         "Agent 首次访问网页时自动展开全屏浏览器面板。"
                     },
-                    style = MaterialTheme.typography.labelSmall,
+                    style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
                 Hairline()
-                Text("页面截图", style = MaterialTheme.typography.labelMedium, color = G.ink)
+                Text("页面截图", style = SolTheme.typography.labelMedium, color = G.ink)
                 SegmentedPillBar(
                     options = listOf(
                         BROWSER_SCREENSHOT_MODE_VISIBLE to "可见",
@@ -217,13 +213,13 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                         BROWSER_SCREENSHOT_MODE_OFF -> "禁止截图，仅通过快照与文本读取页面。"
                         else -> "优先使用当前可见的浏览器面板截图，最直观。"
                     },
-                    style = MaterialTheme.typography.labelSmall,
+                    style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
                 if (cfg.openMode == BROWSER_OPEN_MODE_BACKGROUND && cfg.screenshotMode == BROWSER_SCREENSHOT_MODE_VISIBLE) {
                     Text(
                         "当前是「后台静默 + 可见截图」：Agent 截图时会提示面板未打开。建议切换为后台截图，或改为自动打开面板。",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = SolTheme.typography.labelSmall,
                         color = G.warning,
                     )
                 }
@@ -233,7 +229,7 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
         SectionLabel("并发与兼容")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("最大同时会话数", style = MaterialTheme.typography.labelMedium, color = G.ink)
+                Text("最大同时会话数", style = SolTheme.typography.labelMedium, color = G.ink)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(1, 2, 3, 4, 6, 8).forEach { count ->
                         SelectableChip(
@@ -247,11 +243,11 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                 }
                 Text(
                     "超出上限时自动回收最久未使用的会话。",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
                 Hairline()
-                Text("每个会话最多标签页", style = MaterialTheme.typography.labelMedium, color = G.ink)
+                Text("每个会话最多标签页", style = SolTheme.typography.labelMedium, color = G.ink)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(1, 2, 3, 4).forEach { count ->
                         SelectableChip(
@@ -265,11 +261,11 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                 }
                 Text(
                     "同一会话的多个标签共享 Cookie；不同浏览器会话也共享全局 WebView Cookie/登录态。",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
                 Hairline()
-                Text("网页 User-Agent", style = MaterialTheme.typography.labelMedium, color = G.ink)
+                Text("网页 User-Agent", style = SolTheme.typography.labelMedium, color = G.ink)
                 SegmentedPillBar(
                     options = listOf("mobile" to "移动端", "desktop" to "桌面端"),
                     selected = cfg.userAgentMode,
@@ -286,7 +282,7 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                     } else {
                         "默认移动端标识，更贴近手机浏览器体验。"
                     },
-                    style = MaterialTheme.typography.labelSmall,
+                    style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
             }
@@ -315,17 +311,17 @@ fun SettingsBrowserScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                     ) {
                         Text(
                             "开启后 AI 可访问解析到私有 IP 的 HTTPS 地址（明文 HTTP 仍会被 Android 网络安全配置拦截），可能触达内网敏感服务。仅在信任当前网络与任务时启用。",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = SolTheme.typography.labelSmall,
                             color = G.warning,
                             modifier = Modifier.padding(10.dp),
                         )
                     }
                 }
                 Hairline()
-                Text("浏览数据", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                Text("浏览数据", style = SolTheme.typography.titleSmall, color = G.ink)
                 Text(
                     "清除本 App 所有 WebView 的 Cookie、缓存、LocalStorage 与页面会话（包括产物预览与实时预览），无法只清浏览器面板。",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = SolTheme.typography.bodySmall,
                     color = G.inkMuted,
                 )
                 SecondaryPillButton(

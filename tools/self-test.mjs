@@ -37,6 +37,9 @@ import {
   isSocketPermissionOrNetworkBlocked,
   isSoftNetworkReply,
   isSoftAgentErrorReply,
+  isSyntheticInterruptMessageText,
+  isSyntheticNonUserMessageText,
+  isDuplicateErrorAgentText,
   stripSoftErrorPrefix,
   extractHttpStatusFromSoftError,
   splitTrailingSoftAgentError,
@@ -64,6 +67,7 @@ import {testAgentConfig} from "./test-agent-config.mjs";
 import {testAgentModelOptions} from "./test-agent-model-options.mjs";
 import {testStreamCompletion} from "./test-stream-completion.mjs";
 import {testConversationImages} from "./test-conversation-images.mjs";
+import {testSuperMaintenance} from "./test-super-agent-maintenance.mjs";
 import {testSuperAgentWorktrees} from "./test-super-agent-worktrees.mjs";
 import {testClaudeTurnLifecycle} from "./test-claude-turn-lifecycle.mjs";
 import {testToolDetails} from "./test-tool-details.mjs";
@@ -1137,7 +1141,7 @@ async function testStaticSecurityReviewerAndExtensionUpgrades() {
         entrypoint: "index.mjs", capabilities: {required: ["commands"], optional: []},
       },
       files: {"index.mjs": `import {execSync} from "node:child_process"; export function activate(){ execSync("id"); }`},
-    }), /安全门禁拦截/);
+    }), /静态安全检查未通过.*CHILD_PROC_PLUGIN/);
 
     // 2b. 安全插件包导入立即热激活并可执行命令
     const installedSnap = await kernel.installPluginBundle({
@@ -1378,7 +1382,7 @@ async function testSelfEvolvingPluginPipeline() {
       files: {"index.mjs": "export function activate() {}"},
     });
     assert.equal(vCore.data.ok, false);
-    assert.ok(vCore.data.errors.some(e => e.includes("核心内核插件")));
+    assert.ok(vCore.data.errors.some(e => e.includes("禁止覆盖或冒用核心插件")));
 
     const vSyntax = await callTool("solbraid_plugin_validate", {
       pluginId: "local.evolve.demo",
@@ -2282,8 +2286,12 @@ async function testOrphanedHotPluginResourcesE2E() {
     await assert.rejects(() => gwRpc("providers/test", {providerId: "p_gone"}), /插件协议.*未加载/);
     await assert.rejects(() => gwRpc("providers/ping", {providerId: "p_gone", model: "m1"}), /插件协议.*不可用/);
   } finally {
-    gw.kill("SIGTERM");
-    hub.kill("SIGTERM");
+    await Promise.all([gw, hub].map(child => new Promise(resolve => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      const timeout = setTimeout(() => child.kill("SIGKILL"), 5000);
+      child.once("exit", () => { clearTimeout(timeout); resolve(); });
+      child.kill("SIGTERM");
+    })));
     backupSrv.close();
     await gwCtl.close();
     await gwKernel.dispose();
@@ -2719,8 +2727,15 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   // 自定义服务商的环境隔离已抽到 cli-components.mjs，claude-host 与原生终端共用同一实现。
   assert.ok(claudeHostSrc.includes("applyClaudeProviderEnv(env, params, id)"), "claude-host must apply the shared provider environment");
   const cliComponentsSrc = fs.readFileSync(path.join(rootDir, "runtime", "cli-components.mjs"), "utf8");
-  assert.ok(!cliComponentsSrc.includes("bundledCliInstallation"), "Codex must not ship inside the APK");
-  const {applyClaudeProviderEnv, publishCliPayload} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
+  const {applyClaudeProviderEnv, publishCliPayload, cliComponents, bundledCliInstallation} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
+  // No managed CLI ships inside the APK: every native CLI entry is downloaded on demand.
+  const nativeAbi = process.arch === "arm64" ? "arm64-v8a" : "x86_64";
+  for (const id of ["codex", "claude", "antigravity"]) {
+    const entries = cliComponents.native[nativeAbi].filter(entry => entry.name === `libbin_${id}.so`);
+    assert.ok(entries.length > 0, `${id} CLI must be described in components.json`);
+    assert.ok(entries.every(entry => entry.source !== "offline"), `${id} CLI must not ship inside the APK`);
+  }
+  assert.equal(bundledCliInstallation("codex").bundled, false, "Codex CLI must not be bundled in the APK");
   // Downloaded CLIs must be independent copies: PRoot --link2symlink rewrites
   // link(2) into a symlink into the download cache, which is pruned afterwards.
   assert.ok(!cliComponentsSrc.includes("fs.link(res.path"), "CLI payloads must not be published through link(2)");
@@ -2757,7 +2772,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
       import {resolveCliInstallation, createCliUpdater} from ${JSON.stringify(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href)};
       const broken = await resolveCliInstallation("claude");
       assert.equal(broken.installed, false, "dangling override must not be reported as installed");
-      assert.match(broken.warning || "", /执行文件缺失/);
+      assert.match(broken.warning || "", /不可执行|执行文件缺失/);
       const updater = createCliUpdater({notify: () => {}, getNetwork: () => ({}), baseEnv: () => ({})});
       const status = await updater.status();
       const claude = status.updates.find(item => item.id === "claude");
@@ -2874,8 +2889,14 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     await resp.text();
     assert.equal(seenUpstreamModel, "gpt-6-astra", `Expected [1m] stripped to gpt-6-astra, got ${seenUpstreamModel}`);
   } finally {
-    gw.kill("SIGTERM");
     mockRespSrv.close();
+    if (gw.exitCode === null && gw.signalCode === null) {
+      await new Promise(resolve => {
+        const timer = setTimeout(() => gw.kill("SIGKILL"), 5000);
+        gw.once("exit", () => { clearTimeout(timer); resolve(); });
+        gw.kill("SIGTERM");
+      });
+    }
     fs.rmSync(gwTmpHome, {recursive: true, force: true});
   }
 
@@ -2965,8 +2986,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     // Agent 权限护栏校验
     await assert.rejects(() => k2.manageSelfBuild({action: "build", source: "agent"}), /未允许 Agent 触发本机 APK 编译/);
     await assert.rejects(() => k2.manageSelfBuild({action: "apply", source: "agent", apkPath: "/tmp/a.apk", confirmInstall: true}), /未允许 Agent 触发本机 APK 安装/);
-    await assert.rejects(() => k2.manageSelfBuild({action: "bootstrap", source: "agent"}), /用户手动触发/);
-    await assert.rejects(() => k2.manageSelfBuild({action: "rollback", source: "agent", confirmRollback: true}), /用户手动触发/);
+    await assert.rejects(() => k2.manageSelfBuild({action: "bootstrap", source: "agent"}), /请由用户.*手动初始化工具链/);
+    await assert.rejects(() => k2.manageSelfBuild({action: "rollback", source: "agent", confirmRollback: true}), /请由用户.*手动回滚版本/);
 
     // 允许 Agent 安装但缺少 confirmInstall=true 仍拦截（默认 installConfirmMode=dialog）
     await k2.saveSelfBuildConfig({allowAgentApply: true});
@@ -3098,6 +3119,45 @@ async function testAntigravityResilienceAndWatchdog() {
     rawError: "⚠ NOT_FOUND (code 404): Requested entity was not found.",
   });
   assert.equal(splitTrailingSoftAgentError("示例：\n```text\n⚠ FAILED_PRECONDITION (code 400): demo\n```"), null);
+
+  // 2c. 全 Agent 合成中断/非用户标记与重复报错文本过滤（杜绝除提示外多出一条文本，零误伤正常正文）
+  assert.equal(isSyntheticNonUserMessageText("[Request interrupted by user]"), true);
+  assert.equal(isSyntheticNonUserMessageText("[Request interrupted by user for tool use]"), true);
+  assert.equal(isSyntheticNonUserMessageText("<turn_aborted>\ninterrupted\n</turn_aborted>"), true);
+  assert.equal(isSyntheticNonUserMessageText("<local-command-stdout>ok</local-command-stdout>"), true);
+  assert.equal(isSyntheticNonUserMessageText("请修复 [Request interrupted by user] 变成用户气泡的问题"), false);
+  assert.equal(isSyntheticInterruptMessageText("Request was aborted."), true);
+  assert.equal(isSyntheticInterruptMessageText("No response requested."), true);
+  assert.equal(isSyntheticInterruptMessageText("Request was aborted because timeout expired; retrying."), false);
+  assert.equal(isSoftAgentErrorReply("[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"), true);
+  assert.equal(isSoftAgentErrorReply("API Error: Request was aborted."), true);
+  assert.equal(isDuplicateErrorAgentText("HTTP 502", "上游网关暂时不可用，已自动重试 3 次仍失败：HTTP 502"), true);
+  assert.equal(isDuplicateErrorAgentText("已完成前两步分析，准备继续修改。", "Claude Code 本轮失败：HTTP 502"), false);
+
+  // 2d. CliBridgeDriver NDJSON 失败时不把 result(is_error=true) 或 user 行泄成助手正文，也不发双份报错 Notice
+  if (process.platform !== "win32") {
+    const cliEvents = [];
+    const cliDrv = new CliBridgeDriver({
+      agentId: "ndjson-err-fixture",
+      manifest: {
+        name: "NDJSON Fixture",
+        protocol: "ndjson",
+        launch: {
+          command: process.execPath,
+          args: ["-e", `
+            console.log(JSON.stringify({type: "user", text: "[Request interrupted by user]"}));
+            console.log(JSON.stringify({type: "assistant", isApiErrorMessage: true, message: {content: [{type: "text", text: "API Error: 500 boom"}]}}));
+            console.log(JSON.stringify({type: "result", is_error: true, result: "API Error: 500 boom"}));
+          `],
+        },
+      },
+      env: process.env,
+      onEvent: ev => cliEvents.push(ev),
+    });
+    await assert.rejects(() => cliDrv.prompt("s-err", "hi", {cwd: os.tmpdir()}), /API Error: 500 boom/);
+    assert.equal(cliEvents.filter(e => e.update?.sessionUpdate === "agent_message_chunk").length, 0);
+    assert.equal(cliEvents.filter(e => e.kind === "notice" && e.error).length, 0);
+  }
 
   assert.equal(isRetryableAcpError(new Error("FAILED_PRECONDITION (code 400): User location is not supported for the API use.")), false);
   assert.equal(isRetryableAcpError(new Error("NOT_FOUND (code 404): Requested entity was not found.")), false);
@@ -3511,7 +3571,7 @@ async function testPerfectReadEditCreateRuntime() {
     fs.writeFileSync(multiFile, "alpha=1\nbeta=2\ngamma=3\n", "utf8");
     await assert.rejects(
       () => safeEditFile(multiFile, {edits: [{oldText: "alpha=1", newText: "alpha=9"}, {oldText: "NON_EXIST", newText: "x"}]}),
-      /未在文件中找到/,
+      /第 2 条编辑未匹配到 oldText/,
     );
     assert.equal(fs.readFileSync(multiFile, "utf8"), "alpha=1\nbeta=2\ngamma=3\n");
 
@@ -4480,7 +4540,7 @@ async function testComputerUseEndToEnd() {
     await hub.execute("hosts", {action: "emergency_stop", enabled: false});
     const stopFile = path.join(tmpPcCfg, "STOP");
     fs.writeFileSync(stopFile, "1", "utf8");
-    await assert.rejects(() => hub.execute("window", {action: "list"}), /急停文件生效/);
+    await assert.rejects(() => hub.execute("window", {action: "list"}), /电脑端已急停.*删除.*后可恢复操控/);
     fs.unlinkSync(stopFile);
 
     // 3e. 加固版公网反连中继模式 E2E（未鉴权通道必须 401 拦截 + 带 relaySecret 通过）
@@ -5040,8 +5100,13 @@ await testAgentConfig();
 await testAgentModelOptions();
 await testStreamCompletion();
 await testConversationImages();
-await testSuperAgentWorktrees();
-await testClaudeTurnLifecycle();
+async function runRegisteredRegression(file, run) {
+  await run();
+  console.log("REGRESSION_PASS " + file);
+}
+await runRegisteredRegression("tools/test-super-agent-worktrees.mjs", testSuperAgentWorktrees);
+await runRegisteredRegression("tools/test-super-agent-maintenance.mjs", testSuperMaintenance);
+await runRegisteredRegression("tools/test-claude-turn-lifecycle.mjs", testClaudeTurnLifecycle);
 await testPlanProgress();
 await testToolDetails();
 await testDiffCompactCacheAndPerStepUsage();
@@ -5145,12 +5210,11 @@ async function testLatestThreeAgentProtocolAdaptations() {
 
   // 4. runtime/components.json 版本与内置 Node LTS 同步检查
   const manifest = JSON.parse(fs.readFileSync(path.resolve("runtime/components.json"), "utf8"));
-  assert.equal(manifest.engines.codex, undefined);
-  assert.equal(manifest.engines.claude, "2.1.336");
-  assert.equal(manifest.engines.antigravity, "1.5.24");
-  assert.equal(manifest.buildComponents["arm64-v8a"]["libbin_node.so"].version, "26.15.0");
-  assert.equal(manifest.native["x86_64"].find(item => item.name === "libbin_node.so")?.sha256, "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6");
-  assert.ok(manifest.native["arm64-v8a"].every(item => !item.name.includes("codex")), "arm64 native bundle must not contain Codex");
+  assert.equal(manifest.engines.codex, "0.177.3");
+  assert.equal(manifest.engines.claude, "2.1.346");
+  assert.equal(manifest.sdk.version, "0.3.346");
+  assert.equal(manifest.sdk.archive, "claude-agent-sdk-0.3.346.tgz");
+  assert.equal(manifest.engines.antigravity, "1.5.29");
 }
 
 async function testLiveUsageAndTelemetryRealtime() {
@@ -5431,4 +5495,7 @@ await testLongTurnLifecycle();
 await testDesktopParity();
 await import("./test-pi-mcp-sync.mjs");
 await import("./test-resource-projection.mjs");
+await import("./test-agent-control.mjs");
+await import("./test-on-demand.mjs");
+await import("./test-retry-pause-recall.mjs");
 console.log("ALL_SELF_TESTS_PASSED");

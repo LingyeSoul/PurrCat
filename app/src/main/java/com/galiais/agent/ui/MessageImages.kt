@@ -1,7 +1,10 @@
 package com.galiais.agent.ui
 
 import android.graphics.Bitmap
+import android.system.Os
 import android.util.LruCache
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
@@ -23,10 +26,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,7 +67,11 @@ internal val LocalImageDirectory = staticCompositionLocalOf { DEFAULT_WORKSPACE 
 internal val LocalMarkdownImagePreview = staticCompositionLocalOf<((MessageImage) -> Unit)?> { null }
 private const val IMAGE_BYTE_LIMIT = 8 * 1024 * 1024
 
+private const val LOCAL_IMAGE_LIMIT = 48L * 1024 * 1024
+private val imageDecoder = Semaphore(2)
 private const val BITMAP_CACHE_BYTES = 24 * 1024 * 1024
+private const val THUMBNAIL_EDGE = 640
+private const val CACHEABLE_FILE_BYTES = 2L * 1024 * 1024
 private val messageBitmapCache by lazy {
     object : LruCache<String, Bitmap>(BITMAP_CACHE_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int =
@@ -113,11 +116,47 @@ private fun InputStream.readImageBytes(): ByteArray {
     return output.toByteArray()
 }
 
-private suspend fun imageBytes(app: GaliaisApplication, image: MessageImage, directory: String): ByteArray {
+private inline fun cachedBitmap(key: String?, retry: Boolean, decode: () -> Bitmap?): Bitmap? {
+    if (key != null && !retry) messageBitmapCache.get(key)?.let { return it }
+    val bitmap = decode() ?: return null
+    if (key != null && bitmap.allocationByteCount <= BITMAP_CACHE_BYTES - bitmapCacheOverhead(key)) {
+        messageBitmapCache.put(key, bitmap)
+    }
+    return bitmap
+}
+
+/** Always open the current file first. A path, timestamp and size can all survive an edit. */
+internal fun decodeLocalThumbnail(fd: java.io.FileDescriptor): Bitmap? {
+    val length = Os.fstat(fd).st_size
+    if (length !in 1..CACHEABLE_FILE_BYTES) return decodePreviewDescriptor(fd, THUMBNAIL_EDGE)
+    val bytes = ByteArray(length.toInt())
+    var offset = 0
+    while (offset < bytes.size) {
+        val read = Os.pread(fd, bytes, offset, bytes.size - offset, offset.toLong())
+        if (read <= 0) throw java.io.IOException("图片已更改，请重试")
+        offset += read
+    }
+    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+    val key = "thumb:$THUMBNAIL_EDGE:" + Base64.getEncoder().encodeToString(hash)
+    return cachedBitmap(key, retry = false) { decodePreviewBitmap(bytes, THUMBNAIL_EDGE) }
+}
+
+private suspend fun decodeMessageImage(app: GaliaisApplication, image: MessageImage, directory: String, size: Int): Bitmap? {
     app.conversations.messageImages.file(image)?.let { file ->
-        return file.inputStream().use { it.readImageBytes() }
+        require(file.length() <= LOCAL_IMAGE_LIMIT) { "图片超过 48 MB，无法预览" }
+        return decodePreviewFile(file, size)
     }
     val source = image.source.trim().removeSurrounding("<", ">")
+    if (!source.startsWith("data:", true)) parseFileLinkTarget(source)?.let { (path, _) ->
+        val ref = resolveChatFileLink(path, null, directory).ref
+        return app.fileManager.withViewerDescriptor(ref, LOCAL_IMAGE_LIMIT) { fd ->
+            if (size == THUMBNAIL_EDGE) decodeLocalThumbnail(fd) else decodePreviewDescriptor(fd, size)
+        }
+    }
+    return decodePreviewBitmap(imageBytes(source), size)
+}
+
+private fun imageBytes(source: String): ByteArray {
     if (source.startsWith("data:image/", ignoreCase = true)) {
         require(source.length <= 12 * 1024 * 1024) { "图片超过 8 MB，无法预览" }
         val comma = source.indexOf(',')
@@ -126,18 +165,12 @@ private suspend fun imageBytes(app: GaliaisApplication, image: MessageImage, dir
             require(it.size <= IMAGE_BYTE_LIMIT) { "图片超过 8 MB，无法预览" }
         }
     }
-    parseFileLinkTarget(source)?.let { (path, _) ->
-        val ref = resolveChatFileLink(path, null, directory).ref
-        // Request one extra byte so oversized files fail explicitly instead of decoding a truncated copy.
-        return app.fileManager.stageReadableFile(ref, maxBytes = IMAGE_BYTE_LIMIT + 1L)
-            .inputStream().use { it.readImageBytes() }
-    }
     require(source.startsWith("https://", true) || source.startsWith("http://", true)) { "图片地址不受支持" }
     val connection = URI(source).toURL().openConnection() as HttpURLConnection
     try {
         connection.connectTimeout = 10_000
         connection.readTimeout = 15_000
-        require(connection.responseCode in 200..299) { "图片请求失败（HTTP ${connection.responseCode}）" }
+        require(connection.responseCode in 200..299) { "图片请求失败 · HTTP ${connection.responseCode}" }
         require(connection.contentLengthLong <= IMAGE_BYTE_LIMIT) { "图片超过 8 MB，无法预览" }
         return connection.inputStream.use { it.readImageBytes() }
     } finally { connection.disconnect() }
@@ -173,27 +206,21 @@ private fun messageBitmap(image: MessageImage, maxDimension: Int, retry: Int = 0
     val result by produceState(MessageBitmap(), image.source, directory, maxDimension, retry) {
         value = MessageBitmap()
         value = try {
-            val imageBitmap = withContext(Dispatchers.IO) {
-                val immutable = isImmutableImageSource(image.source)
-                val cacheKey = if (immutable) messageBitmapCacheKey(image.source, maxDimension) else null
-                val cached = if (retry == 0 && cacheKey != null) {
-                    messageBitmapCache.get(cacheKey)?.asImageBitmap()
-                } else null
-                cached ?: run {
-                    val bytes = imageBytes(app, image, directory)
-                    val decoded = requireNotNull(decodePreviewBitmap(bytes, maxDimension)) { "图片数据无效或格式不受支持" }
-                    val composed = decoded.asImageBitmap()
-                    if (cacheKey != null && decoded.allocationByteCount <= BITMAP_CACHE_BYTES - bitmapCacheOverhead(cacheKey)) {
-                        messageBitmapCache.put(cacheKey, decoded)
+            val imageBitmap = imageDecoder.withPermit {
+                withContext(Dispatchers.IO) {
+                    val immutable = isImmutableImageSource(image.source)
+                    val cacheKey = if (immutable) messageBitmapCacheKey(image.source, maxDimension) else null
+                    val decoded = cachedBitmap(cacheKey, retry != 0) {
+                        decodeMessageImage(app, image, directory, maxDimension)
                     }
-                    composed
+                    requireNotNull(decoded) { "图片数据无效或格式不受支持" }.asImageBitmap()
                 }
             }
             MessageBitmap(bitmap = imageBitmap)
         } catch (cancel: CancellationException) { throw cancel }
         catch (error: Exception) {
             MessageBitmap(error = when (error) {
-                is java.io.FileNotFoundException -> "图片文件不存在或无法读取"
+                is java.io.FileNotFoundException -> "找不到原图，文件可能已移动或删除"
                 is java.net.SocketTimeoutException -> "图片加载超时，请重试"
                 else -> error.message?.takeIf { it.isNotBlank() } ?: "图片无法读取"
             })
@@ -212,10 +239,11 @@ internal fun MessageImageCard(
     onClickOverride: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     compactTile: Boolean = false,
+    reserveSpace: Boolean = false,
 ) {
     var selected by remember(image.source) { mutableStateOf(false) }
     val openPreview = LocalMarkdownImagePreview.current
-    val result = messageBitmap(image, 640)
+    val result = messageBitmap(image, THUMBNAIL_EDGE)
     val label = image.name.ifBlank { "图片" }
     val handleClick: () -> Unit = {
         when {
@@ -247,6 +275,7 @@ internal fun MessageImageCard(
         Column {
             Box(
                 modifier = if (compactTile) Modifier.fillMaxWidth().aspectRatio(1f)
+                    else if (reserveSpace) Modifier.fillMaxWidth().height(200.dp)
                     else Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 240.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -254,16 +283,16 @@ internal fun MessageImageCard(
                 if (bitmap != null) Image(
                     bitmap, null,
                     Modifier.testTag("message-image-bitmap").then(
-                        if (compactTile) Modifier.fillMaxSize()
+                        if (compactTile || reserveSpace) Modifier.fillMaxSize()
                         else Modifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height),
                     ),
                     contentScale = if (compactTile) ContentScale.Crop else ContentScale.Fit,
                 )
                 else Text(if (result.error != null) "图片加载失败，点击查看详情" else "正在加载图片…",
-                    style = MaterialTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.padding(12.dp))
+                    style = SolTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.padding(12.dp))
             }
             if (showCaption && image.name.isNotBlank()) {
-                Text(image.name, style = MaterialTheme.typography.labelSmall, color = G.inkMuted,
+                Text(image.name, style = SolTheme.typography.labelSmall, color = G.inkMuted,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
             }
         }
@@ -272,11 +301,11 @@ internal fun MessageImageCard(
 }
 
 @Composable
-internal fun MessageImages(images: List<MessageImage>, imageCount: Int, onLongClick: (() -> Unit)? = null) {
+internal fun MessageImages(images: List<MessageImage>, imageCount: Int, reserveSpace: Boolean = false, onLongClick: (() -> Unit)? = null) {
     var previewIndex by remember(images) { mutableStateOf<Int?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (images.size == 1) {
-            MessageImageCard(images.single(), Modifier.widthIn(max = 260.dp), onClickOverride = { previewIndex = 0 }, onLongClick = onLongClick)
+            MessageImageCard(images.single(), Modifier.widthIn(max = 260.dp), onClickOverride = { previewIndex = 0 }, onLongClick = onLongClick, reserveSpace = reserveSpace)
         } else if (images.size > 1) {
             Column(Modifier.widthIn(max = 268.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 images.chunked(2).forEachIndexed { rowIndex, rowImages ->
@@ -342,7 +371,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                 val isCurrentPage = page == currentIndex
                 var retry by remember(page, item.source) { mutableIntStateOf(0) }
                 var containerSize by remember { mutableStateOf(IntSize.Zero) }
-                val result = key(page, item.source) { messageBitmap(item, 2048, retry) }
+                val result = key(page, item.source) { messageBitmap(item, 4096, retry) }
                 val bitmap = result.bitmap
                 Box(
                     Modifier
@@ -491,12 +520,11 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                                     shape = CircleShape,
                                     color = Color.White.copy(alpha = 0.16f),
                                     shadowElevation = 0.dp,
-                                    tonalElevation = 0.dp,
                                 ) {
                                     Text(
                                         "重新加载",
                                         color = Color.White,
-                                        style = MaterialTheme.typography.labelLarge,
+                                        style = SolTheme.typography.labelLarge,
                                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                                     )
                                 }
@@ -524,7 +552,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                     Text(
                         current.name.ifBlank { "图片" },
                         color = Color.White,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = SolTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -537,12 +565,11 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                             color = Color.White.copy(alpha = 0.16f),
                             contentColor = Color.White,
                             shadowElevation = 0.dp,
-                            tonalElevation = 0.dp,
                         ) {
                             Text(
                                 "${String.format(Locale.US, "%.1f", scale)}× 复位",
                                 maxLines = 1,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = SolTheme.typography.labelMedium,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                             )
                         }
@@ -556,7 +583,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                             .clickable(role = Role.Button, onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(GaliaisIcons.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        SolIcon(GaliaisIcons.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -588,7 +615,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
+                                SolIcon(
                                     GaliaisIcons.ChevronRight,
                                     contentDescription = null,
                                     tint = Color.White.copy(alpha = if (currentIndex > 0) 1f else 0.32f),
@@ -598,7 +625,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                             Text(
                                 "${currentIndex + 1} / ${images.size}",
                                 color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = SolTheme.typography.labelMedium,
                                 modifier = Modifier.padding(horizontal = 6.dp),
                             )
                             Box(
@@ -611,7 +638,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
+                                SolIcon(
                                     GaliaisIcons.ChevronRight,
                                     contentDescription = null,
                                     tint = Color.White.copy(alpha = if (currentIndex < images.lastIndex) 1f else 0.32f),

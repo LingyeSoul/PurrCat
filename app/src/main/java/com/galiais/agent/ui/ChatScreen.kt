@@ -1,5 +1,15 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.BuildConfig.APP_NAME
+import com.galiais.agent.ui.ds.SolTextRole
+import com.galiais.agent.ui.ds.SolActionFeedback
+import com.galiais.agent.ui.ds.SolActionState
+import com.galiais.agent.ui.ds.SolActionSurface
+import com.galiais.agent.ui.ds.SolButtonVariant
+import com.galiais.agent.ui.ds.SolTone
+import com.galiais.agent.ui.ds.rememberSolToneColors
+import com.galiais.agent.ui.ds.solLazyListEdgeFade
+import androidx.compose.ui.semantics.paneTitle
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import com.galiais.agent.engine.numberArtifactVersions
@@ -73,13 +83,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -115,10 +118,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -146,7 +149,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.ArtifactKind
@@ -656,7 +658,7 @@ fun ChatScreen(
         scope.launch {
             val doc = try { loadDocumentAttachment(context, uri) } catch (_: Exception) { null }
             if (doc == null) {
-                app.conversations.notify("无法读取文档，或大小超过限制（PDF ≤5MB，文本 ≤512KB）")
+                app.conversations.notify("无法读取文档。PDF 不能超过 5 MB，文本不能超过 512 KB")
             } else {
                 composer.document = PendingClaudeDocument(doc.name, doc.mimeType, doc.data, doc.isPdf)
             }
@@ -1990,6 +1992,15 @@ fun ChatScreen(
         sendComposerDraft(steerTurnId = expectedTurnId)
     }
 
+    fun submitQueue() {
+        val queuedText = composer.value.text.trim()
+        if (queuedText.isEmpty() || attachments.isNotEmpty() || composer.document != null || !composerState.canQueue) return
+        haptics.confirm()
+        replaceDraft("")
+        app.settings.setConversationDraft(key.route, "")
+        app.conversations.enqueue(key, queuedText)
+    }
+
     fun copyMarkdownArchive() {
         scope.launch {
             try {
@@ -2212,17 +2223,17 @@ fun ChatScreen(
         modifier = Modifier.fillMaxSize().galiaisCanvasBackground(),
         snackbarHost = { GaliaisSnackbarHost(snackbar) },
         topBar = {
-            Surface(color = if (D.material) MaterialTheme.colorScheme.surface else G.canvas) {
+            Surface(color = G.canvas) {
                 Column(Modifier.fillMaxWidth().statusBarsPadding()) {
                     val windowWidth = LocalWindowInfo.current.containerSize.width
                     val headerWidth = with(LocalDensity.current) { windowWidth.toDp() / fontScale.coerceAtLeast(1f) }
                     Row(
-                        modifier = Modifier.fillMaxWidth().height(if (D.material) 64.dp else 56.dp).padding(start = 4.dp, end = 6.dp),
+                        modifier = Modifier.fillMaxWidth().height(54.dp).padding(start = 4.dp, end = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         IconButton(onClick = onBack) {
-                            Icon(GaliaisIcons.ArrowBack, contentDescription = "返回", tint = G.ink, modifier = Modifier.size(20.dp))
+                            SolIcon(GaliaisIcons.ArrowBack, contentDescription = "返回", tint = G.ink, modifier = Modifier.size(20.dp))
                         }
                         Column(
                             Modifier.weight(1f).clip(D.shape(8.dp)).clickable { ui.showInfo = true }.padding(vertical = 2.dp),
@@ -2230,7 +2241,7 @@ fun ChatScreen(
                         ) {
                             Text(
                                 state?.summary?.title ?: "会话",
-                                style = MaterialTheme.typography.titleMedium,
+                                style = SolTheme.typography.titleMedium,
                                 color = G.ink,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -2268,7 +2279,7 @@ fun ChatScreen(
                                 PulsingDot(if (hasWaitingDelegation) G.warning else G.claude, size = 6.dp)
                                 Text(
                                     "$activeAgentsBadgeCount",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = SolTheme.typography.labelSmall,
                                     color = if (hasWaitingDelegation) G.warning else G.claude,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -2282,10 +2293,10 @@ fun ChatScreen(
                             onClick = { showBrowserUsePanel() },
                             modifier = Modifier.testTag("chat-browser-use"),
                         ) {
-                            Icon(GaliaisIcons.Globe, contentDescription = "打开浏览器使用", tint = G.inkMuted, modifier = Modifier.size(20.dp))
+                            SolIcon(GaliaisIcons.Globe, contentDescription = "打开浏览器使用", tint = G.inkMuted, modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = { ui.showInfo = true }) {
-                            Icon(GaliaisIcons.MoreHoriz, contentDescription = "更多操作", tint = G.inkMuted, modifier = Modifier.size(20.dp))
+                            SolIcon(GaliaisIcons.MoreHoriz, contentDescription = "更多操作", tint = G.inkMuted, modifier = Modifier.size(20.dp))
                         }
                     }
                     if (sessionUi.showMessageSearch) {
@@ -2329,7 +2340,7 @@ fun ChatScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text("并行对比", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                            Text("并行对比", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                             arenaSiblings.forEach { sib ->
                                 val active = sib == key
                                 val sibRunning = app.conversations.state(sib)?.running == true
@@ -2347,7 +2358,7 @@ fun ChatScreen(
                                     if (sibRunning) PulsingDot(if (active) G.onAccent else G.warning, size = 6.dp)
                                     Text(
                                         sib.engine.label,
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = SolTheme.typography.labelSmall,
                                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                         color = if (active) G.onAccent else G.ink,
                                     )
@@ -2390,8 +2401,8 @@ fun ChatScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(GaliaisIcons.AlertTriangle, contentDescription = null, tint = G.danger, modifier = Modifier.size(16.dp))
-                        Text("运行环境未就绪：${runtime.message}", style = MaterialTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
+                        SolIcon(GaliaisIcons.AlertTriangle, contentDescription = null, tint = G.danger, modifier = Modifier.size(16.dp))
+                        Text("运行环境未就绪：${runtime.message}", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
                         if (!runtime.busy && runtime.bound) {
                             TagPill("启动", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
                         } else if (runtime.busy && runtime.progress != null) {
@@ -2408,10 +2419,10 @@ fun ChatScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(GaliaisIcons.AlertTriangle, contentDescription = null, tint = G.warning, modifier = Modifier.size(16.dp))
+                        SolIcon(GaliaisIcons.AlertTriangle, contentDescription = null, tint = G.warning, modifier = Modifier.size(16.dp))
                         Text(
                             if (deleted) "此会话的服务商不可用，请重新选择。" else "服务商「${activeProvider.name}」已停用。",
-                            style = MaterialTheme.typography.bodySmall,
+                            style = SolTheme.typography.bodySmall,
                             color = G.ink,
                             modifier = Modifier.weight(1f),
                         )
@@ -2427,8 +2438,8 @@ fun ChatScreen(
                     padding = PaddingValues(12.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.warning, modifier = Modifier.size(18.dp))
-                        Text("恢复 Claude Code 会话需信任此项目，并允许加载项目配置与钩子。", style = MaterialTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f))
+                        SolIcon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.warning, modifier = Modifier.size(18.dp))
+                        Text("恢复 Claude Code 会话需信任此项目，并允许加载项目配置与钩子。", style = SolTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f))
                         PrimaryPillButton("信任", onClick = { app.settings.trust(cwd) })
                     }
                 }
@@ -2659,16 +2670,13 @@ fun ChatScreen(
                         SmartRefreshRateController.notifyStreamingBurst(SmartRefreshRateController.CONTENT_ACTIVITY_COOLDOWN_MS)
                     }
                 }
-                val hasTopGlassOverlap by remember(list) { derivedStateOf { list.canScrollBackward } }
                 val hasBottomGlassOverlap by remember(list) { derivedStateOf { list.canScrollForward } }
                 val listScrolling by remember(list) { derivedStateOf { list.isScrollInProgress } }
                 val pullMotionActive by remember(timelineUi.pullOffsetState) { derivedStateOf { timelineUi.pullOffsetState.floatValue > 0.5f } }
                 KeepHighRefreshWhile(listScrolling || pullMotionActive)
-                // 仅在转场动画结束、首屏稳定且边缘确实有滚入内容时才录制离屏层与执行 AGSL 模糊；
-                // 260ms 推入转场期与流式静止期自动使用零开销静态渐变，杜绝入场帧现场编译着色器与离屏重录。
+                // 只有悬浮输入区需要采样消息。贴底时直接绘制列表，转场和流式静止时使用渐变。
                 val liveGlassBlurActive = timelineUi.initialPositioned && navTransitionSettled && progressiveGlassEnabled &&
-                    (hasTopGlassOverlap || hasBottomGlassOverlap) &&
-                    (!isTurnRunning || listScrolling)
+                    hasBottomGlassOverlap && (!isTurnRunning || listScrolling)
                 CompositionLocalProvider(
                     LocalChatReadingHorizontalPadding provides readingSidePad,
                     LocalFileLinkHandler provides openFileLink,
@@ -2746,21 +2754,6 @@ fun ChatScreen(
                         CompactActionButton("重新加载", onClick = { app.conversations.open(key) })
                     }
                 }
-                // 顶部轻柔过渡边缘：仅在用户开启磨砂边缘且列表可向上回滚时以极浅 10dp 柔和过渡，绝不在实心顶栏下方遮挡首行文字
-                ProgressiveGlassEdgeOverlay(
-                    captureLayer = timelineCaptureLayer,
-                    fromTop = true,
-                    enabled = liveGlassBlurActive && hasTopGlassOverlap,
-                    visible = settings.progressiveGlassChrome && hasTopGlassOverlap,
-                    tintColor = G.canvas,
-                    maxBlurRadius = 6.dp,
-                    tintStrength = if (G.dark) 0.42f else 0.48f,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(10.dp),
-                )
-                // 顶部下拉加载胶囊与错误重试胶囊置于磨砂边缘之上，避免顶部模糊层遮雾覆盖
                 if (hasMoreHistory || isPreparingEarlier) {
                     HistoryPullIndicator(
                         pullOffsetProvider = pullOffsetProvider,
@@ -2790,20 +2783,16 @@ fun ChatScreen(
                         onClick = { loadEarlier(false) },
                     )
                 }
-                // 底部输入框后方渐进磨砂景深层：仅在下方存在待滚动内容时启用 AGSL 模糊，位于底端空白区时零开销渐变
-                ProgressiveGlassEdgeOverlay(
-                    captureLayer = timelineCaptureLayer,
-                    fromTop = false,
-                    enabled = liveGlassBlurActive && hasBottomGlassOverlap,
-                    visible = hasBottomGlassOverlap,
-                    tintColor = G.canvas,
-                    maxBlurRadius = 16.dp,
-                    tintStrength = if (G.dark) 0.74f else 0.80f,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height((composerBottomPadDp + 18.dp).coerceIn(72.dp, 190.dp)),
-                )
+                if (hasBottomGlassOverlap) {
+                    ChatComposerGlassOverlay(
+                        captureLayer = timelineCaptureLayer,
+                        enabled = liveGlassBlurActive,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height((composerBottomPadDp + 18.dp).coerceIn(72.dp, 190.dp)),
+                    )
+                }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showScrollDown || timelineUi.showPositionRetry,
                     enter = GaliaisMotion.fabEnter,
@@ -2860,7 +2849,6 @@ fun ChatScreen(
                                 G.borderStrong.copy(alpha = if (G.dark) 0.78f else 0.68f),
                             ),
                             shadowElevation = 0.dp,
-                            tonalElevation = 0.dp,
                         ) {
                             Column(
                                 modifier = Modifier
@@ -2881,11 +2869,11 @@ fun ChatScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Icon(slashCommandIcon(cmd), contentDescription = null, tint = G.accent, modifier = Modifier.size(15.dp))
+                                            SolIcon(slashCommandIcon(cmd), contentDescription = null, tint = G.accent, modifier = Modifier.size(15.dp))
                                             TagPill("/${cmd.name}", fg = G.onAccentContainer, bg = G.accentContainer)
                                             Text(
                                                 cmd.description.ifBlank { "执行 /${cmd.name}" },
-                                                style = MaterialTheme.typography.bodySmall,
+                                                style = SolTheme.typography.bodySmall,
                                                 color = G.inkMuted,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -2910,13 +2898,13 @@ fun ChatScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Icon(
+                                            SolIcon(
                                                 if (isDir) GaliaisIcons.Folder else GaliaisIcons.FileLines,
                                                 contentDescription = null,
                                                 tint = if (isDir) G.accent else G.inkMuted,
                                                 modifier = Modifier.size(15.dp),
                                             )
-                                            Text(rel, fontFamily = Mono, fontSize = 12.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                            Text(rel, style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                         }
                                     }
                                 }
@@ -3033,14 +3021,14 @@ fun ChatScreen(
                                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                 Text(
                                                     "Guardian 拦截：${denied.summary}",
-                                                    style = MaterialTheme.typography.labelMedium,
+                                                    style = SolTheme.typography.labelMedium,
                                                     color = G.warning,
                                                     fontWeight = FontWeight.SemiBold,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                                 denied.rationale?.let { rat ->
-                                                    Text(rat, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                    Text(rat, style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                                 }
                                             }
                                             TagPill("单次放行", fg = G.onWarning, bg = G.warning, onClick = {
@@ -3068,8 +3056,8 @@ fun ChatScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Icon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.accent, modifier = Modifier.size(14.dp))
-                                            Text(safeMsg, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            SolIcon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.accent, modifier = Modifier.size(14.dp))
+                                            Text(safeMsg, style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
                                 }
@@ -3087,10 +3075,10 @@ fun ChatScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Icon(GaliaisIcons.Stop, contentDescription = null, tint = G.danger, modifier = Modifier.size(12.dp))
+                                            SolIcon(GaliaisIcons.Stop, contentDescription = null, tint = G.danger, modifier = Modifier.size(12.dp))
                                             Text(
-                                                "继续长按 ${remainSec} 秒强制停止（松开即暂停）",
-                                                style = MaterialTheme.typography.labelSmall,
+                                                "再按住 ${remainSec} 秒强制停止，松开暂停",
+                                                style = SolTheme.typography.labelSmall,
                                                 color = G.danger,
                                                 fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
@@ -3113,10 +3101,10 @@ fun ChatScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Icon(GaliaisIcons.Pause, contentDescription = null, tint = G.warning, modifier = Modifier.size(13.dp))
+                                            SolIcon(GaliaisIcons.Pause, contentDescription = null, tint = G.warning, modifier = Modifier.size(13.dp))
                                             Text(
-                                                if (draft.isNotBlank()) "任务已暂停 · 点击继续将附带当前输入" else "任务已暂停 · 可一键继续或输入补充指令",
-                                                style = MaterialTheme.typography.labelSmall,
+                                                if (draft.isNotBlank()) "继续任务时将发送当前输入" else "任务已暂停，可继续或补充指令",
+                                                style = SolTheme.typography.labelSmall,
                                                 color = G.ink,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -3139,8 +3127,9 @@ fun ChatScreen(
                                         }
                                     }
                                 }
-                                // 活跃目标 / Codex 原生队列 / Claude 后台任务与 Ctrl+B / 下一条提示词预测快捷栏
-                                val queueCount = state?.queuedSubmissions?.size ?: 0
+                                // 活跃目标 / Claude 后台任务与 Ctrl+B / 下一条提示词预测快捷栏
+                                val queuedSubmissions = state?.queuedSubmissions.orEmpty()
+                                val canSteer = composerState.canSendPrimary && composerState.primaryAction == ComposerPrimaryAction.STEER
                                 val activeClaudeBgCount = if (key.engine.isClaudeFamily) {
                                     state?.backgroundTasks?.count { it.status == "running" || it.status == "in_progress" } ?: 0
                                 } else 0
@@ -3152,9 +3141,7 @@ fun ChatScreen(
                                     )
                                 val prediction = if (draft.isBlank() && state?.running != true) state?.nextPromptPrediction else null
                                 ChatComposerShortcutStrip(
-                                    engine = key.engine,
                                     activeGoal = state?.activeGoal,
-                                    queueCount = queueCount,
                                     activeClaudeBgCount = activeClaudeBgCount,
                                     showClaudeBg = showClaudeBg,
                                     prediction = prediction,
@@ -3174,6 +3161,49 @@ fun ChatScreen(
                                         composerFocus.requestFocus()
                                     },
                                 )
+                                // 外置排队托盘 + 运行中投递条（严格位于输入框外部上方，对标 Codex Desktop / Claude Code Desktop）
+                                ChatQueueAndSteerDock(
+                                    queuedSubmissions = queuedSubmissions,
+                                    isRunning = isRunning,
+                                    canSteerMode = canSteerMode,
+                                    canSteer = canSteer,
+                                    canQueue = composerState.canQueue,
+                                    onQueue = ::submitQueue,
+                                    onSteer = ::submitSteer,
+                                    onRecallQueued = { item ->
+                                        if (item.editable && draft.isBlank() && attachments.isEmpty() && composer.document == null) {
+                                            scope.launch {
+                                                runCatching { app.conversations.deleteQueuedMessage(key, item.id) }
+                                                    .onSuccess {
+                                                        replaceDraft(item.text)
+                                                        composerFocus.requestFocus()
+                                                    }
+                                                    .onFailure { app.conversations.notify("回填排队消息失败：${it.message}") }
+                                            }
+                                        } else {
+                                            ui.showQueueTasksSheet = true
+                                        }
+                                    },
+                                    onSteerQueued = { id ->
+                                        scope.launch {
+                                            runCatching { app.conversations.steerQueuedNow(key, id) }
+                                                .onFailure { app.conversations.notify("立即引导失败：${it.message}") }
+                                        }
+                                    },
+                                    onStartQueued = { id ->
+                                        scope.launch {
+                                            runCatching { app.conversations.startQueuedNow(key, id) }
+                                                .onFailure { app.conversations.notify("立即发送失败：${it.message}") }
+                                        }
+                                    },
+                                    onDeleteQueued = { id ->
+                                        scope.launch {
+                                            runCatching { app.conversations.deleteQueuedMessage(key, id) }
+                                                .onFailure { app.conversations.notify("移除失败：${it.message}") }
+                                        }
+                                    },
+                                    onOpenQueueManager = { ui.showQueueTasksSheet = true },
+                                )
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -3190,13 +3220,11 @@ fun ChatScreen(
                     val fieldEnabled = composerState.canEditDraft
                     val hasPayload = draft.isNotBlank() || attachments.isNotEmpty() || composer.document != null
                     val canSend = composerState.canSendPrimary && composerState.primaryAction != ComposerPrimaryAction.STEER
-                    val canSteer = composerState.canSendPrimary && composerState.primaryAction == ComposerPrimaryAction.STEER
                     val isEditingMode = editingId != null
                     val composerBorderColor by animateColorAsState(
                         targetValue = when {
                             isEditingMode -> G.accent
-                            canSteer -> agentAccent(key.engine)
-                            hasPayload -> G.accent.copy(alpha = 0.65f)
+                            hasPayload -> G.accent.copy(alpha = 0.58f)
                             else -> G.borderStrong
                         },
                         animationSpec = tween(180),
@@ -3218,16 +3246,15 @@ fun ChatScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .analyticalGlassShadow(
-                                cornerRadius = D.radius(if (D.material) 28.dp else 22.dp),
+                                cornerRadius = D.radius(22.dp),
                                 blurRadius = 14.dp,
                                 offsetY = 4.dp,
                                 enabled = settings.progressiveGlassChrome && navTransitionSettled,
                             ),
                         shape = D.composerShape,
-                        color = if (D.material) MaterialTheme.colorScheme.surfaceContainerHigh else G.surface,
-                        border = if (D.material && !isEditingMode && !canSteer && !hasPayload) null else BorderStroke(if (isEditingMode) 1.5.dp else 1.dp, composerBorderColor),
+                        color = G.surface,
+                        border = BorderStroke(if (isEditingMode) 1.5.dp else 1.dp, composerBorderColor),
                         shadowElevation = 0.dp,
-                        tonalElevation = 0.dp,
                     ) {
                         Column(Modifier.padding(start = 15.dp, end = 11.dp, top = 12.dp, bottom = 9.dp)) {
                             AnimatedVisibility(visible = isEditingMode) {
@@ -3244,7 +3271,7 @@ fun ChatScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Icon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(14.dp))
+                                            SolIcon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(14.dp))
                                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
@@ -3252,7 +3279,7 @@ fun ChatScreen(
                                                 ) {
                                                     Text(
                                                         if (!hasEarlierHistory && !hasLocalHistory) "编辑第 $turnNum 轮并重发" else "编辑此轮并重发",
-                                                        style = MaterialTheme.typography.labelMedium,
+                                                        style = SolTheme.typography.labelMedium,
                                                         color = G.accent,
                                                         fontWeight = FontWeight.SemiBold,
                                                         maxLines = 1,
@@ -3260,14 +3287,14 @@ fun ChatScreen(
                                                     if (laterCount > 0) {
                                                         Text(
                                                             "将重置后续 $laterCount 轮",
-                                                            style = MaterialTheme.typography.labelSmall,
+                                                            style = SolTheme.typography.labelSmall,
                                                             color = G.warning,
                                                             maxLines = 1,
                                                         )
                                                     } else if (composer.missingImages > 0) {
                                                         Text(
                                                             "${composer.missingImages} 张原图未缓存",
-                                                            style = MaterialTheme.typography.labelSmall,
+                                                            style = SolTheme.typography.labelSmall,
                                                             color = G.inkMuted,
                                                             maxLines = 1,
                                                         )
@@ -3276,7 +3303,7 @@ fun ChatScreen(
                                                 if (target.text.isNotBlank()) {
                                                     Text(
                                                         target.text.replace('\n', ' '),
-                                                        style = MaterialTheme.typography.labelSmall,
+                                                        style = SolTheme.typography.labelSmall,
                                                         color = G.inkMuted,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
@@ -3291,7 +3318,7 @@ fun ChatScreen(
                                                     .clickable(role = Role.Button) { cancelEditMode() },
                                                 contentAlignment = Alignment.Center,
                                             ) {
-                                                Icon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(14.dp))
+                                                SolIcon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(14.dp))
                                             }
                                         }
                                     }
@@ -3305,7 +3332,7 @@ fun ChatScreen(
                                 ) {
                                     Text(
                                         "插件驱动「${key.engine.label}」已卸载、停用或处于安全模式，当前为只读模式；可继续浏览、导出或删除此会话。",
-                                        style = MaterialTheme.typography.bodySmall,
+                                        style = SolTheme.typography.bodySmall,
                                         color = G.warning,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                                     )
@@ -3340,17 +3367,17 @@ fun ChatScreen(
                                     }
                                 }
                                 if (composer.document != null && attachments.isNotEmpty()) {
-                                    Text("本次发送文档，图片保留供下一条消息发送", style = MaterialTheme.typography.labelSmall,
+                                    Text("本次发送文档，图片保留供下一条消息发送", style = SolTheme.typography.labelSmall,
                                         color = G.inkMuted, modifier = Modifier.padding(bottom = 6.dp))
                                 }
                             }
-                            if (!pluginDriverMissing && (hasPayload || composerState.blockReason == SendBlockReason.REVERTING)) composerState.blockBannerText?.let { banner ->
+                            if (shouldShowInlineBlockBanner(pluginDriverMissing, hasPayload, composerState)) composerState.blockBannerText?.let { banner ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Text(banner, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                                    Text(banner, style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                                     when (composerState.blockReason) {
                                         SendBlockReason.PROVIDER_DELETED, SendBlockReason.PROVIDER_DISABLED ->
                                             CompactActionButton(text = "切换服务商", tonal = true, onClick = { ui.showModelSheet = true })
@@ -3383,8 +3410,7 @@ fun ChatScreen(
                                         val lineCnt = draft.count { it == '\n' } + 1
                                         Text(
                                             "${draft.length} 字 · ${lineCnt} 行 · ≈${estimatePromptTokens(draft)} tok",
-                                            fontFamily = Mono,
-                                            fontSize = 11.sp,
+                                            style = SolTextRole.CodeCaption.style(),
                                             color = G.inkSubtle,
                                         )
                                     }
@@ -3394,7 +3420,7 @@ fun ChatScreen(
                                     Spacer(Modifier.weight(1f))
                                     Text(
                                         "全屏编辑",
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = SolTheme.typography.labelSmall,
                                         color = G.accent,
                                         fontWeight = FontWeight.Medium,
                                         modifier = Modifier
@@ -3409,13 +3435,13 @@ fun ChatScreen(
                                 if (draft.isEmpty()) {
                                     Text(
                                         when {
-                                            pluginDriverMissing -> "插件驱动未加载（只读历史模式）"
+                                            pluginDriverMissing -> "插件未加载，仅可查看历史记录"
                                             isEditingMode -> "修改消息内容后点击重发…"
                                             canSteerMode -> "补充指令，调整当前任务…"
                                             isRunning -> "${key.engine.label} 正在工作…"
                                             else -> "和 ${key.engine.label} 一起工作"
                                         },
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = SolTheme.typography.bodyLarge,
                                         color = G.inkSubtle,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -3430,9 +3456,9 @@ fun ChatScreen(
                                     },
                                     enabled = fieldEnabled,
                                     visualTransformation = composerVisualTransformation,
-                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                    textStyle = SolTheme.typography.bodyLarge.copy(
                                         color = G.ink,
-                                        fontFamily = if (settings.editorMonospace) Mono else MaterialTheme.typography.bodyLarge.fontFamily,
+                                        fontFamily = if (settings.editorMonospace) Mono else SolTheme.typography.bodyLarge.fontFamily,
                                     ),
                                     cursorBrush = SolidColor(G.accent),
                                     maxLines = if (requests.isNotEmpty()) 2 else 6,
@@ -3441,71 +3467,24 @@ fun ChatScreen(
                                         .focusRequester(composerFocus)
                                         .onPreviewKeyEvent { ev ->
                                             if (settings.enterToSend && ev.type == KeyEventType.KeyDown && ev.key == Key.Enter && !ev.isShiftPressed) {
-                                                if (canSend) { submitMessage(); true }
-                                                else if (canSteer) { submitSteer(); true }
-                                                else false
+                                                when {
+                                                    canSend -> { submitMessage(); true }
+                                                    ev.isAltPressed && composerState.canQueue -> { submitQueue(); true }
+                                                    canSteer -> { submitSteer(); true }
+                                                    composerState.canQueue -> { submitQueue(); true }
+                                                    else -> false
+                                                }
                                             } else false
                                         },
                                 )
                             }
 
                             Spacer(Modifier.height(10.dp))
-                            if (canSteer || composerState.canQueue) {
-                                val runBarAccent = agentAccent(key.engine)
-                                val runBarTint = agentTint(key.engine)
-                                val runBarShape = D.shape(10.dp)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 7.dp)
-                                        .clip(runBarShape)
-                                        .background(runBarTint)
-                                        .border(D.hairline, runBarAccent.copy(alpha = if (G.dark) 0.30f else 0.22f), runBarShape)
-                                        .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    StatusProgressArc(color = runBarAccent, size = 12.dp, strokeWidth = 1.7.dp)
-                                    Text(
-                                        "任务运行中",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = G.ink,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (composerState.canQueue) {
-                                        TagPill(
-                                            text = "排队",
-                                            fg = runBarAccent,
-                                            bg = G.surface,
-                                            border = runBarAccent.copy(alpha = if (G.dark) 0.44f else 0.34f),
-                                            onClick = {
-                                                val queuedText = composer.value.text.trim()
-                                                if (queuedText.isEmpty() || attachments.isNotEmpty() || composer.document != null || !composerState.canQueue) return@TagPill
-                                                replaceDraft("")
-                                                app.settings.setConversationDraft(key.route, "")
-                                                app.conversations.enqueue(key, queuedText)
-                                            },
-                                        )
-                                    }
-                                    if (canSteer) {
-                                        TagPill(
-                                            text = "引导",
-                                            fg = readableOn(runBarAccent),
-                                            bg = runBarAccent,
-                                            onClick = { submitSteer() },
-                                        )
-                                    }
-                                }
-                            }
                             // 极简无框单行底栏（对标 ChatGPT App）：左 `+` + 权限纯图标，右纯文字「模型 档位」+ 无框上下文环，有输入/运行时弹出唯一实心 ↑/■ 主钮
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(if (D.material) 38.dp else 36.dp),
+                                    .height(36.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -3537,7 +3516,7 @@ fun ChatScreen(
                                             ) {
                                                 GaliaisMenuRow(
                                                     title = "添加图片",
-                                                    subtitle = if (attachments.isEmpty()) "支持相册多选，最多 ${DraftAttachmentStore.MAX_IMAGES} 张" else "支持多选（已选 ${attachments.size}/${DraftAttachmentStore.MAX_IMAGES} 张）",
+                                                    subtitle = if (attachments.isEmpty()) "支持相册多选，最多 ${DraftAttachmentStore.MAX_IMAGES} 张" else "已选 ${attachments.size}/${DraftAttachmentStore.MAX_IMAGES} 张",
                                                     icon = GaliaisIcons.Image,
                                                     onClick = { ui.attachMenu = false; launchImagePicker() },
                                                 )
@@ -3594,8 +3573,8 @@ fun ChatScreen(
                                                     GaliaisMenuRow(
                                                         title = when {
                                                             conversationArtifacts.isEmpty() -> "会话产物"
-                                                            hasEarlierHistory -> "会话产物（${conversationArtifacts.size}+）"
-                                                            else -> "会话产物（${conversationArtifacts.size}）"
+                                                            hasEarlierHistory -> "会话产物 · ${conversationArtifacts.size}+"
+                                                            else -> "会话产物 · ${conversationArtifacts.size}"
                                                         },
                                                         subtitle = "打开离线产物工作台查看全部结果",
                                                         icon = GaliaisIcons.Layers,
@@ -3605,8 +3584,8 @@ fun ChatScreen(
                                                 if (hasDiffs || hasEarlierHistory) {
                                                     GaliaisMenuRow(
                                                         title = when {
-                                                            editedFileCount > 0 && hasEarlierHistory -> "文件改动（$editedFileCount+）"
-                                                            editedFileCount > 0 -> "文件改动（$editedFileCount）"
+                                                            editedFileCount > 0 && hasEarlierHistory -> "文件改动 · $editedFileCount+"
+                                                            editedFileCount > 0 -> "文件改动 · $editedFileCount"
                                                             else -> "文件改动"
                                                         },
                                                         subtitle = "查看本次会话的文件修改与差异",
@@ -3618,7 +3597,7 @@ fun ChatScreen(
                                                     Hairline(Modifier.padding(vertical = 2.dp))
                                                     Text(
                                                         "插件快捷动作",
-                                                        style = MaterialTheme.typography.labelSmall,
+                                                        style = SolTheme.typography.labelSmall,
                                                         color = G.inkMuted,
                                                         fontWeight = FontWeight.SemiBold,
                                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
@@ -3733,8 +3712,8 @@ fun ChatScreen(
                                                     maxWidth = 272.dp,
                                                 ) {
                                                     Text(
-                                                        "工作模式",
-                                                        style = MaterialTheme.typography.labelSmall,
+                                                        if (state?.running == true) "工作模式 · 下轮生效" else "工作模式",
+                                                        style = SolTheme.typography.labelSmall,
                                                         color = G.inkMuted,
                                                         fontWeight = FontWeight.SemiBold,
                                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -3769,7 +3748,7 @@ fun ChatScreen(
                                                     }
                                                     Text(
                                                         "执行审批策略",
-                                                        style = MaterialTheme.typography.labelSmall,
+                                                        style = SolTheme.typography.labelSmall,
                                                         color = G.inkMuted,
                                                         fontWeight = FontWeight.SemiBold,
                                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -3837,7 +3816,7 @@ fun ChatScreen(
                                                 ) {
                                                     Text(
                                                         "权限模式",
-                                                        style = MaterialTheme.typography.labelSmall,
+                                                        style = SolTheme.typography.labelSmall,
                                                         color = G.inkMuted,
                                                         fontWeight = FontWeight.SemiBold,
                                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -3908,7 +3887,7 @@ fun ChatScreen(
                                                 ) {
                                                     Text(
                                                         "Antigravity 执行权限模式",
-                                                        style = MaterialTheme.typography.labelSmall,
+                                                        style = SolTheme.typography.labelSmall,
                                                         color = G.inkMuted,
                                                         fontWeight = FontWeight.SemiBold,
                                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -3916,7 +3895,7 @@ fun ChatScreen(
                                                     listOf(
                                                         Triple("default", "默认询问", "编辑文件与终端命令均先确认"),
                                                         Triple("accept-edits", "自动允许编辑", "自动放行工作区改动，命令询问"),
-                                                        Triple("auto", "智能自动", "编辑与安全命令自动放行"),
+                                                        Triple("auto", "自动审批", "编辑与安全命令自动放行"),
                                                         Triple("plan", "计划模式", "先分析规划再执行修改"),
                                                         Triple("bypass", "完全访问", "跳过全部工具权限确认"),
                                                     ).forEach { (id, label, desc) ->
@@ -3983,7 +3962,7 @@ fun ChatScreen(
                                                     if (acpModes.isNotEmpty()) {
                                                         Text(
                                                             "${key.engine.label} 会话模式",
-                                                            style = MaterialTheme.typography.labelSmall,
+                                                            style = SolTheme.typography.labelSmall,
                                                             color = G.inkMuted,
                                                             fontWeight = FontWeight.SemiBold,
                                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -4004,7 +3983,7 @@ fun ChatScreen(
                                                     if (caps.approval) {
                                                         Text(
                                                             "执行权限",
-                                                            style = MaterialTheme.typography.labelSmall,
+                                                            style = SolTheme.typography.labelSmall,
                                                             color = G.inkMuted,
                                                             fontWeight = FontWeight.SemiBold,
                                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -4079,8 +4058,10 @@ fun ChatScreen(
                                                 preferAbove = true,
                                                 alignEnd = true,
                                                 minWidth = 264.dp,
-                                                maxWidth = 316.dp,
+                                                maxWidth = 344.dp,
+                                                maxHeight = 536.dp,
                                                 contentPadding = PaddingValues(8.dp),
+                                                scrollContent = false,
                                             ) {
                                                 ModelSwitcherPopoverContent(
                                                     engine = key.engine,
@@ -4211,14 +4192,14 @@ fun ChatScreen(
             onOrchestrate = if (runtime.ready && !cwd.isNullOrBlank()) ({ ui.showSuperAgentBoard = true }) else null,
             onViewDiffs = if (hasDiffs || hasEarlierHistory) ({ ui.showDiffs = true }) else null,
             diffsSubtitle = when {
-                editedFileCount > 0 && hasEarlierHistory -> "已加载 $editedFileCount 个文件（含更早历史）"
+                editedFileCount > 0 && hasEarlierHistory -> "已加载 $editedFileCount 个文件，含历史改动"
                 editedFileCount > 0 -> "共 $editedFileCount 个改动文件"
                 hasDiffs -> "查看会话中的文件差异"
                 else -> "查看更早历史中的文件改动"
             },
             onViewArtifacts = if (conversationArtifacts.isNotEmpty() || hasEarlierHistory) ({ ui.showArtifactsDrawer = true }) else null,
             artifactsSubtitle = when {
-                conversationArtifacts.isNotEmpty() && hasEarlierHistory -> "已加载 ${conversationArtifacts.size} 项（含更早历史）"
+                conversationArtifacts.isNotEmpty() && hasEarlierHistory -> "已加载 ${conversationArtifacts.size} 项，含历史记录"
                 conversationArtifacts.isNotEmpty() -> "共 ${conversationArtifacts.size} 项产物"
                 else -> "查看更早历史中的会话产物"
             },
@@ -4242,7 +4223,7 @@ fun ChatScreen(
             onExportCopy = { copyMarkdownArchive() },
             onExportSave = {
                 val targetDir = cwd ?: return@SessionInfoSheet
-                val fileName = "solbraid-${key.engine.id}-${key.id.take(8)}.md"
+                val fileName = "$APP_NAME-${key.engine.id}-${key.id.take(8)}.md"
                 scope.launch {
                     try {
                         val md = app.conversations.exportMarkdown(key)
@@ -4364,7 +4345,7 @@ fun ChatScreen(
             title = title,
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(scopeHint + fileHint + imageHint, style = MaterialTheme.typography.bodyMedium, color = G.inkMuted)
+                    Text(scopeHint + fileHint + imageHint, style = SolTheme.typography.bodyMedium, color = G.inkMuted)
                     if (key.engine.isClaudeFamily && req.hasFileEdits) {
                         Surface(
                             shape = D.shape(10.dp),
@@ -4415,7 +4396,7 @@ fun ChatScreen(
                         "将移除此轮及之后的会话记录，并将这条消息的内容放回输入框。" +
                             (if (showRewindOpt && sessionUi.revertRewindClaudeFiles) "已勾选同时恢复磁盘文件检查点。" else "本地工作区文件不会还原。") +
                             if (target.imageCount > 0) "已缓存的原消息图片将一并恢复。" else "",
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = SolTheme.typography.bodyMedium,
                         color = G.inkMuted,
                     )
                     if (showRewindOpt) {
@@ -4587,8 +4568,8 @@ fun ChatScreen(
             val listPreview = preview.filesChanged.take(4).joinToString("\n") { "• ${it.substringAfterLast('/')}" }
             val more = if (count > 4) "\n… 等共 $count 个文件" else ""
             Text(
-                "将基于 Claude 检查点恢复工作区磁盘文件（+${preview.insertions} -${preview.deletions}）：\n\n$listPreview$more",
-                style = MaterialTheme.typography.bodyMedium,
+                "将按 Claude 检查点恢复以下文件，新增 ${preview.insertions} 行，删除 ${preview.deletions} 行。\n\n$listPreview$more",
+                style = SolTheme.typography.bodyMedium,
                 color = G.inkMuted,
             )
         }
@@ -4646,7 +4627,7 @@ fun ChatScreen(
         val displayName = targetAbsPath.substringAfterLast('/').ifBlank { targetAbsPath }
         GaliaisConfirmDialog(
             title = "撤回单文件修改？",
-            message = "将恢复「$displayName」到本轮修改前的快照（回滚前保留当前备份）。",
+            message = "将先备份「$displayName」，再恢复至本轮修改前的版本。",
             confirmText = if (ui.revertingSingleFile) "回滚中…" else "确认撤回",
             danger = true,
             onConfirm = {
@@ -4666,8 +4647,8 @@ fun ChatScreen(
                         val action = res.optString("action")
                         val note = when (action) {
                             "deleted" -> "已撤回新建文件：$displayName"
-                            "git_restored" -> "已通过 Git 还原：$displayName（已留存回滚前快照）"
-                            else -> "已还原文件：$displayName（已留存回滚前快照）"
+                            "git_restored" -> "已通过 Git 还原 $displayName，原文件已备份"
+                            else -> "已还原 $displayName，原文件已备份"
                         }
                         app.conversations.notify(note)
                     } catch (e: Exception) {
@@ -4997,11 +4978,11 @@ private fun PendingImageChip(
                 Box(Modifier.size(32.dp).clip(D.shape(7.dp)).background(G.accentContainer), contentAlignment = Alignment.Center) {
                     val bitmap = thumbnail
                     if (bitmap != null) Image(bitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    else Icon(GaliaisIcons.Image, contentDescription = null, tint = G.accent, modifier = Modifier.size(16.dp))
+                    else SolIcon(GaliaisIcons.Image, contentDescription = null, tint = G.accent, modifier = Modifier.size(16.dp))
                 }
                 Column(Modifier.widthIn(max = 128.dp)) {
-                    Text(attachment.name, fontSize = 11.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(attachmentSizeLabel(attachment.bytes), fontSize = 10.sp, color = G.inkMuted, maxLines = 1)
+                    Text(attachment.name, style = SolTextRole.Caption.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(attachmentSizeLabel(attachment.bytes), style = SolTextRole.Metadata.style(), color = G.inkMuted, maxLines = 1)
                 }
             }
             if (onAnnotate != null) {
@@ -5011,7 +4992,7 @@ private fun PendingImageChip(
                         .clickable(role = Role.Button, onClick = onAnnotate),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.dp))
+                    SolIcon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.dp))
                 }
             }
             Box(
@@ -5020,7 +5001,7 @@ private fun PendingImageChip(
                     .clickable(role = Role.Button, onClick = onRemove),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(12.dp))
+                SolIcon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(12.dp))
             }
         }
     }
@@ -5040,12 +5021,12 @@ private fun PendingDocumentChip(document: PendingClaudeDocument, onRemove: () ->
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Icon(GaliaisIcons.FileLines, contentDescription = null, tint = badgeColor, modifier = Modifier.size(13.dp))
-                Text(if (document.isPdf) "PDF" else "DOC", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = badgeColor)
+                SolIcon(GaliaisIcons.FileLines, contentDescription = null, tint = badgeColor, modifier = Modifier.size(13.dp))
+                Text(if (document.isPdf) "PDF" else "DOC", style = SolTextRole.Metadata.style(), fontWeight = FontWeight.Bold, color = badgeColor)
             }
             Column(Modifier.widthIn(max = 148.dp)) {
-                Text(document.name, fontSize = 11.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(attachmentSizeLabel(bytes), fontSize = 10.sp, color = G.inkMuted, maxLines = 1)
+                Text(document.name, style = SolTextRole.Caption.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(attachmentSizeLabel(bytes), style = SolTextRole.Metadata.style(), color = G.inkMuted, maxLines = 1)
             }
             Box(
                 modifier = Modifier.size(26.dp).clip(CircleShape)
@@ -5053,7 +5034,7 @@ private fun PendingDocumentChip(document: PendingClaudeDocument, onRemove: () ->
                     .clickable(role = Role.Button, onClick = onRemove),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(12.dp))
+                SolIcon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(12.dp))
             }
         }
     }
@@ -5085,7 +5066,7 @@ private fun ContextUsagePopoverContent(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "上下文用量",
-                style = MaterialTheme.typography.labelMedium,
+                style = SolTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = G.ink,
                 modifier = Modifier.weight(1f),
@@ -5109,15 +5090,13 @@ private fun ContextUsagePopoverContent(
                 )
                 Text(
                     "当前上下文 ${formatCompactTokens(usage.totalTokens)} / ${formatCompactTokens(win)} tokens",
-                    fontFamily = Mono,
-                    fontSize = 11.sp,
+                    style = SolTextRole.CodeCaption.style(),
                     color = G.inkMuted,
                 )
             } else {
                 Text(
                     "当前上下文 ${formatCompactTokens(usage.totalTokens)} tokens",
-                    fontFamily = Mono,
-                    fontSize = 11.sp,
+                    style = SolTextRole.CodeCaption.style(),
                     color = G.inkMuted,
                 )
             }
@@ -5132,10 +5111,11 @@ private fun ContextUsagePopoverContent(
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                UsageStatRow("本轮输入（未缓存）", "${formatCompactTokens(usage.inputTokens)} (${formatCompactTokens(usage.uncachedInputTokens)})")
+                UsageStatRow("本轮输入", formatCompactTokens(usage.inputTokens))
+                UsageStatRow("未缓存输入", formatCompactTokens(usage.uncachedInputTokens))
                 UsageStatRow(
                     "缓存读取",
-                    if (cachePct != null && usage.cachedInputTokens > 0) "${formatCompactTokens(usage.cachedInputTokens)} (${"%.1f".format(cachePct)}%)"
+                    if (cachePct != null && usage.cachedInputTokens > 0) "${formatCompactTokens(usage.cachedInputTokens)} · ${"%.1f".format(cachePct)}%"
                     else formatCompactTokens(usage.cachedInputTokens),
                 )
                 if (usage.cacheWriteTokens > 0L) {
@@ -5152,7 +5132,7 @@ private fun ContextUsagePopoverContent(
         } else {
             Text(
                 "发送消息后将自动显示本轮上下文窗口占用、输入与缓存命中统计。",
-                style = MaterialTheme.typography.bodySmall,
+                style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,
             )
         }
@@ -5163,20 +5143,12 @@ private fun ContextUsagePopoverContent(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PopoverChoiceChip(
-                label = "压缩上下文",
-                icon = GaliaisIcons.Compress,
-                selected = false,
-                enabled = !running,
-                modifier = Modifier.weight(1f),
-                onClick = onCompact,
+            CompactActionButton(
+                text = "压缩上下文", icon = GaliaisIcons.Compress,
+                enabled = !running, tonal = true, modifier = Modifier.weight(1f), onClick = onCompact,
             )
-            PopoverChoiceChip(
-                label = "会话详情",
-                icon = GaliaisIcons.Info,
-                selected = false,
-                modifier = Modifier.weight(1f),
-                onClick = onOpenInfo,
+            CompactActionButton(
+                text = "会话详情", icon = GaliaisIcons.Info, modifier = Modifier.weight(1f), onClick = onOpenInfo,
             )
         }
     }
@@ -5185,12 +5157,12 @@ private fun ContextUsagePopoverContent(
 @Composable
 private fun UsageStatRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
-        Text(value, fontFamily = Mono, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = G.ink)
+        Text(label, style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+        Text(value, style = SolTextRole.Code.style(), fontWeight = FontWeight.Medium, color = G.ink)
     }
 }
 
-/** 悬浮模型切换卡：清晰层级排布、分段式推理强度滑条、带上下渐隐过渡的滚动模型列表与固定底栏入口。 */
+/** The summary and controls share the same bounded viewport as the lazy model list. */
 @Composable
 private fun ModelSwitcherPopoverContent(
     engine: EngineKind,
@@ -5202,180 +5174,89 @@ private fun ModelSwitcherPopoverContent(
     onOpenFullSheet: () -> Unit,
 ) {
     val uniqueModels = remember(models) { deduplicateModelOptions(models) }
-    val popupBg = com.galiais.agent.ui.ds.resolveSolPopoverSurfaceTokens(G).background
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                "模型与推理",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = G.ink,
-                modifier = Modifier.weight(1f),
-            )
-            val providerChipLabel = activeProvider?.name ?: when (engine.baseEngineId) {
-                "codex" -> "OpenAI 官方"
-                "claude" -> "Anthropic 官方"
-                "antigravity" -> "Google 官方"
-                else -> "默认配置"
-            }
-            TagPill(
-                text = providerChipLabel,
-                fg = if (activeProvider != null) G.onAccentContainer else G.inkMuted,
-                bg = if (activeProvider != null) G.accentContainer else G.surfaceSubtle,
+    val selected = uniqueModels.selectedModel(currentModel)
+    val alternatives = remember(uniqueModels, currentModel) {
+        uniqueModels.filterNot { currentModel != null && it.id == selected?.id }
+    }
+    val provider = activeProvider?.name ?: engine.defaultProviderLabel()
+    val showDefault = activeProvider == null && currentModel != null
+    val list = rememberLazyListState()
+    LazyColumn(
+        state = list,
+        modifier = Modifier.fillMaxWidth().testTag("model-switcher-list")
+            .semantics { paneTitle = "模型与推理" }
+            .solLazyListEdgeFade(list, topFadeHeight = 8.dp, bottomFadeHeight = 14.dp),
+    ) {
+        item(key = "active-model") {
+            SolActionSurface(
+                modifier = Modifier.fillMaxWidth(),
                 onClick = onOpenFullSheet,
-            )
-        }
-
-        Box(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
-            optionsContent()
-        }
-        Hairline(Modifier.padding(top = 2.dp))
-        Text(
-            "切换模型",
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = G.inkMuted,
-            modifier = Modifier.padding(horizontal = 6.dp),
-        )
-        val selectedIndex = uniqueModels.indexOfFirst { it.id == currentModel }.coerceAtLeast(0)
-        val modelList = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex + if (activeProvider == null && currentModel != null) 1 else 0)
-        LaunchedEffect(currentModel, uniqueModels, activeProvider?.id) {
-            if (uniqueModels.any { it.id == currentModel }) {
-                modelList.scrollToItem(selectedIndex + if (activeProvider == null) 1 else 0)
-            }
-        }
-        val canScrollUp by remember(modelList) { derivedStateOf { modelList.canScrollBackward } }
-        val canScrollDown by remember(modelList) { derivedStateOf { modelList.canScrollForward } }
-        Box(Modifier.fillMaxWidth()) {
-            LazyColumn(
-                state = modelList,
-                contentPadding = PaddingValues(vertical = 2.dp),
-                modifier = Modifier
-                    .testTag("model-switcher-list")
-                    .fillMaxWidth()
-                    .heightIn(max = 212.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (activeProvider == null) {
-                    item(key = "engine-default") {
-                        GaliaisMenuRow(
-                            title = "引擎默认",
-                            subtitle = "遵循 ${engine.label} 默认配置",
-                            selected = currentModel == null,
-                            onClick = { onSelectModel(null) },
-                        )
-                    }
-                }
-                if (currentModel != null && uniqueModels.none { it.id == currentModel }) {
-                    item(key = "current-custom-model") {
-                        GaliaisMenuRow(
-                            title = currentModel,
-                            subtitle = "自定义模型 ID",
-                            selected = true,
-                            onClick = { onSelectModel(currentModel) },
-                        )
-                    }
-                }
-                items(uniqueModels, key = { "model-${it.id}" }, contentType = { "model" }) { opt ->
-                    GaliaisMenuRow(
-                        title = opt.label,
-                        subtitle = opt.id.takeIf { it != opt.label },
-                        selected = currentModel == opt.id,
-                        onClick = { onSelectModel(opt.id) },
+                state = SolActionState(enabled = true, loading = false),
+                colors = rememberSolToneColors(SolTone.Neutral, SolButtonVariant.Tonal, true),
+                shape = D.menuRowShape,
+                feedback = SolActionFeedback.Tick,
+                pressedScale = 0.985f,
+                padding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                gap = 10.dp,
+                description = "更多模型与服务商",
+            ) { foreground ->
+                AgentAppIcon(engine, size = 34.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        selected?.label ?: currentModel ?: "引擎默认",
+                        style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                        color = foreground.value, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        if (currentModel == null && selected != null) "$provider · 引擎默认" else provider,
+                        style = SolTheme.typography.labelMedium, color = G.inkMuted,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (uniqueModels.isEmpty() && activeProvider != null) {
-                    item(key = "empty-models") {
-                        Text(
-                            "该服务商尚未配置模型。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = G.inkMuted,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
+                SolIcon(GaliaisIcons.Gear, null, Modifier.size(19.dp), tint = G.accent)
+            }
+        }
+        item(key = "parameters") {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 4.dp)) { optionsContent() }
+        }
+        if (showDefault || alternatives.isNotEmpty()) {
+            item(key = "switch-model") {
+                Hairline()
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    SolIcon(GaliaisIcons.SwapHoriz, null, Modifier.size(16.dp), tint = G.accent)
+                    Text("切换模型", style = SolTheme.typography.labelLarge, color = G.ink, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (canScrollUp) {
-                Box(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(14.dp)
-                        .background(Brush.verticalGradient(listOf(popupBg, Color.Transparent))),
-                )
+        }
+        if (showDefault) {
+            item(key = "engine-default") {
+                GaliaisMenuRow(title = "引擎默认", icon = GaliaisIcons.Undo, onClick = { onSelectModel(null) })
             }
-            if (canScrollDown) {
-                Box(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(18.dp)
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, popupBg))),
+        }
+        items(alternatives, key = { "model:" + it.id }, contentType = { "model" }) { option ->
+            GaliaisMenuRow(
+                title = option.label, subtitle = option.id.takeIf { it != option.label },
+                icon = GaliaisIcons.Cpu, onClick = { onSelectModel(option.id) },
+            )
+        }
+        if (uniqueModels.isEmpty() && activeProvider != null) {
+            item(key = "empty-models") {
+                Text(
+                    "此服务商尚未配置模型", style = SolTheme.typography.bodySmall,
+                    color = G.inkMuted, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }
         }
-
-        MenuDivider()
-        GaliaisMenuRow(
-            title = "更多模型与服务商…",
-            icon = GaliaisIcons.Gear,
-            tintOverride = G.accent,
-            onClick = onOpenFullSheet,
-        )
-    }
-}
-
-@Composable
-private fun PopoverChoiceChip(
-    label: String,
-    icon: ImageVector? = null,
-    selected: Boolean,
-    enabled: Boolean = true,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val shape = D.chipShape
-    val fg = when {
-        !enabled -> G.inkSubtle
-        selected -> G.accent
-        else -> G.ink
-    }
-    Row(
-        modifier = modifier
-            .clip(shape)
-            .background(
-                when {
-                    selected -> G.accentContainer
-                    else -> G.surfaceSubtle
-                },
+        item(key = "model-settings") {
+            MenuDivider()
+            GaliaisMenuRow(
+                title = "更多模型与服务商", icon = GaliaisIcons.Gear,
+                tintOverride = G.accent, onClick = onOpenFullSheet,
             )
-            .border(
-                0.75.dp,
-                when {
-                    selected -> G.accent.copy(alpha = 0.55f)
-                    else -> G.border
-                },
-                shape,
-            )
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (icon != null) {
-            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(13.dp))
         }
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = fg,
-            maxLines = 1,
-        )
     }
 }
 
@@ -5427,7 +5308,6 @@ private fun HistoryPullIndicator(
         color = G.surfaceElevated,
         border = BorderStroke(D.borderWidth, borderColor),
         shadowElevation = 1.dp,
-        tonalElevation = 0.dp,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -5480,7 +5360,7 @@ private fun HistoryPullIndicator(
                     armed -> "松开加载更早历史"
                     else -> "下拉加载更早历史"
                 },
-                style = MaterialTheme.typography.labelSmall,
+                style = SolTheme.typography.labelSmall,
                 color = labelColor,
                 maxLines = 1,
             )
@@ -5609,7 +5489,7 @@ private fun ChatTimelineViewport(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Hairline(Modifier.weight(1f))
-                    Text("已显示全部对话", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
+                    Text("已显示全部对话", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
                     Hairline(Modifier.weight(1f))
                 }
             }
@@ -5708,12 +5588,10 @@ internal fun hasBackgroundableClaudeForegroundTask(
     return false
 }
 
-/** 输入框上方任务上下文快捷胶囊栏（活跃目标、队列、后台任务、预测提示词）。 */
+/** 输入框上方任务上下文快捷胶囊栏（活跃目标、后台任务、预测提示词；排队列表已独立停靠在 ChatQueueAndSteerDock）。 */
 @Composable
 private fun ChatComposerShortcutStrip(
-    engine: EngineKind,
     activeGoal: String?,
-    queueCount: Int,
     activeClaudeBgCount: Int,
     showClaudeBg: Boolean,
     prediction: String?,
@@ -5724,7 +5602,7 @@ private fun ChatComposerShortcutStrip(
 ) {
     val hasGoal = !activeGoal.isNullOrBlank()
     val hasPred = !prediction.isNullOrBlank()
-    if (!hasGoal && queueCount <= 0 && activeClaudeBgCount <= 0 && !showClaudeBg && !hasPred) {
+    if (!hasGoal && activeClaudeBgCount <= 0 && !showClaudeBg && !hasPred) {
         return
     }
     Row(
@@ -5738,26 +5616,18 @@ private fun ChatComposerShortcutStrip(
         if (hasGoal) {
             CompactActionButton(text = "目标：${activeGoal.orEmpty().take(24)}", tonal = true, onClick = onOpenGoal)
         }
-        if (queueCount > 0) {
-            TagPill(
-                text = "队列中 $queueCount 条",
-                fg = agentAccent(engine),
-                bg = agentTint(engine),
-                onClick = onOpenQueueTasks,
-            )
-        }
         if (activeClaudeBgCount > 0) {
             TagPill(
                 text = "后台任务 $activeClaudeBgCount",
-                fg = G.claude,
-                bg = G.claudeTint,
+                fg = G.accent,
+                bg = G.accentContainer,
                 onClick = onOpenQueueTasks,
             )
         }
         if (showClaudeBg) {
             TagPill(
-                text = "转入后台 (Ctrl+B)",
-                fg = G.claude,
+                text = "转入后台 · Ctrl+B",
+                fg = G.accent,
                 bg = G.surfaceSubtle,
                 onClick = onBackgroundClaudeTasks,
             )
@@ -5870,5 +5740,5 @@ internal fun formatMultiImageImportNotice(
         if (sizeSkippedCount > 0) add("超出单条消息总大小上限跳过 $sizeSkippedCount 张")
         if (failedCount > 0) add("$failedCount 张读取失败或单张超过 3 MB")
     }.joinToString("，")
-    return if (addedCount > 0) "已添加 $addedCount 张图片（$issues）" else issues
+    return if (addedCount > 0) "已添加 $addedCount 张图片 · $issues" else issues
 }

@@ -154,7 +154,7 @@ internal fun validateDelegationRequest(
     !targetAvailable -> "目标 Agent 不存在或未就绪"
     task.isBlank() || task.length > MAX_DELEGATION_TASK_CHARS -> "委派任务描述无效或超过长度上限"
     activeCountForParent >= MAX_CONCURRENT_DELEGATIONS_PER_PARENT ->
-        "当前会话并行委派数已达上限（最多 $MAX_CONCURRENT_DELEGATIONS_PER_PARENT 个），请等待部分子代理完成后再派发"
+        "最多可同时委派 $MAX_CONCURRENT_DELEGATIONS_PER_PARENT 个子任务，请等待已有任务完成"
     !rawEffort.isNullOrBlank() && !rawEffort.trim().equals("inherit", ignoreCase = true) && normalizeDelegationEffort(rawEffort, customEfforts) == null ->
         "无效的推理强度：$rawEffort"
     !rawServiceTier.isNullOrBlank() && !rawServiceTier.trim().equals("inherit", ignoreCase = true) && normalizeDelegationServiceTier(rawServiceTier, customServiceTiers) == null ->
@@ -368,7 +368,7 @@ fun formatDelegationRouteSummary(
     val active = override?.normalized(settings.customReasoningEfforts, settings.customServiceTiers) ?: settings.delegationDefaults()
     if (active.isEmpty) {
         val detail = listOfNotNull(parentEngine?.label, parentModel).joinToString(" · ")
-        return "继承父会话" + if (detail.isNotBlank()) "（$detail）" else ""
+        return "继承父会话" + if (detail.isNotBlank()) " · $detail" else ""
     }
     return listOfNotNull(
         active.agentId?.let { EngineKind.of(it).label } ?: "父会话 Agent",
@@ -466,7 +466,7 @@ internal fun formatDelegationResultForParent(
 ): Pair<String, String> {
     val body = rawResult.ifBlank { "${target.label} 已完成，但没有返回文字结果" }
     val bounded = if (body.length > MAX_DELEGATION_RESULT_CHARS) {
-        body.take(MAX_DELEGATION_RESULT_CHARS) + "\n…（结果过长，已截断；完整内容见子会话）"
+        body.take(MAX_DELEGATION_RESULT_CHARS) + "\n结果已截断，可在子会话中查看全文"
     } else body
     val meta = buildString {
         append("\n\n---\n[子代理元信息] agent=").append(target.id)
@@ -474,9 +474,9 @@ internal fun formatDelegationResultForParent(
         append(" · 耗时=").append(formatDelegationDuration(durationMs))
         if (toolCount > 0) append(" · 工具=").append(toolCount)
         if (fileEditCount > 0) append(" · 文件=").append(fileEditCount)
-        append("（如需沿用该子代理上下文继续追问，下次委派传入 resume_session_id=\"")
+        append("如需继续此子会话，下次委派时传入 resume_session_id=\"")
         append(child.id)
-        append("\"）")
+        append("\"")
     }
     return bounded to (bounded + meta)
 }
@@ -579,7 +579,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
 
     fun availableEngines(): List<EngineKind> {
         val catalogEngines = AgentCatalog.all()
-            .filter { it.preinstalled || repo.hub.isInstalled(it.id) }
+            .filter { repo.hub.isInstalled(it.id) }
             .map { it.engineKind }
         val host = repo.extensions.hostPlugins.value
         val pluginEngines = if (host.safeMode) emptyList() else host.drivers
@@ -807,7 +807,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
     private fun startRun(parent: ConversationKey, request: PendingRequest.Delegation, launchConfig: DelegationLaunchConfig, manuallyApproved: Boolean = false) {
         val activeCount = occupiedSlots(parent)
         if (activeCount >= MAX_CONCURRENT_DELEGATIONS_PER_PARENT) {
-            respond(request.engine, request.requestId, "当前会话并行委派数已达上限（最多 $MAX_CONCURRENT_DELEGATIONS_PER_PARENT 个），请稍后重试", false)
+            respond(request.engine, request.requestId, "最多可同时委派 $MAX_CONCURRENT_DELEGATIONS_PER_PARENT 个子任务，请等待已有任务完成", false)
             return
         }
         val token = "${request.engine.id}:${request.requestId}"
@@ -846,8 +846,12 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 return
             }
         }
-        accepted += token
         val itemId = delegationItemId(request.engine, request.requestId)
+        if (!repo.executionRegistry.acquire("delegation:$itemId", settings.maxParallelWorkers, request.cwd ?: settings.defaultCwd)) {
+            respond(request.engine, request.requestId, "执行槽位已满或目录正在写入，请稍后重试", false)
+            return
+        }
+        accepted += token
         val entry = ActiveRun(parent, request, launchConfig, itemId, System.currentTimeMillis(), allowTrust = manuallyApproved)
         // 主线程无挂起地预留；不能等 load() 返回后才登记 child。
         if (resumeKey != null) {
@@ -923,6 +927,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
     private fun release(entry: ActiveRun) {
         entry.request.resumeSessionId?.let { resumeReservations.remove(ConversationKey(entry.launchConfig.target, it), entry) }
         if (active.remove(entry.itemId, entry)) {
+            repo.executionRegistry.release("delegation:${entry.itemId}")
             accepted -= "${entry.request.engine.id}:${entry.request.requestId}"
         }
         publishActive()
@@ -954,6 +959,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
         uncertainInterrupts.clear()
         for (entry in active.values.toList()) {
             entry.invalidated = true
+            repo.executionRegistry.release("delegation:${entry.itemId}")
             entry.responded = true
             entry.cancelled.complete(Unit)
             entry.job?.cancel()
@@ -1110,7 +1116,14 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             if (launch.target == EngineKind.CLAUDE) {
                 check(cwd in repo.settings.state.value.trustedProjects) { "项目已取消信任，请重新确认" }
             }
-            val result = repo.adapter(launch.target).runTask(child, request.task)
+            val result = repo.executionJournal.execute(child, "委派", cwd,
+                id = fingerprint("delegate", parent.engine.id, parent.id, entry.itemId, request.task),
+                guard = {
+                    check(!entry.invalidated && !entry.cancelling && repo.settings.state.value.delegationEnabled &&
+                        isTargetAvailable(launch.target)) { "委派授权已失效" }
+                    validateDelegationProvider(repo.settings.state.value, launch.target, launch.providerId)?.let { error(it) }
+                    if (launch.target.isClaudeFamily) check(cwd in repo.settings.state.value.trustedProjects) { "项目信任已撤销" }
+                }) { repo.adapter(launch.target).runTask(child, request.task) }
             ensureRunActive(entry)
             observerJob.cancel()
             val finalTelemetry = summarizeDelegationChildProgress(
@@ -1207,8 +1220,8 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
         if (resumeId != null) {
             val existingKey = ConversationKey(launch.target, resumeId)
             val existingState = repo.state(existingKey)
-                ?: error("未找到可复用的 ${launch.target.label} 子代理会话（$resumeId）")
-            check(existingState.summary.parent == parent) { "不能复用其他会话派生的子代理（$resumeId）" }
+                ?: error("未找到可复用的 ${launch.target.label} 子代理会话 · $resumeId")
+            check(existingState.summary.parent == parent) { "不能复用其他会话派生的子代理 · $resumeId" }
             val ownedByAnotherRun = active.values.any { it !== entry && it.child == existingKey }
             check(resumeReservations[existingKey] === entry &&
                 canResumeDelegationChild(existingState, parent, ownedByAnotherRun)) {

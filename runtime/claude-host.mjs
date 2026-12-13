@@ -20,6 +20,16 @@ import {callHostControl} from "./solbraid-ctl-client.mjs";
 import {normalizeWebSearchConfig, webSearchConfigured, createWebSearchMcpHandler, WEB_SEARCH_TOOL_NAME} from "./web-search-proxy.mjs";
 import {WEB_FETCH_TOOL_NAME} from "./web-fetch-proxy.mjs";
 import {listClaudeSubagentsMerged, getClaudeSubagentMessagesMerged} from "./claude-subagents.mjs";
+import {isSyntheticNonUserMessageText, isUserInitiatedInterruptMarkerText} from "./acp-driver.mjs";
+import {
+  DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+  readAgentControlProfileSync,
+  computeAgentControlFingerprint,
+  resolveCustomSystemPromptTextSync,
+  applyRuntimeEnvOverrides,
+  hasActiveWireOverrides,
+  readGatewayRuntimeSync,
+} from "./agent-control.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
 let installation = null;
 let sdkDirectory = null;
@@ -37,6 +47,7 @@ async function ensureSdkLoaded() {
   if (sdk) return;
   installation = await resolveCliInstallation("claude");
   fallbackWarning = installation.warning || null;
+  if (!installation.version) throw new Error("请先安装 Claude Code");
   if (!installation.binary || !installation.sdkDirectory) {
     throw new Error("Claude Code 未安装，请在应用内下载安装后再试");
   }
@@ -86,23 +97,49 @@ function createInProcessSdkMcpServer(name, handler, {alwaysLoad = false, timeout
     },
   };
 }
-const ARTIFACTS_APPEND_PROMPT = [
-  "You are running inside Solbraid mobile workspace with an offline Artifact Studio renderer.",
-  "When the user asks for an interactive app, UI mockup, dashboard, chart, diagram, SVG illustration, React widget, or formatted LaTeX document, wrap the complete deliverable in an <antArtifact> tag:",
-  '<antArtifact identifier="short-kebab-id" type="MIME_TYPE" title="Descriptive Title">...complete self-contained content...</antArtifact>',
-  "Supported MIME_TYPE values: text/html (offline single-file HTML/CSS/JS, zero external CDN links), image/svg+xml (clean standalone SVG with viewBox), application/vnd.ant.mermaid (Mermaid flowchart/sequence/state/class/er/pie/gantt/mindmap/xychart-beta), text/latex (complete LaTeX document or formula sheet), application/vnd.ant.react (self-contained JSX component), text/markdown, text/csv.",
-  "Reuse the same identifier when revising an existing artifact so Solbraid tracks versions cleanly. For normal code edits in the repository, continue using file tools as usual.",
-  "Cross-session reading: when the user shares a Solbraid session link like sb://s/agy/<id> or solbraid://session/<engine>/<sessionId>, read that session's messages across any engine via Bash: `solbraid session read \"<link>\"` (supports `--tail N`, `--offset N --limit N`, `--query <kw>`, `--include-tools`), or list sessions via `solbraid session list`.",
-].join("\n");
+const ARTIFACTS_APPEND_PROMPT = DEFAULT_SOLBRAID_ARTIFACTS_PROMPT;
+
+function parseExtraCliArgsToRecord(argList) {
+  const out = {};
+  if (!Array.isArray(argList)) return out;
+  for (let i = 0; i < argList.length; i++) {
+    const token = String(argList[i] || "").trim();
+    if (!token) continue;
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      if (eq > 2) {
+        out[token.slice(2, eq)] = token.slice(eq + 1);
+      } else {
+        const key = token.slice(2);
+        const next = argList[i + 1];
+        if (typeof next === "string" && next.trim() && !next.startsWith("-")) {
+          out[key] = next;
+          i++;
+        } else {
+          out[key] = null;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function deepMergePlainSettings(base, patch, depth = 0) {
+  if (depth > 8 || !patch || typeof patch !== "object" || Array.isArray(patch)) return base;
+  const out = (base && typeof base === "object" && !Array.isArray(base)) ? {...base} : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    out[k] = (v && typeof v === "object" && !Array.isArray(v)) ? deepMergePlainSettings(out[k], v, depth + 1) : structuredClone(v);
+  }
+  return out;
+}
 
 /**
  * The custom provider's backend can't search by itself, so the CLI gets a
  * plain function tool and the host searches. Claude Code's own WebSearch is
  * disallowed at open, since it would send a server tool the backend rejects.
  */
-const PROXIED_WEB_SEARCH_APPEND_PROMPT = [
-  ARTIFACTS_APPEND_PROMPT,
-  "",
+const WEB_SEARCH_APPEND_PROMPT = [
   "Web search is available through the `web_search` tool, which runs in the host and answers with the pages it found, each with its URL. Never claim you searched without calling it, and cite the URLs you use.",
   "A page can be read with the `web_fetch` tool, which runs in the host and returns the page's text (HTML as Markdown). A long page comes in parts: call it again with `offset` to read on.",
 ].join("\n");
@@ -111,7 +148,6 @@ const PROXIED_WEB_SEARCH_APPEND_PROMPT = [
 function webSearchToolServer(searchConfig, configError) {
   return createInProcessSdkMcpServer("websearch", createWebSearchMcpHandler(searchConfig, configError), {alwaysLoad: true, timeout: 2 * 60 * 1000});
 }
-
 const maximumFrame = 8 * 1024 * 1024 - 1024;
 const sessions = new Map(), prompts = new Map(), opening = new Set(), operations = new Set();
 const pendingDeleteIds = new Set();
@@ -553,7 +589,7 @@ function summarizeStderr(raw) {
 function withStderrContext(message, stderrTail) {
   const tail = summarizeStderr(stderrTail);
   if (!tail || String(message || "").includes(tail)) return String(message || "Claude Code 执行失败");
-  return `${message}（stderr: ${tail}）`;
+  return `${message} · stderr: ${tail}`;
 }
 
 // null means "follow the CLI defaults"; only an explicit "disabled" is normalized.
@@ -605,7 +641,7 @@ function webSearchKeyDigest(config) {
   return config.key ? createHash("sha256").update(config.key).digest("hex").slice(0, 16) : "";
 }
 
-function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay) {
+function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay, controlFingerprint = "off") {
   return JSON.stringify({
     cwd,
     customProvider: params.customProvider === true,
@@ -631,6 +667,7 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
     promptCacheTtl: params.promptCacheTtl ?? "",
     commitAttribution: params.commitAttribution !== false,
     artifactsEnabled: params.artifactsEnabled !== false,
+    controlFingerprint,
   });
 }
 
@@ -661,7 +698,7 @@ async function openRemoteClaudeSession(id, params, endpoint) {
     },
     onClose: info => {
       if (!session.closed) {
-        event("claude/sessionClosed", {sessionId: id, reason: info?.stderr || `远端 Claude 连接已关闭（${info?.reason || "closed"}）`, remote: true});
+        event("claude/sessionClosed", {sessionId: id, reason: info?.stderr || `远端 Claude 连接已关闭 · ${info?.reason || "closed"}`, remote: true});
       }
       closeSession(session);
     },
@@ -784,7 +821,9 @@ async function openSession(params) {
   const permissionMode = params.permissionMode ?? "default";
   if (!allowedPermissionModes.includes(permissionMode)) throw new Error("Invalid Claude Code permission mode");
   const rawThinkingDisplay = params.thinkingDisplay ?? null;
-  const thinkingDisplay = rawThinkingDisplay === "auto" || rawThinkingDisplay === "" ? null : rawThinkingDisplay;
+  const thinkingDisplay = rawThinkingDisplay === "auto"
+    ? "summarized"
+    : (rawThinkingDisplay === "" ? null : rawThinkingDisplay);
   if (thinkingDisplay !== null && !["summarized","omitted","highlights"].includes(thinkingDisplay)) throw new Error("Invalid thinking display mode");
   if (params.fastMode !== undefined && params.fastMode !== null && typeof params.fastMode !== "boolean") throw new Error("Invalid fast mode setting");
 
@@ -796,7 +835,40 @@ async function openSession(params) {
   const webSearchConfig = resolveWebSearchConfig(params);
   params.webSearchConfig = webSearchConfig.config;
   params.webSearchError = webSearchConfig.error;
-  const configFingerprint = buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay);
+  const homeDir = process.env.HOME || "/home/agent";
+  const controlAgentId = String(env.SOLBRAID_PROFILE_ID || process.env.SOLBRAID_PROFILE_ID || "claude").trim() || "claude";
+  const control = readAgentControlProfileSync(controlAgentId, {home: homeDir});
+  const controlInj = control.enabled ? (control.injections || {}) : {};
+  const controlTools = control.enabled ? (control.tools || {}) : {};
+  const controlPrompt = control.enabled ? (control.prompt || {}) : {};
+  const controlFingerprint = computeAgentControlFingerprint(control);
+  if (control.enabled) {
+    if (controlInj.claudeDisableNonEssentialTraffic === true) env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+    else if (controlInj.claudeDisableNonEssentialTraffic === false) delete env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
+    if (controlInj.claudeDisableAutoMemory === true) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+    else if (controlInj.claudeDisableAutoMemory === false) delete env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
+    if (controlInj.claudeDisableClaudeMds === true) env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
+    else if (controlInj.claudeDisableClaudeMds === false) delete env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
+    if (controlInj.claudeDisablePromptCaching === true) env.DISABLE_PROMPT_CACHING = "1";
+    else if (controlInj.claudeDisablePromptCaching === false) delete env.DISABLE_PROMPT_CACHING;
+    if (controlInj.claudeAutoCompactPct != null) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(controlInj.claudeAutoCompactPct);
+    if (controlInj.claudeMaxOutputTokens != null) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(controlInj.claudeMaxOutputTokens);
+    if (controlInj.claudeMcpToolTimeoutMs != null) env.MCP_TOOL_TIMEOUT = String(controlInj.claudeMcpToolTimeoutMs);
+    applyRuntimeEnvOverrides(env, control);
+    // 官方账号按需透传至本地网关以启用线级提示词/工具/参数覆写与实时抓包
+    if (params.customProvider !== true && control.wire?.enableForOfficial && hasActiveWireOverrides(control)) {
+      const gw = readGatewayRuntimeSync(homeDir);
+      if (gw?.port > 0 && gw?.token) {
+        env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${gw.port}/passthrough/anthropic/${encodeURIComponent(gw.token)}/agent/${encodeURIComponent(controlAgentId)}`;
+      }
+    }
+  }
+  if (params.customProvider === true && controlAgentId.startsWith("cc_") && env.ANTHROPIC_BASE_URL) {
+    env.ANTHROPIC_BASE_URL = env.ANTHROPIC_BASE_URL.replace(
+      /^(http:\/\/127\.0\.0\.1:\d+\/anthropic\/[a-z0-9_-]+(?:\/sid\/[^/]+)?)(?=\/effort\/|$)/i,
+      (_, base) => base + "/profile/" + encodeURIComponent(controlAgentId));
+  }
+  const configFingerprint = buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay, controlFingerprint);
 
   // 幂等重连：Android UI 重启或从后台恢复连接时，若常驻守护进程仍持有同一会话且配置未变，直接平滑复接而不报错。
   if (sessions.has(id)) {
@@ -823,7 +895,7 @@ async function openSession(params) {
     if (idleVictim) {
       closeSession(idleVictim);
     } else {
-      throw new Error("同时运行中的 Claude Code 会话已达上限（4 个），请先停止其中一个任务");
+      throw new Error("最多同时运行 4 个 Claude Code 会话，请先停止一个任务");
     }
   }
 
@@ -854,18 +926,43 @@ async function openSession(params) {
     } catch (mcpErr) {
       appendStderrTail(session, `loadMcpServersForClaude warning: ${mcpErr?.message || mcpErr}\n`);
     }
-    if (params.allowDelegation === true) {
+    if (params.allowDelegation === true && !(control.enabled && (controlTools.disableDynamicDelegationTools || controlTools.mode === "none"))) {
       session.delegation = createSessionDelegationController(session);
       mcpServers.galiais = session.delegation.sdkServer;
     } else {
       env.SOLBRAID_DELEGATE_DISABLED = "1";
     }
     const proxiedSearch = proxiedWebSearchFor(params);
-    const systemPrompt = proxiedSearch
-      ? {type:"preset",preset:"claude_code",append:PROXIED_WEB_SEARCH_APPEND_PROMPT}
-      : params.artifactsEnabled === false
-        ? {type:"preset",preset:"claude_code"}
-        : {type:"preset",preset:"claude_code",append:ARTIFACTS_APPEND_PROMPT};
+    const includeArtifacts = params.artifactsEnabled !== false && (!control.enabled || controlPrompt.includeSolbraidArtifactsPrompt !== false);
+    const artifactsPromptText = includeArtifacts
+      ? ((control.enabled && controlPrompt.solbraidArtifactsPromptOverride?.trim()) || ARTIFACTS_APPEND_PROMPT)
+      : "";
+    // A proxied session still needs the host-search guidance when the artifacts prompt is off or overridden.
+    const promptAppendText = [artifactsPromptText, proxiedSearch ? WEB_SEARCH_APPEND_PROMPT : ""].filter(Boolean).join("\n\n");
+    let systemPrompt = promptAppendText
+      ? {type: "preset", preset: "claude_code", append: promptAppendText}
+      : {type: "preset", preset: "claude_code"};
+    if (control.enabled) {
+      const pMode = controlPrompt.mode || "default";
+      const customPromptText = resolveCustomSystemPromptTextSync(control, homeDir).trim();
+      const devPromptText = String(controlPrompt.developerInstructions || "").trim();
+      const wireWillIntercept = params.customProvider === true || Boolean(control.wire?.enableForOfficial && hasActiveWireOverrides(control));
+      if (pMode === "empty") {
+        systemPrompt = "";
+      } else if (pMode === "replace") {
+        const combined = [customPromptText, devPromptText, promptAppendText].filter(Boolean).join("\n\n");
+        systemPrompt = combined ? {type: "custom", prompt: combined} : "";
+      } else {
+        const appendParts = [];
+        if (promptAppendText) appendParts.push(promptAppendText);
+        if (devPromptText) appendParts.push(devPromptText);
+        if (pMode === "append" && customPromptText) appendParts.push(customPromptText);
+        else if (pMode === "prepend" && customPromptText && !wireWillIntercept) appendParts.unshift(customPromptText);
+        systemPrompt = appendParts.length
+          ? {type: "preset", preset: "claude_code", append: appendParts.join("\n\n")}
+          : {type: "preset", preset: "claude_code"};
+      }
+    }
     if (proxiedSearch) {
       // The CLI calls this tool as mcp__<server>__<tool>; canUseTool sees that name.
       const searchServer = webSearchToolServer(params.webSearchConfig, params.webSearchError);
@@ -893,6 +990,9 @@ async function openSession(params) {
     if (params.ultracode === true) extraSettings.ultracode = true;
     if (params.precomputeCompactionEnabled === true) extraSettings.precomputeCompactionEnabled = true;
     if (params.commitAttribution === false) extraSettings.attribution = {commit: ""};
+    const mergedSettings = (control.enabled && controlInj.claudeSettingsPatch && Object.keys(controlInj.claudeSettingsPatch).length)
+      ? deepMergePlainSettings(extraSettings, controlInj.claudeSettingsPatch)
+      : extraSettings;
     const additionalDirs = [];
     if (Array.isArray(params.additionalDirectories)) {
       for (const rawDir of params.additionalDirectories.slice(0, 16)) {
@@ -901,15 +1001,59 @@ async function openSession(params) {
         }
       }
     }
+    const effectiveSettingSources = (control.enabled && Array.isArray(controlInj.claudeSettingSources))
+      ? controlInj.claudeSettingSources
+      : ["user", "project", "local"];
+    const effectiveSandbox = control.enabled && controlInj.claudeSandboxEnabled === true
+      ? {enabled: true, ...(controlInj.claudeSandboxConfig || {})}
+      : {enabled: false, ...(control.enabled && controlInj.claudeSandboxConfig && Object.keys(controlInj.claudeSandboxConfig).length ? controlInj.claudeSandboxConfig : {})};
+    const controlSdkExtras = {};
+    if (control.enabled) {
+      if (controlInj.claudePersistSession != null) controlSdkExtras.persistSession = controlInj.claudePersistSession;
+      if (controlInj.claudeIncludeHookEvents != null) controlSdkExtras.includeHookEvents = controlInj.claudeIncludeHookEvents;
+      if (controlInj.claudeVerbatimPrompts === true) controlSdkExtras.verbatimPrompts = true;
+      if (controlInj.claudeStrictMcpConfig === true) controlSdkExtras.strictMcpConfig = true;
+      if (controlPrompt.planModeInstructions?.trim()) controlSdkExtras.planModeInstructions = controlPrompt.planModeInstructions.trim();
+      if (controlInj.claudeSkillsMode === "none") controlSdkExtras.skills = [];
+      else if (controlInj.claudeSkillsMode === "allowlist") controlSdkExtras.skills = controlInj.claudeSkillsList || [];
+      if (controlTools.mode === "none") controlSdkExtras.tools = [];
+      else if (controlTools.mode === "allowlist") {
+        controlSdkExtras.tools = controlTools.allowedTools || [];
+        controlSdkExtras.allowedTools = controlTools.allowedTools || [];
+      } else if (controlTools.mode === "blocklist" && controlTools.disallowedTools?.length) {
+        controlSdkExtras.disallowedTools = controlTools.disallowedTools;
+      }
+      if (controlTools.toolAliases && Object.keys(controlTools.toolAliases).length) {
+        controlSdkExtras.toolAliases = controlTools.toolAliases;
+      }
+      if (controlInj.claudeMaxTurns != null) controlSdkExtras.maxTurns = controlInj.claudeMaxTurns;
+      if (controlInj.claudeMaxThinkingTokens != null) controlSdkExtras.maxThinkingTokens = controlInj.claudeMaxThinkingTokens;
+      if (controlInj.claudeThinkingMode === "disabled") {
+        controlSdkExtras.thinking = {type: "disabled"};
+      } else if (controlInj.claudeThinkingMode === "enabled") {
+        controlSdkExtras.thinking = {type: "enabled", ...(controlInj.claudeMaxThinkingTokens != null ? {budgetTokens: controlInj.claudeMaxThinkingTokens} : {})};
+      } else if (controlInj.claudeThinkingMode === "adaptive") {
+        controlSdkExtras.thinking = {type: "adaptive"};
+      }
+      if (controlInj.claudeTaskBudget != null) controlSdkExtras.taskBudget = {total: controlInj.claudeTaskBudget};
+      if (Array.isArray(controlInj.claudeBetas) && controlInj.claudeBetas.length) controlSdkExtras.betas = controlInj.claudeBetas;
+      const parsedExtraArgs = parseExtraCliArgsToRecord(control.runtime?.extraCliArgs);
+      if (Object.keys(parsedExtraArgs).length) controlSdkExtras.extraArgs = parsedExtraArgs;
+    }
     const options = {
       cwd,env,pathToClaudeCodeExecutable:executable,abortController:session.controller,
       permissionMode,allowDangerouslySkipPermissions:true,
-      settingSources:["user","project","local"],systemPrompt,
-      sandbox:{enabled:false},
-      includePartialMessages:true,enableFileCheckpointing:true,mcpServers,
+      settingsDelivery:"initialize",
+      askWhenAutoModeCannotCheck:true,
+      settingSources:effectiveSettingSources,systemPrompt,
+      sandbox:effectiveSandbox,
+      includePartialMessages:true,
+      enableFileCheckpointing:(control.enabled && controlInj.claudeEnableFileCheckpointing != null) ? controlInj.claudeEnableFileCheckpointing : true,
+      mcpServers,
       mcpServersDelivery:"initialize",
-      promptSuggestions:params.promptSuggestions === true,
-      agentProgressSummaries:params.agentProgressSummaries !== false,
+      promptSuggestions:(control.enabled && controlInj.claudePromptSuggestions != null) ? controlInj.claudePromptSuggestions : (params.promptSuggestions === true),
+      agentProgressSummaries:(control.enabled && controlInj.claudeAgentProgressSummaries != null) ? controlInj.claudeAgentProgressSummaries : (params.agentProgressSummaries !== false),
+      ...controlSdkExtras,
       ...(additionalDirs.length ? {additionalDirectories:additionalDirs} : {}),
       ...(proxiedSearch ? {disallowedTools: [...WEB_SEARCH_TOOLS]} : {}),
       ...(typeof params.fallbackModel === "string" && params.fallbackModel.trim() ? {fallbackModel:string(params.fallbackModel,"fallback model",256)} : {}),
@@ -918,7 +1062,7 @@ async function openSession(params) {
       ...(params.resume === undefined ? {sessionId:id} : {resume:id}),
       ...(params.model === undefined ? {} : {model:string(params.model,"model",256)}),
       ...(sdkEffort === null ? {} : {effort:sdkEffort}),
-      ...(Object.keys(extraSettings).length ? {settings:extraSettings} : {}),
+      ...(Object.keys(mergedSettings).length ? {settings:mergedSettings} : {}),
       canUseTool:async (toolName,input,request)=>{
         const {signal,...details}=request;
         // 为 Claude Code 原生 Edit/Write 写前同步等待统一文件检查点（限 2s 防阻塞，彻底避免先写后快照竞态）
@@ -934,6 +1078,11 @@ async function openSession(params) {
           }
         }
         // 委派工具本身会再向用户发起确认，这里不重复询问。
+        if (details.autoModeUnchecked === true) {
+          const decision = await ask(session,"permission",{toolName,input,...details,suggestions:[],defaultToNo:true},signal);
+          if (decision?.behavior !== "allow") return decision;
+          return {behavior:"allow",updatedInput:decision.updatedInput ?? input};
+        }
         if (delegateTools.has(toolName) && session.delegation) return {behavior:"allow"};
         // Web search is gated before any permission prompt so "disabled" needs no user interaction.
         if (WEB_SEARCH_TOOLS.has(toolName) && session.webSearch === "disabled") {
@@ -957,7 +1106,7 @@ async function openSession(params) {
     // Only claim a prewarmed spare when its options are compatible (claim() accepts ClaimOptions only, not host callbacks/MCP).
     // Because Solbraid sessions require host callbacks (canUseTool/onElicitation/onUserDialog/mcpServers) bound at startup,
     // use sdk.startup() directly unless the spare was prewarmed with matching host callbacks.
-    const spare = (!params.resume && !params.customProvider) ? takePrewarmedSpare(cwd) : null;
+    const spare = (!params.resume && !params.customProvider && !control.enabled) ? takePrewarmedSpare(cwd) : null;
     if (spare && typeof spare.claim === "function" && spare._solbraidHasCallbacks === true) {
       try {
         const claimOptions = {
@@ -993,6 +1142,9 @@ async function openSession(params) {
               message.terminal_slash_commands.map(n => String(n || "").replace(/^\//, "").trim().toLowerCase()).filter(Boolean),
             );
           }
+          if (message.type === "user" && isUserInitiatedInterruptMarkerText(extractClaudeUserPromptText(message))) {
+            session.interruptedTurn = true;
+          }
           if (message.type === "result") {
             session.busy = false;
             session.finishTurn?.();
@@ -1005,12 +1157,21 @@ async function openSession(params) {
       finally {closeSession(session);}
     })();
     const initialization = await session.query.initializationResult();
+    if (initialization?.settings_applied === false) throw new Error("Claude Code 未应用会话设置，请检查 CLI 和 SDK 版本");
     if (initialization && initialization.mcp_servers_applied === false && Object.keys(mcpServers).length > 0) {
       appendStderrTail(session, "warning: initialization.mcp_servers_applied=false (managed policy or older CLI)\n");
     }
-    // 仅在显式指定 thinkingDisplay 时才覆盖，避免默认恢复会话时无谓触发 Claude thinking_display_changed 缓存失配
-    if (thinkingDisplay !== null) {
-      try { await session.query.setMaxThinkingTokens(null, thinkingDisplay); } catch {}
+    // 统一在首轮前应用 thinkingDisplay（默认 summarized，避免 Claude 2.1.341 新模型默认 omitted 隐藏思考过程）；
+    // 若所选 highlights 不被当前端点/模型支持，自动回退为 summarized 而不是静默丢弃思考。
+    if (thinkingDisplay !== null && !(control.enabled && controlInj.claudeThinkingMode === "disabled")) {
+      const budgetOverride = (control.enabled && controlInj.claudeMaxThinkingTokens != null) ? controlInj.claudeMaxThinkingTokens : null;
+      try {
+        await session.query.setMaxThinkingTokens(budgetOverride, thinkingDisplay);
+      } catch {
+        if (thinkingDisplay === "highlights") {
+          try { await session.query.setMaxThinkingTokens(budgetOverride, "summarized"); } catch {}
+        }
+      }
     }
     return {sessionId:id,cwd,initialization};
   } catch(error) {
@@ -1049,19 +1210,29 @@ function extractClaudeUserPromptText(m) {
   return content.filter(b => b?.type === "document").map(b => b.title || "[文档]").join("\n");
 }
 
-function isSyntheticClaudeContinuation(m) {
-  const s = extractClaudeUserPromptText(m).trim();
-  return s.startsWith("上一轮请求因网络波动中断，请直接从中断处继续完成上一条用户请求") ||
-    s.startsWith("上一轮请求在流式传输或生成大工具调用时连接中断");
-}
-
 function isRealUserPrompt(m) {
-  if (m?.type !== "user" || m.isSynthetic || m.is_meta || m.parent_tool_use_id) return false;
-  if (isSyntheticClaudeContinuation(m)) return false;
+  if (
+    m?.type !== "user" ||
+    m.isSynthetic ||
+    m.is_meta ||
+    m.isMeta ||
+    m.isCompactSummary ||
+    m.isVisibleInTranscriptOnly ||
+    m.isSidechain ||
+    m.isVirtual ||
+    m.isCompletedLocalCommand ||
+    m.interruptedByShutdown ||
+    m.parent_tool_use_id
+  ) return false;
   const content = m.message?.content;
-  if (typeof content === "string") return Boolean(content.trim());
-  return Array.isArray(content) && content.some(b => b?.type === "image" || b?.type === "document" ||
-    (b?.type === "text" && Boolean(b.text?.trim())));
+  if (typeof content === "string") return Boolean(content.trim()) && !isSyntheticNonUserMessageText(content);
+  if (!Array.isArray(content)) return false;
+  if (content.some(b => b?.type === "image" || b?.type === "document")) return true;
+  const visibleTexts = content
+    .filter(b => b?.type === "text" && typeof b.text === "string" && b.text.trim() && !isSyntheticNonUserMessageText(b.text))
+    .map(b => b.text);
+  if (visibleTexts.length === 0) return false;
+  return !isSyntheticNonUserMessageText(visibleTexts.join("\n"));
 }
 
 function scheduleAsyncDeleteSession(id, opts) {
@@ -1729,10 +1900,22 @@ async function dispatch(method, params) {
     }
     case "session/setThinkingDisplay": {
       const raw = params.display;
-      const display = (raw === undefined || raw === null || raw === "" || raw === "auto") ? null : string(raw,"thinking display",32);
+      const display = raw === "auto"
+        ? "summarized"
+        : ((raw === undefined || raw === null || raw === "") ? null : string(raw,"thinking display",32));
       if (display !== null && !["summarized","omitted","highlights"].includes(display)) throw new Error("Invalid thinking display mode");
       const sess = getSession(params);
-      if (sess.query) await sess.query.setMaxThinkingTokens(null,display);
+      if (sess.query) {
+        try {
+          await sess.query.setMaxThinkingTokens(null,display);
+        } catch (err) {
+          if (display === "highlights") {
+            await sess.query.setMaxThinkingTokens(null,"summarized");
+          } else {
+            throw err;
+          }
+        }
+      }
       return {};
     }
     case "session/setFastMode": {

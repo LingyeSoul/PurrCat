@@ -1,5 +1,6 @@
 import org.gradle.process.ExecOperations
 import com.android.build.api.artifact.SingleArtifact
+import com.android.apksig.ApkVerifier
 import groovy.json.JsonSlurper
 import javax.inject.Inject
 import java.util.Properties
@@ -10,7 +11,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-/** 把 runtime/ 平台脚本、官方 Plan 组件与终端资源打包到 assets/galiais/runtime。 */
+/** 把平台脚本与共享运行组件打包到 assets/galiais/runtime。 */
 abstract class RuntimeAssetsTask : DefaultTask() {
     @get:InputFile abstract val generator: RegularFileProperty
     @get:InputFile abstract val helper: RegularFileProperty
@@ -24,12 +25,12 @@ abstract class RuntimeAssetsTask : DefaultTask() {
     @TaskAction fun generate() {
         val nodeCmd = if (System.getProperty("os.name").lowercase().contains("win")) "node.exe" else "node"
         operations.exec {
-            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, outputDirectory.get().asFile)
+            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, officialPlan.get().asFile.parentFile, outputDirectory.get().asFile)
         }
     }
 }
 
-/** 将全量离线预置的 Ubuntu 24.04 根系统与官方原生 CLI 按 ABI 打包进分包 APK 的 jniLibs。 */
+/** 将离线 Ubuntu 24.04 根系统与共享工具 按 ABI 打包进分包 APK 的 jniLibs。 */
 val requestedAbis = (findProperty("solbraidAbis") as? String)
     ?.split(",")
     ?.map { it.trim() }
@@ -41,7 +42,8 @@ abstract class OfflineBundleTask : DefaultTask() {
     @get:InputFile abstract val generator: RegularFileProperty
     @get:InputFile abstract val helper: RegularFileProperty
     @get:InputFile abstract val manifest: RegularFileProperty
-    @get:InputDirectory abstract val offlineSource: DirectoryProperty
+    @get:Internal abstract val offlineSource: DirectoryProperty
+    @get:InputFiles abstract val nativeInputs: ConfigurableFileCollection
     @get:Input abstract val abis: Property<String>
     @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
     @get:Inject abstract val operations: ExecOperations
@@ -64,6 +66,17 @@ abstract class VerifyRuntimePackageTask : DefaultTask() {
     @get:Inject abstract val operations: ExecOperations
 
     @TaskAction fun verify() {
+        // API 23 forces JAR verification too, even though the app requires API 28.
+        val apks = apkDirectory.get().asFile.listFiles().orEmpty().filter { it.extension == "apk" }
+        check(apks.isNotEmpty()) { "未生成 APK" }
+        for (apk in apks) {
+            val signer = ApkVerifier.Builder(apk).setMinCheckedPlatformVersion(23).build().verify()
+            check(signer.isVerified && signer.isVerifiedUsingV1Scheme && signer.isVerifiedUsingV2Scheme &&
+                signer.isVerifiedUsingV3Scheme && signer.signerCertificates.size == 1) {
+                "${apk.name} 未通过 V1、V2、V3 单证书签名校验 ${signer.allErrors.take(3)}"
+            }
+            logger.lifecycle("${apk.name} verified APK signatures V1, V2, V3")
+        }
         val nodeCmd = if (System.getProperty("os.name").lowercase().contains("win")) "node.exe" else "node"
         operations.exec {
             commandLine(nodeCmd, verifier.get().asFile, apkDirectory.get().asFile, assetDirectory.get().asFile, report.get().asFile, applicationId.get())
@@ -97,9 +110,26 @@ val prepareOfflineBundle by tasks.registering(OfflineBundleTask::class) {
     helper.set(rootProject.layout.projectDirectory.file("tools/component-manifest.cjs"))
     manifest.set(componentManifest)
     offlineSource.set(rootProject.layout.projectDirectory.dir("downloads/offline"))
+    val native = componentConfig["native"] as Map<*, *>
+    for (abi in requestedAbis) {
+        val entries = native[abi] as? List<*> ?: error("Unsupported ABI: $abi")
+        for (entry in entries.filterIsInstance<Map<*, *>>()) {
+            if (entry["source"] == "offline") {
+                val name = entry["name"] as String
+                require(name.matches(Regex("lib[a-zA-Z0-9_-]+\\.so")))
+                nativeInputs.from(offlineSource.file("$abi/$name"))
+            }
+        }
+    }
     abis.set(requestedAbis.joinToString(","))
     outputDirectory.set(layout.buildDirectory.dir("generated/offlineJniLibs"))
 }
+
+val deviceAcceptance = providers.gradleProperty("solbraidDeviceAcceptance").orNull == "true"
+val designTools = deviceAcceptance || providers.gradleProperty("solbraidDesignTools").orNull == "true"
+val debuggable = providers.gradleProperty("solbraidDebuggable").orNull == "true"
+val debugR8 = providers.gradleProperty("solbraidR8").orNull?.toBooleanStrictOrNull()
+    ?: (!designTools && !debuggable)
 
 android {
     namespace = "com.galiais.agent"
@@ -108,8 +138,15 @@ android {
         applicationId = "com.galiais.agent"
         minSdk = 28
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.0.5"
+        val appName = rootProject.name
+        buildConfigField("String", "APP_NAME", groovy.json.JsonOutput.toJson(appName))
+        resValue("string", "app_name", appName)
+        resValue("string", "runtime_tile_label", "$appName 环境")
+        resValue("string", "mobile_control_label", "$appName 手机操控")
+        resValue("string", "notification_listener_label", "$appName 通知读取与回复")
+        buildConfigField("boolean", "DESIGN_TOOLS", "false")
+        versionCode = 17
+        versionName = "1.0.7"
         testInstrumentationRunner = "com.galiais.agent.acceptance.DeviceAcceptanceRunner"
         // Upstream keeps versionName/versionCode. The fork is identified separately
         // so our builds never impersonate an upstream release.
@@ -118,7 +155,7 @@ android {
         buildConfigField("String", "FORK_VERSION_NAME", groovy.json.JsonOutput.toJson(forkVersionName))
         buildConfigField("int", "FORK_VERSION_CODE", forkVersionCode.toString())
         val engines = componentConfig["engines"] as Map<*, *>
-        for (id in listOf("claude", "antigravity")) {
+        for (id in listOf("codex", "claude", "antigravity")) {
             val version = engines[id] as? String ?: error("Missing bundled version: $id")
             buildConfigField("String", "BUNDLED_${id.uppercase()}_VERSION", groovy.json.JsonOutput.toJson(version))
         }
@@ -137,6 +174,7 @@ android {
     }
     buildFeatures {
         buildConfig = true
+        resValues = true
         compose = true
         aidl = true
     }
@@ -149,36 +187,48 @@ android {
             excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF")
         }
     }
+    // Compile the frame probe with the target for isolated builds. R8 then optimizes
+    // the gallery and its caller together. Regular APKs never contain the probe.
+    if (designTools) sourceSets.getByName("debug").baselineProfiles.directories.add("src/designTools/baselineProfiles")
+    sourceSets.getByName(if (deviceAcceptance) "debug" else "androidTest") {
+        kotlin.directories.add("src/catalogBenchmark/kotlin")
+        if (deviceAcceptance) manifest.srcFile("src/catalogBenchmark/AndroidManifest.xml")
+    }
     buildTypes {
         debug {
-            if (providers.gradleProperty("solbraidDeviceAcceptance").orNull == "true") {
+            buildConfigField("boolean", "DESIGN_TOOLS", designTools.toString())
+            if (deviceAcceptance) {
                 applicationIdSuffix = ".acceptance"
+            } else if (designTools) {
+                applicationIdSuffix = ".design"
             }
-            // 本机自构建默认开启 AOT profileable 模式（保留原 Debug 签名实现无缝覆盖安装，同时允许 AGP 打入 baseline.prof 并由 ART 编译为 speed-profile，消除 JIT 掉帧）；
-            // 传入 -PsolbraidR8=true 可进一步开启同签名 R8 全量内联与资源裁剪（与正式 Release 同级性能）。
+            // 普通安装包按实际调用裁剪。开发调试和设备验收默认保留完整代码。
             val selfBuildAot = providers.gradleProperty("solbraidAot").orNull?.toBooleanStrictOrNull()
-                ?: (providers.gradleProperty("solbraidSigningProperties").orNull?.isNotBlank() == true &&
-                    providers.gradleProperty("solbraidDebuggable").orNull != "true")
-            val selfBuildR8 = providers.gradleProperty("solbraidR8").orNull == "true"
-            if (selfBuildAot || selfBuildR8) {
-                isDebuggable = false
-            }
-            if (selfBuildR8) {
+                ?: (providers.gradleProperty("solbraidSigningProperties").orNull?.isNotBlank() == true && !debuggable)
+            if (selfBuildAot || debugR8) isDebuggable = false
+            if (debugR8) {
                 isMinifyEnabled = true
                 isShrinkResources = true
                 proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+                if (!designTools) proguardFile("standard-rules.pro")
             }
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro", "standard-rules.pro")
         }
     }
     lint {
         // 本机自构建开启 AOT/R8 时会设置 isDebuggable=false，关闭自动 lintVital 避免本地打包额外耗时 1~2 分钟；
         // 发布/CI 仍可显式执行 ./gradlew :app:lintVitalRelease 或 :app:lint。
         checkReleaseBuilds = false
+    }
+    // Also cover the default debug keystore and locally configured self-builds.
+    signingConfigs.configureEach {
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = true
     }
     // Debug 与正式 Release 签名解耦：
     // - Debug 继续使用 signing.properties（与现有开发测试环境非破坏兼容）；
@@ -261,6 +311,35 @@ android {
     }
 }
 
+// Older callers still request both variants. Keep the two full Kotlin compilations
+// out of the same heap at the same time without adding Debug work to Release.
+tasks.matching { it.name == "compileReleaseKotlin" }.configureEach {
+    mustRunAfter("compileDebugKotlin", "compileDebugUnitTestKotlin")
+}
+
+// Contract tests also read files that do not appear on the test classpath.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.files(
+        rootProject.file("app/build.gradle.kts"),
+        rootProject.file("runtime/components.json"),
+        rootProject.file("runtime/claude-host.mjs"),
+        rootProject.file("runtime/chroot-keepalive.sh"),
+        rootProject.file("runtime/run-linux.sh"),
+        rootProject.file("runtime/run-proot.sh"),
+        rootProject.file("runtime/self-build-apk.sh"),
+        rootProject.file("runtime/self-update-watchdog.sh"),
+        rootProject.file("tools/verify-runtime-package.cjs"),
+        rootProject.file("docs/design/component-registry.json"),
+        rootProject.file("docs/design/SOLBRAID_UI_SPEC.md"),
+        rootProject.file("docs/design/UI_ECOSYSTEM_BENCHMARK.md"),
+        fileTree("src") {
+            include("main/java/**/*.kt", "androidTest/java/**/*.kt")
+            include("main/AndroidManifest.xml", "main/assets/themes/*.jpg")
+            include("main/res/drawable/*.xml", "main/res/mipmap-*/ic_launcher*")
+        },
+    ).withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 androidComponents.onVariants { variant ->
     variant.sources.assets?.addGeneratedSourceDirectory(prepareRuntimeAssets, RuntimeAssetsTask::outputDirectory)
     variant.sources.jniLibs?.addGeneratedSourceDirectory(prepareOfflineBundle, OfflineBundleTask::outputDirectory)
@@ -281,14 +360,13 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
-    implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.ui:ui-tooling-preview")
-    debugImplementation("androidx.compose.ui:ui-tooling")
+    if (!debugR8 && (designTools || debuggable)) debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("androidx.activity:activity-compose:1.12.4")
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
     implementation("androidx.navigation:navigation-compose:2.9.8")
+    implementation("androidx.navigationevent:navigationevent-compose:1.0.2")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("com.caverock:androidsvg-aar:1.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")

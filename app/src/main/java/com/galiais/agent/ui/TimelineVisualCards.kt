@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
@@ -22,10 +23,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -43,7 +40,6 @@ import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.galiais.agent.ui.files.flattenJsonTree
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -158,13 +154,9 @@ internal fun parseWebCitations(toolName: String, result: String): List<WebCitati
     val seen = HashSet<String>()
     // Try JSON array/object first
     runCatching {
-        val trimmed = result.trim()
-        val arr = when {
-            trimmed.startsWith("[") -> JSONArray(trimmed)
-            trimmed.startsWith("{") -> {
-                val o = JSONObject(trimmed)
-                o.optJSONArray("results") ?: o.optJSONArray("items") ?: o.optJSONArray("citations")
-            }
+        val arr = when (val value = toolJson(result, 96_000)) {
+            is JSONArray -> value
+            is JSONObject -> value.optJSONArray("results") ?: value.optJSONArray("items") ?: value.optJSONArray("citations")
             else -> null
         }
         if (arr != null) {
@@ -231,7 +223,7 @@ internal fun TestBuildReportCard(
     ) {
         Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(report.framework, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = G.ink, modifier = Modifier.weight(1f))
+                Text(report.framework, style = SolTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = G.ink, modifier = Modifier.weight(1f))
                 if (report.passed > 0) TagPill("通过 ${report.passed}", fg = G.success, bg = G.successTint)
                 if (report.failed > 0) TagPill("失败 ${report.failed}", fg = G.danger, bg = G.dangerTint)
                 if (report.skipped > 0) TagPill("跳过 ${report.skipped}", fg = G.warning, bg = G.warningTint)
@@ -247,8 +239,8 @@ internal fun TestBuildReportCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(if (showFailed) GaliaisIcons.ChevronDown else GaliaisIcons.ChevronRight, null, tint = G.danger, modifier = Modifier.size(14.dp))
-                    Text("失败用例 (${report.failedCases.size})", style = MaterialTheme.typography.labelSmall, color = G.danger, modifier = Modifier.weight(1f))
+                    SolIcon(if (showFailed) GaliaisIcons.ChevronDown else GaliaisIcons.ChevronRight, null, tint = G.danger, modifier = Modifier.size(14.dp))
+                    Text("失败用例 · ${report.failedCases.size}", style = SolTheme.typography.labelSmall, color = G.danger, modifier = Modifier.weight(1f))
                     if (promptSender != null) {
                         CompactActionButton("让 Agent 修复", onClick = {
                             val listText = report.failedCases.joinToString("\n") { "- $it" }
@@ -259,7 +251,7 @@ internal fun TestBuildReportCard(
                 if (showFailed) {
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         report.failedCases.forEach { tc ->
-                            Text("• $tc", fontFamily = Mono, fontSize = 11.sp, color = G.danger, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text("• $tc", style = SolTextRole.CodeCaption.style(), color = G.danger, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -283,7 +275,7 @@ internal fun GrepHitsVisualCard(
     ) {
         Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()).padding(9.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("命中 ${hits.size} 处 · ${grouped.size} 个文件", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = G.inkMuted)
+                Text("命中 ${hits.size} 处 · ${grouped.size} 个文件", style = SolTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = G.inkMuted)
             }
             grouped.entries.take(12).forEach { (path, fileHits) ->
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -296,8 +288,8 @@ internal fun GrepHitsVisualCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Icon(GaliaisIcons.FileLines, null, tint = G.accent, modifier = Modifier.size(13.dp))
-                        Text(path.substringAfterLast('/'), fontFamily = Mono, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        SolIcon(GaliaisIcons.FileLines, null, tint = G.accent, modifier = Modifier.size(13.dp))
+                        Text(path.substringAfterLast('/'), style = SolTextRole.Code.style(), fontWeight = FontWeight.SemiBold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                         TagPill("${fileHits.size}", fg = G.inkMuted, bg = G.surfaceSubtle)
                     }
                     fileHits.take(5).forEach { hit ->
@@ -311,9 +303,9 @@ internal fun GrepHitsVisualCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             hit.line?.let { ln ->
-                                Text(":$ln", fontFamily = Mono, fontSize = 10.5.sp, color = G.accent)
+                                Text(":$ln", style = SolTextRole.CodeCaption.style(), color = G.accent)
                             }
-                            Text(hit.text, fontFamily = Mono, fontSize = 11.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(hit.text, style = SolTextRole.CodeCaption.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -329,7 +321,7 @@ internal fun WebCitationVisualCard(
 ) {
     val ctx = LocalContext.current
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("参考来源 (${citations.size})", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = G.inkMuted)
+        Text("参考来源 · ${citations.size}", style = SolTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = G.inkMuted)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             citations.take(10).forEach { c ->
                 Surface(
@@ -341,10 +333,10 @@ internal fun WebCitationVisualCard(
                     },
                 ) {
                     Row(Modifier.padding(horizontal = 9.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(GaliaisIcons.Globe, null, tint = G.accent, modifier = Modifier.size(13.dp))
+                        SolIcon(GaliaisIcons.Globe, null, tint = G.accent, modifier = Modifier.size(13.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Text(c.title, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(c.domain, fontFamily = Mono, fontSize = 10.sp, color = G.inkMuted, maxLines = 1)
+                            Text(c.title, style = SolTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(c.domain, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1)
                         }
                     }
                 }
@@ -376,13 +368,13 @@ internal fun DirectoryTreeVisualCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Icon(
+                    SolIcon(
                         if (e.isDir) GaliaisIcons.Folder else GaliaisIcons.FileLines,
                         contentDescription = null,
                         tint = if (e.isDir) G.warning else G.inkMuted,
                         modifier = Modifier.size(13.dp),
                     )
-                    Text(e.path, fontFamily = Mono, fontSize = 11.5.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(e.path, style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -394,16 +386,13 @@ internal fun InlineJsonTreeCard(
     rawJson: String,
     modifier: Modifier = Modifier,
 ) {
-    val parsed = remember(rawJson) {
-        val t = rawJson.trim()
-        runCatching {
-            when {
-                t.startsWith("{") -> JSONObject(t)
-                t.startsWith("[") -> JSONArray(t)
-                else -> null
-            }
-        }.getOrNull()
-    } ?: return
+    val parsed = rememberBackgroundValue<Any?>(null, rawJson) {
+        toolJson(rawJson, 96_000) ?: false
+    }.value ?: return
+    if (parsed == false) {
+        Text("内容过长或结构无效，请切换到源码查看", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+        return
+    }
     val collapsed = remember(rawJson) { mutableStateMapOf<String, Boolean>() }
     val rows = remember(parsed, collapsed.toMap()) { flattenJsonTree(parsed, collapsed, query = "", limit = 160) }
     val clipboard = LocalClipboard.current
@@ -438,7 +427,7 @@ internal fun InlineJsonTreeCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (row.expandable) {
-                        Icon(
+                        SolIcon(
                             if (isCollapsed) GaliaisIcons.ChevronRight else GaliaisIcons.ChevronDown,
                             contentDescription = null,
                             tint = G.codeMuted,
@@ -447,11 +436,25 @@ internal fun InlineJsonTreeCard(
                     } else {
                         Spacer(Modifier.width(12.dp))
                     }
-                    Text(row.keyLabel, fontFamily = Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.codeAccent)
-                    Text(":", fontFamily = Mono, fontSize = 11.sp, color = G.codeMuted)
-                    Text(row.valuePreview, fontFamily = Mono, fontSize = 11.sp, color = G.codeInk, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(row.keyLabel, style = SolTextRole.CodeCaption.style(), fontWeight = FontWeight.SemiBold, color = G.codeAccent)
+                    Text(":", style = SolTextRole.CodeCaption.style(), color = G.codeMuted)
+                    Text(row.valuePreview, style = SolTextRole.CodeCaption.style(), color = G.codeInk, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 }
             }
         }
     }
 }
+
+internal data class ToolVisuals(
+    val report: TestBuildReport?,
+    val citations: List<WebCitation>,
+    val hits: List<GrepHit>,
+    val entries: List<DirectoryTreeEntry>,
+)
+
+internal fun toolVisuals(name: String, text: String) = ToolVisuals(
+    parseTestBuildReport(name, text, null),
+    parseWebCitations(name, text),
+    parseGrepHits(name, text),
+    parseDirectoryTree(name, text),
+)

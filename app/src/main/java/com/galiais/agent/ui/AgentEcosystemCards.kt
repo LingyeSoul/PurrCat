@@ -1,12 +1,12 @@
 package com.galiais.agent.ui
 
+
+import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -20,7 +20,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentEcosystemHook
 import com.galiais.agent.engine.AgentEcosystemMcp
@@ -32,6 +31,8 @@ import com.galiais.agent.engine.PiSettingsSnapshot
 import com.galiais.agent.engine.ToolOrchestrationSnapshot
 import com.galiais.agent.engine.jsonOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 private fun skillSourceLabel(source: String): String = when (source.lowercase()) {
@@ -54,7 +55,7 @@ internal fun AgentSkillsListBlock(
 ) {
     val scope = rememberCoroutineScope()
     if (skills.isEmpty()) {
-        Text(emptyText, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+        Text(emptyText, style = SolTheme.typography.bodySmall, color = G.inkMuted)
         return
     }
     ScrollableItems(skills) { sk ->
@@ -67,8 +68,7 @@ internal fun AgentSkillsListBlock(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         sk.name,
-                        fontFamily = Mono,
-                        fontSize = 12.sp,
+                        style = SolTextRole.Code.style(),
                         color = if (sk.enabled) G.ink else G.inkSubtle,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -82,7 +82,7 @@ internal fun AgentSkillsListBlock(
                     )
                 }
                 if (sk.description.isNotBlank()) {
-                    Text(sk.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(sk.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (sk.toggleable && !sk.managedId.isNullOrBlank()) {
@@ -113,7 +113,7 @@ internal fun AgentMcpListBlock(
     onToggle: ((AgentEcosystemMcp, Boolean) -> Unit)? = null,
 ) {
     if (servers.isEmpty()) {
-        Text(emptyText, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+        Text(emptyText, style = SolTheme.typography.bodySmall, color = G.inkMuted)
         return
     }
     ScrollableItems(servers) { srv ->
@@ -126,8 +126,7 @@ internal fun AgentMcpListBlock(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         srv.name,
-                        fontFamily = Mono,
-                        fontSize = 12.sp,
+                        style = SolTextRole.Code.style(),
                         color = if (srv.enabled) G.ink else G.inkSubtle,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -140,7 +139,7 @@ internal fun AgentMcpListBlock(
                     }
                 }
                 if (srv.target.isNotBlank()) {
-                    Text(srv.target, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(srv.target, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (onToggle != null) {
@@ -164,7 +163,7 @@ internal fun AgentHooksListBlock(
     emptyText: String,
 ) {
     if (hooks.isEmpty()) {
-        Text(emptyText, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+        Text(emptyText, style = SolTheme.typography.bodySmall, color = G.inkMuted)
         return
     }
     ScrollableItems(hooks) { hk ->
@@ -172,8 +171,7 @@ internal fun AgentHooksListBlock(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     hk.name,
-                    fontFamily = Mono,
-                    fontSize = 12.sp,
+                    style = SolTextRole.Code.style(),
                     color = if (hk.enabled) G.ink else G.inkSubtle,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -185,7 +183,7 @@ internal fun AgentHooksListBlock(
                 }
             }
             if (hk.command.isNotBlank()) {
-                Text(hk.command, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(hk.command, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -208,18 +206,24 @@ internal fun ClaudeEcosystemSection(
     var marketQuery by remember { mutableStateOf("") }
     var installDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(runtimeReady, cwd, refreshTick) {
+    val navSettled = rememberNavTransitionSettled(key = "claude-eco:$cwd")
+    LaunchedEffect(runtimeReady, cwd, refreshTick, navSettled) {
         if (!runtimeReady) {
             eco = AgentEcosystemSnapshot("claude", "claude")
             installedPlugins = emptyList()
             availablePlugins = emptyList()
             return@LaunchedEffect
         }
-        eco = runCatching { app.conversations.hub.inspectEcosystem("claude", cwd) }.getOrDefault(eco)
-        val pair = runCatching { app.conversations.hub.listClaudePlugins("claude") }.getOrNull()
-        if (pair != null) {
-            installedPlugins = pair.first
-            availablePlugins = pair.second
+        if (!navSettled) return@LaunchedEffect
+        coroutineScope {
+            val ecoDef = async { runCatching { app.conversations.hub.inspectEcosystem("claude", cwd) }.getOrDefault(eco) }
+            val plugDef = async { runCatching { app.conversations.hub.listClaudePlugins("claude") }.getOrNull() }
+            eco = ecoDef.await()
+            val pair = plugDef.await()
+            if (pair != null) {
+                installedPlugins = pair.first
+                availablePlugins = pair.second
+            }
         }
     }
 
@@ -229,7 +233,7 @@ internal fun ClaudeEcosystemSection(
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Claude 技能（${eco.skills.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                Text("Claude 技能 · ${eco.skills.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                 CompactActionButton(text = "热重载", enabled = busyKey == null, onClick = {
                     busyKey = "reload-skills"
                     scope.launch {
@@ -240,7 +244,7 @@ internal fun ClaudeEcosystemSection(
                         } catch (cancel: CancellationException) {
                             throw cancel
                         } catch (e: Exception) {
-                            app.conversations.notify("热重载技能提示：${e.message}")
+                            app.conversations.notify("技能重载失败 · ${e.message}")
                         } finally {
                             busyKey = null
                         }
@@ -260,7 +264,7 @@ internal fun ClaudeEcosystemSection(
             Hairline()
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Claude 原生插件（${installedPlugins.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                Text("Claude 原生插件 · ${installedPlugins.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                 TagPill("安装", fg = G.claude, bg = G.claudeTint, onClick = if (busyKey == null) ({ installDialog = true }) else null)
                 CompactActionButton(text = "热重载", enabled = busyKey == null, onClick = {
                     busyKey = "reload-plugins"
@@ -268,11 +272,11 @@ internal fun ClaudeEcosystemSection(
                         try {
                             val res = app.conversations.claude.reloadPlugins(holdOnCacheImpact = false)
                             refreshTick++
-                            app.conversations.notify("已热重载插件（${res.pluginCount} 插件，${res.commandCount} 指令）")
+                            app.conversations.notify("已重载 ${res.pluginCount} 个插件和 ${res.commandCount} 条指令")
                         } catch (cancel: CancellationException) {
                             throw cancel
                         } catch (e: Exception) {
-                            app.conversations.notify("热重载插件提示：${e.message}")
+                            app.conversations.notify("插件重载失败 · ${e.message}")
                         } finally {
                             busyKey = null
                         }
@@ -281,7 +285,7 @@ internal fun ClaudeEcosystemSection(
                 CompactActionButton(text = "刷新", tonal = true, onClick = { refreshTick++ })
             }
             if (installedPlugins.isEmpty()) {
-                Text("暂无已安装的 Claude 原生插件。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text("暂无已安装的 Claude 原生插件。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             } else {
                 ScrollableItems(installedPlugins) { pl ->
                     val busy = busyKey == pl.id
@@ -290,8 +294,7 @@ internal fun ClaudeEcosystemSection(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     pl.name,
-                                    fontFamily = Mono,
-                                    fontSize = 12.sp,
+                                    style = SolTextRole.Code.style(),
                                     color = if (pl.enabled) G.ink else G.inkSubtle,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
@@ -302,7 +305,7 @@ internal fun ClaudeEcosystemSection(
                                 else if (pl.version.isNotBlank()) TagPill("v${pl.version}", fg = G.inkMuted, bg = G.surfaceSubtle)
                             }
                             if (pl.description.isNotBlank()) {
-                                Text(pl.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(pl.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         if (!pl.builtin) {
@@ -342,7 +345,7 @@ internal fun ClaudeEcosystemSection(
             }
 
             if (availablePlugins.isNotEmpty()) {
-                Collapsible("官方插件市场（${availablePlugins.size} 个可安装）", initiallyOpen = false) {
+                Collapsible("官方插件市场 · ${availablePlugins.size} 个可安装", initiallyOpen = false) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SearchBar(
                             value = marketQuery,
@@ -360,9 +363,9 @@ internal fun ClaudeEcosystemSection(
                             val busy = busyKey == pl.id
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(pl.name, fontFamily = Mono, fontSize = 12.sp, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(pl.name, style = SolTextRole.Code.style(), color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     if (pl.description.isNotBlank()) {
-                                        Text(pl.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(pl.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                                 TagPill(
@@ -386,7 +389,7 @@ internal fun ClaudeEcosystemSection(
             }
 
             Hairline()
-            Text("已加载 Hooks（${eco.hooks.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink)
+            Text("已加载 Hooks · ${eco.hooks.size}", style = SolTheme.typography.titleSmall, color = G.ink)
             AgentHooksListBlock(
                 hooks = eco.hooks,
                 accent = G.claude,
@@ -445,18 +448,26 @@ internal fun UniversalAgentEcosystemSection(
     var busyKey by remember { mutableStateOf<String?>(null) }
     var installPkgDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(runtimeReady, agentId, cwd, refreshTick) {
+    val navSettled = rememberNavTransitionSettled(key = "uni-eco:$agentId:$cwd")
+    LaunchedEffect(runtimeReady, agentId, cwd, refreshTick, navSettled) {
         if (!runtimeReady) {
             eco = AgentEcosystemSnapshot(agentId, agentId)
             piAuthList = emptyList()
             orchestration = ToolOrchestrationSnapshot(agentId = agentId)
             return@LaunchedEffect
         }
-        eco = runCatching { app.conversations.hub.inspectEcosystem(agentId, cwd) }.getOrDefault(eco)
-        orchestration = runCatching { app.conversations.hub.readToolOrchestrationSettings(agentId) }.getOrDefault(orchestration)
-        if (isPi) {
-            piSettings = runCatching { app.conversations.hub.readPiSettings(agentId) }.getOrDefault(piSettings)
-            piAuthList = runCatching { app.conversations.hub.listPiAuth(agentId) }.getOrDefault(piAuthList)
+        if (!navSettled) return@LaunchedEffect
+        coroutineScope {
+            val ecoDef = async { runCatching { app.conversations.hub.inspectEcosystem(agentId, cwd) }.getOrDefault(eco) }
+            val orchestrationDef = async { runCatching { app.conversations.hub.readToolOrchestrationSettings(agentId) }.getOrDefault(orchestration) }
+            val piSetDef = if (isPi) async { runCatching { app.conversations.hub.readPiSettings(agentId) }.getOrDefault(piSettings) } else null
+            val piAuthDef = if (isPi) async { runCatching { app.conversations.hub.listPiAuth(agentId) }.getOrDefault(piAuthList) } else null
+            eco = ecoDef.await()
+            orchestration = orchestrationDef.await()
+            if (isPi) {
+                piSetDef?.await()?.let { piSettings = it }
+                piAuthDef?.await()?.let { piAuthList = it }
+            }
         }
     }
 
@@ -466,7 +477,7 @@ internal fun UniversalAgentEcosystemSection(
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("MCP 服务器（${eco.mcpServers.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                Text("MCP 服务器 · ${eco.mcpServers.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                 CompactActionButton(text = "刷新", onClick = { refreshTick++ })
                 CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
             }
@@ -486,7 +497,7 @@ internal fun UniversalAgentEcosystemSection(
             )
 
             Hairline()
-            Text("已发现技能（${eco.skills.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink)
+            Text("已发现技能 · ${eco.skills.size}", style = SolTheme.typography.titleSmall, color = G.ink)
             AgentSkillsListBlock(
                 app = app,
                 skills = eco.skills,
@@ -511,13 +522,13 @@ internal fun UniversalAgentEcosystemSection(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SettingsToggleRow(
                     title = "自动上下文压缩",
-                    subtitle = "接近上下文上限时自动摘要早期对话（compaction.enabled）",
+                    subtitle = "接近上下文上限时自动总结早期对话",
                     checked = piSettings.autoCompaction,
                     onCheckedChange = { patchPi("autoCompaction" to it) },
                 )
                 SettingsToggleRow(
                     title = "失败自动重试",
-                    subtitle = "遇网络抖动或限流时按退避策略自动重试（retry.enabled）",
+                    subtitle = "网络异常或请求受限时逐步延长重试间隔",
                     checked = piSettings.autoRetry,
                     onCheckedChange = { patchPi("autoRetry" to it) },
                 )
@@ -529,31 +540,31 @@ internal fun UniversalAgentEcosystemSection(
                 )
                 Hairline()
                 AgentOptionChips(
-                    "引导投递模式（steeringMode）",
+                    "引导消息发送方式",
                     listOf("one-at-a-time" to "逐条引导", "all" to "合并引导"),
                     piSettings.steeringMode,
                 ) { v -> if (v != null) patchPi("steeringMode" to v) }
                 AgentOptionChips(
-                    "排队投递模式（followUpMode）",
+                    "排队消息发送方式",
                     listOf("one-at-a-time" to "逐条执行", "all" to "合并执行"),
                     piSettings.followUpMode,
                 ) { v -> if (v != null) patchPi("followUpMode" to v) }
                 AgentOptionChips(
-                    "提示缓存预热（cacheWarming）",
+                    "提示缓存预热",
                     listOf("off" to "关闭", "streaming" to "流式期间", "idle" to "含闲置预热"),
                     piSettings.cacheWarming,
                 ) { v -> if (v != null) patchPi("cacheWarming" to v) }
                 Hairline()
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("原生服务商凭据（auth.json · ${piAuthList.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
-                    TagPill("+ 添加密钥", fg = accent, bg = tint, onClick = { piAuthKeyDraft = ""; piAuthDialog = true })
+                    Text("服务商凭据 · ${piAuthList.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                    CompactActionButton("添加密钥", icon = GaliaisIcons.Key, tonal = true, onClick = { piAuthKeyDraft = ""; piAuthDialog = true })
                 }
                 if (piAuthList.isEmpty()) {
-                    Text("尚未在 ~/.pi/agent/auth.json 保存独立密钥（也可直接使用下方 Solbraid 服务商网关）。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                    Text("尚未保存独立密钥，可使用下方的服务商网关。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 } else {
                     piAuthList.forEach { entry ->
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(entry.provider, fontFamily = Mono, fontSize = 12.sp, color = G.ink, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                            Text(entry.provider, style = SolTextRole.Code.style(), color = G.ink, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                             TagPill(if (entry.type == "oauth") "OAuth" else "API Key", fg = accent, bg = tint)
                             TagPill("移除", fg = G.danger, bg = G.dangerTint, onClick = {
                                 scope.launch {
@@ -572,7 +583,7 @@ internal fun UniversalAgentEcosystemSection(
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("已安装扩展包（${eco.piPackages.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                    Text("已安装扩展包 · ${eco.piPackages.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                     TagPill(
                         "安装",
                         fg = accent,
@@ -598,7 +609,7 @@ internal fun UniversalAgentEcosystemSection(
                     Text(
                         if (installed) "暂无 Pi 扩展包，点击「安装」支持 npm:包名、git:仓库地址或本地路径。"
                         else "请先在上方安装 Pi CLI 后即可安装与管理扩展包。",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = SolTheme.typography.bodySmall,
                         color = G.inkMuted,
                     )
                 } else {
@@ -606,8 +617,8 @@ internal fun UniversalAgentEcosystemSection(
                         val busy = busyKey == pkg.source
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(pkg.source, fontFamily = Mono, fontSize = 12.sp, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("作用域：${if (pkg.scope == "project") "当前项目" else "全局"}", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                                Text(pkg.source, style = SolTextRole.Code.style(), color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("作用域：${if (pkg.scope == "project") "当前项目" else "全局"}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                             }
                             TagPill(
                                 if (busy) "移除中…" else "移除",
@@ -649,10 +660,10 @@ internal fun UniversalAgentEcosystemSection(
                         }
                     }
                     eco.piExtensions.take(8).forEach { ext ->
-                        Text("• 扩展：${ext.name} (${ext.scope})", fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("扩展 · ${ext.name} · ${ext.scope}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     eco.piPrompts.take(8).forEach { pr ->
-                        Text("• /${pr.name}${if (pr.description.isNotBlank()) " — ${pr.description}" else ""}", fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("• /${pr.name}${if (pr.description.isNotBlank()) " — ${pr.description}" else ""}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -671,7 +682,7 @@ internal fun UniversalAgentEcosystemSection(
         SectionLabel("工具编排（Code Mode）")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("修改在下次新建或恢复会话时生效。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text("修改在下次新建或恢复会话时生效。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 when (orchestrationBase) {
                     "pi" -> {
                         SettingsToggleRow(
@@ -737,7 +748,7 @@ internal fun UniversalAgentEcosystemSection(
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Hooks（${eco.hooks.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                Text("Hooks · ${eco.hooks.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                 CompactActionButton(text = "管理钩子", tonal = true, onClick = onOpenExtensions)
             }
             AgentHooksListBlock(
@@ -767,7 +778,7 @@ internal fun UniversalAgentEcosystemSection(
             },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("选择服务商并输入 API Key，将安全写入 ~/.pi/agent/auth.json（权限 0600）。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text("密钥将写入 ~/.pi/agent/auth.json，文件权限为 0600。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("anthropic", "openai", "google", "openrouter", "xai", "deepseek", "groq", "mistral").forEach { pid ->
                         SelectableChip(pid, selected = piAuthProviderDraft == pid, onClick = { piAuthProviderDraft = pid })

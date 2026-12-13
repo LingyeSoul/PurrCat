@@ -31,11 +31,11 @@ ensure_trusted_perl() {
     _dl_gid=$(stat -c %g /data/local 2>/dev/null || echo 0)
     mode=$(stat -c %a /data/local)
     case "$mode" in
-        ''|*[!0-7]*|*[2367]) echo "宿主缓存目录权限异常 ($mode)" >&2; exit 126 ;;
+        ''|*[!0-7]*|*[2367]) echo "宿主缓存目录权限异常 · $mode" >&2; exit 126 ;;
     esac
     if [ "$_dl_gid" != 0 ]; then
         case "$mode" in
-            *[2367]?) echo "宿主缓存目录权限异常 ($mode)" >&2; exit 126 ;;
+            *[2367]?) echo "宿主缓存目录权限异常 · $mode" >&2; exit 126 ;;
         esac
     fi
     if ! test -d "$cache"; then
@@ -47,7 +47,7 @@ ensure_trusted_perl() {
     _cache_stat=$(stat -c %u:%g:%a "$cache" 2>/dev/null || echo missing)
     case "$_cache_stat" in
         0:0:700|0:0:0700) ;;
-        *) echo "降权组件缓存权限异常 ($_cache_stat)" >&2; exit 126 ;;
+        *) echo "降权组件缓存权限异常 · $_cache_stat" >&2; exit 126 ;;
     esac
     bundle="$cache/$(stat -c '%d-%i-%s-%Y' "$payload")"
     if ! test -f "$bundle/ready"; then
@@ -112,6 +112,13 @@ if test -f "$base/vm-runtime/runtime-generation"; then
     if test -n "$runtime_hash"; then runtime_generation="$nlib:$runtime_hash"; fi
 fi
 
+generation="$runtime_generation"
+if test "$env_id" = default && test -s "$base/workspace-mounts.list"; then
+    test ! -L "$base/workspace-mounts.list" || exit 126
+    digest=$(sha256sum < "$base/workspace-mounts.list")
+    generation="$generation:${digest%% *}"
+fi
+
 run_user="${SOLBRAID_TARGET_USER:-${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}}"
 case "$run_user" in
     ''|[!a-z_]*|*[!a-z0-9_-]*) echo "非法 Linux 登录名" >&2; exit 126 ;;
@@ -124,7 +131,7 @@ if test "$run_user" != root; then
     # 1000 is the historical guest default. The host kernel identity is the app UID.
     case "${GALIAIS_ENV_UID:-1000}" in
         1000|"$uid") ;;
-        *) echo "普通 chroot 登录须映射到应用 UID $uid（默认配置值 1000）" >&2; exit 126 ;;
+        *) echo "普通 chroot 登录须映射到应用 UID $uid，默认值为 1000" >&2; exit 126 ;;
     esac
 fi
 
@@ -342,7 +349,14 @@ setup_mounts() {
     fi
 
     # 统一托管的克隆 Agent 分身目录（Android filesDir/ap -> /opt/solbraid-profiles）
+    test ! -L "$base/ap" && test ! -L "$root/opt/solbraid-profiles" || { echo "分身目录不可为链接" >&2; exit 126; }
+    if test "$(stat -c '%u:%g:%a' "$base/ap")" != "$uid:$uid:700"; then
+        chown -h "$uid:$uid" "$base/ap"
+        chmod 0700 "$base/ap"
+        if command -v restorecon >/dev/null 2>&1; then restorecon "$base/ap" || true; fi
+    fi
     bind_custom_mount "$base/ap" "/opt/solbraid-profiles" "rw"
+    test "$base/ap" -ef "$root/opt/solbraid-profiles" || { echo "分身目录挂载失败" >&2; exit 126; }
 
     # 仅主环境挂载 OCI/RootFS 暂存交换目录与只读宿主 vm-runtime（供离线自编译直接复用内置 .tgz 资产，零挂载传播风险）
     if test "$env_id" = "default"; then
@@ -373,7 +387,46 @@ setup_mounts() {
         done < "$GALIAIS_EXTRA_MOUNTS_FILE"
     fi
 
+    if test "$env_id" = default && test ! -L "$root/mnt"; then
+        # Remove only mounts managed here. Never delete files at a mount point.
+        for point in "$root"/mnt/purrcat-*; do
+            test -d "$point" && test ! -L "$point" || continue
+            id=${point##*/purrcat-}
+            case "$id" in *[!0-9a-f]*) continue ;; esac
+            test "${#id}" = 20 || continue
+            dst="/mnt/purrcat-$id"
+            is_mounted "$dst" || continue
+            selected=$(grep -E "\|$dst$" "$base/workspace-mounts.list" 2>/dev/null || true)
+            source_dir=${selected%|*}
+            if test -z "$selected" || ! test "$point" -ef "$source_dir" || ! test "$(readlink -f "$source_dir")" = "$source_dir"; then
+                umount "$point" 2>/dev/null || umount -l "$point"
+                rmdir "$point" 2>/dev/null || true
+            fi
+        done
+        if test -s "$base/workspace-mounts.list"; then
+            while IFS='|' read -r src dst; do
+                case "$src" in *:*|*'|'*|*'\'*|*/../*|*/..|*//*|*/./*|*/.|*/) continue ;; esac
+                printf '%s\n' "$src" | grep -Eq '^/storage/(emulated/[0-9]+|[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})/.+' || continue
+                id=${dst#/mnt/purrcat-}
+                case "$id" in *[!0-9a-f]*) continue ;; esac
+                test "${#id}" = 20 && test "$dst" = "/mnt/purrcat-$id" || continue
+                test -d "$src" && test "$(readlink -f "$src")" = "$src" && test ! -L "$root$dst" || continue
+                if ! is_mounted "$dst"; then
+                    if test -d "$root$dst"; then
+                        test "$(stat -c '%u:%a' "$root$dst")" = "0:0" || continue
+                        test -z "$(ls -A "$root$dst")" || continue
+                    else
+                        mkdir -m 000 "$root$dst" 2>/dev/null || continue
+                    fi
+                    mount -o bind "$src" "$root$dst" || { rmdir "$root$dst" 2>/dev/null || true; continue; }
+                fi
+            done < "$base/workspace-mounts.list"
+        fi
+    fi
+
+    # 升级旧 APK 时解除遗留的 Codex 绑定。
     resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
+    codex_entry="$resources/codex"
     mkdir -p "$resources"
 
     # 非默认发行版只读挂载宿主运行脚本并生成自动适配 glibc/musl 的 node/rg/solbraid 包装入口
@@ -393,10 +446,14 @@ EOF
         IFS= read -r prev_nlib < "$root/opt/.galiais-nlib" || true
     fi
     if test "$prev_nlib" != "$nlib" || ! test "$root/opt/galiais-native/libbin_node.so" -ef "$nlib/libbin_node.so"; then
+        if is_mounted "/opt/galiais-codex/usr/lib/chatgpt/resources/codex"; then
+            umount "$codex_entry" 2>/dev/null || umount -l "$codex_entry" || true
+        fi
         umount "$root/opt/galiais-native" 2>/dev/null || umount -l "$root/opt/galiais-native" 2>/dev/null || true
         mount -o bind "$nlib" "$root/opt/galiais-native"
         printf '%s\n' "$nlib" > "$root/opt/.galiais-nlib"
     fi
+
 }
 
 # Lock the root directory inode. Closing fd 9 releases the lock on every exit path.
@@ -473,7 +530,7 @@ set -- \
     GALIAIS_RUNTIME_MODE=root \
     GALIAIS_ENV_ID="$env_id" \
     GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" \
-    GALIAIS_RUNTIME_GENERATION="$runtime_generation" \
+    GALIAIS_RUNTIME_GENERATION="$generation" \
     HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" \
     ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" \
     "$@"

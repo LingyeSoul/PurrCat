@@ -256,7 +256,7 @@ internal class RootFsDaemon(
                 var rc = -1
                 while (true) {
                     val line = r.readLine() ?: throw IllegalStateException(
-                        if (timedOut.get()) "Root 文件命令执行超时（${timeoutMs / 1000}s），已自动重置连接"
+                        if (timedOut.get()) "Root 文件命令在 ${timeoutMs / 1000} 秒后超时，已重置连接"
                         else "Root 文件服务连接意外断开",
                     )
                     if (line.startsWith("$sentinel:")) {
@@ -275,7 +275,7 @@ internal class RootFsDaemon(
                 return ExecOutput(rc, sb.toString())
             } catch (e: Exception) {
                 closeLocked()
-                if (timedOut.get()) throw IllegalStateException("Root 文件命令执行超时（${timeoutMs / 1000}s），已自动重置连接", e)
+                if (timedOut.get()) throw IllegalStateException("Root 文件命令在 ${timeoutMs / 1000} 秒后超时，已重置连接", e)
                 if (attempt == lastAttempt) throw e
             } finally {
                 timer?.cancel(false)
@@ -448,8 +448,9 @@ internal class RootFsDaemon(
             val src = File(physicalSrc)
             val qLeaf = shQuote("./" + src.name)
             """
-                ${enterGuestDirectory(requireNotNull(src.parentFile), domainRoot).trimEnd()}
-                [ ! -L $qLeaf ] && [ -f $qLeaf ] || exit 23
+                ${enterGuestDirectory(requireNotNull(src.parentFile), domainRoot, reportMissing = true).trimEnd()}
+                [ -e $qLeaf ] || { echo "源文件不存在"; exit 2; }
+                [ ! -L $qLeaf ] && [ -f $qLeaf ] || { echo "无法读取此文件"; exit 23; }
                 (
                   [ "${'$'}(readlink -n /proc/self/fd/8 && printf .)" = ${shQuote(physicalSrc + ".")} ] || { echo 'Linux 读取目标已变更'; exit 23; }
                   [ -e $qSrc ] || { echo "源文件不存在"; exit 2; }
@@ -469,7 +470,8 @@ internal class RootFsDaemon(
             """.trimIndent()
         }
         val out = exec(script)
-        if (out.exitCode != 0) throw IllegalStateException(out.stdout.ifBlank { "Root 读取文件失败：$physicalSrc" })
+        if (out.exitCode == 2 && out.stdout.trim() == "源文件不存在") throw java.io.FileNotFoundException(physicalSrc)
+        if (out.exitCode != 0) throw IllegalStateException(out.stdout.ifBlank { "无法读取文件，请检查路径和权限" })
     }
 
     /** 将任意 Root 权限目录递归暂存到应用可读缓存目录（用于打包导出 Root 目录）。 */
@@ -579,7 +581,7 @@ internal class RootFsDaemon(
             if (out.exitCode == 17 || msg == "EEXIST") throw IllegalStateException("EEXIST")
             if (out.exitCode == 22 || msg == "DANGLING_SYMLINK") throw IllegalStateException("目标为悬空符号链接，已拒绝覆盖：$physicalDst")
             if (msg.contains("Read-only file system", ignoreCase = true)) {
-                throw IllegalStateException("目标分区处于只读挂载状态（Read-only file system），无法写入：$physicalDst")
+                throw IllegalStateException("目标分区为只读，无法写入 $physicalDst")
             }
             throw IllegalStateException(msg.ifBlank { "Root 原子写入失败：$physicalDst" })
         }
@@ -704,7 +706,7 @@ internal class RootFsDaemon(
     }
 
     fun chmod(physicalPath: String, octal: String, recursive: Boolean) {
-        require(Regex("^[0-7]{3,4}$").matches(octal.trim())) { "权限格式无效（需 3-4 位八进制，例如 755 或 0644）" }
+        require(Regex("^[0-7]{3,4}$").matches(octal.trim())) { "请填写 3 至 4 位八进制权限值，如 755 或 0644" }
         val q = shQuote(physicalPath)
         val flag = if (recursive) "-R " else ""
         requireOk(
@@ -718,7 +720,7 @@ internal class RootFsDaemon(
     }
 
     fun chown(physicalPath: String, ownerSpec: String, recursive: Boolean) {
-        require(Regex("^[a-zA-Z0-9_.-]+(:[a-zA-Z0-9_.-]+)?$").matches(ownerSpec.trim())) { "属主格式无效（例如 root:root 或 1000:1000）" }
+        require(Regex("^[a-zA-Z0-9_.-]+(:[a-zA-Z0-9_.-]+)?$").matches(ownerSpec.trim())) { "请填写用户和组，如 root:root 或 1000:1000" }
         val q = shQuote(physicalPath)
         val flag = if (recursive) "-R " else ""
         requireOk(
@@ -881,7 +883,7 @@ internal class RootFsDaemon(
         if (out.exitCode != 0) {
             val msg = out.stdout.trim()
             if (out.exitCode == 13 || msg.startsWith("PROTECTED_SYSTEM_PATH")) {
-                throw IllegalStateException("系统保护分区当前处于只读保护状态，请先在顶部保护条解锁「允许写入系统区」后再操作")
+                throw IllegalStateException("系统分区只读。如需修改，请点击顶部的「只读锁」并确认风险")
             }
             if (out.exitCode == 14 || msg.startsWith("UNREMOVABLE_SYSTEM_PATH")) {
                 throw IllegalStateException("不允许删除或移动系统核心根目录")
@@ -894,11 +896,12 @@ internal class RootFsDaemon(
         private fun shQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
 
         /** Pin the current directory before using relative names in privileged guest operations. */
-        internal fun enterGuestDirectory(directory: File, root: File, create: Boolean = false): String {
+        internal fun enterGuestDirectory(directory: File, root: File, create: Boolean = false, reportMissing: Boolean = false): String {
             val parts = root.toPath().relativize(directory.toPath())
             var expected = root
             return buildString {
                 fun enter(path: String) {
+                    if (reportMissing) appendLine("[ -e " + shQuote(path) + " ] || { echo '源文件不存在'; exit 2; }")
                     appendLine("[ ! -L " + shQuote(path) + " ] || exit 23")
                     appendLine("cd -P -- " + shQuote(path) + " || exit 23")
                     appendLine("[ \"\$(readlink -n /proc/self/cwd && printf .)\" = " + shQuote(expected.path + ".") +

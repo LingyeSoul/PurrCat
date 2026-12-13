@@ -14,6 +14,7 @@ import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.Process;
 import androidx.annotation.Keep;
+import com.galiais.agent.BuildConfig;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.InputStream;
@@ -41,6 +42,14 @@ public final class MobileDisplayHost {
         }
     }
 
+    // The public SDK omits the system-only display flags. The caller checks the granted flags before use.
+    @android.annotation.SuppressLint("WrongConstant")
+    private static VirtualDisplay createIsolatedDisplay(DisplayManager manager, ImageReader reader) {
+        int flags = ISOLATED_FLAGS | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY | (1 << 8);
+        return manager.createVirtualDisplay(BuildConfig.APP_NAME, WIDTH, HEIGHT, 240, reader.getSurface(), flags);
+    }
+
     private static void serve(InputStream input, DataOutputStream output) throws Exception {
         Looper.prepareMainLooper();
         Class<?> at = Class.forName("android.app.ActivityThread");
@@ -48,7 +57,7 @@ public final class MobileDisplayHost {
         Context context = (Context) at.getMethod("getSystemContext").invoke(thread);
         if (Process.myUid() == 2000) context = context.createPackageContext("com.android.shell", 0);
         DisplayManager manager = context.getSystemService(DisplayManager.class);
-        HandlerThread worker = new HandlerThread("Solbraid display");
+        HandlerThread worker = new HandlerThread(BuildConfig.APP_NAME + " display");
         worker.start();
         Image[] frame = new Image[1];
         try (ImageReader reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 4)) {
@@ -61,9 +70,7 @@ public final class MobileDisplayHost {
                     }
                 }
             }, new Handler(worker.getLooper()));
-            int flags = ISOLATED_FLAGS | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY | (1 << 8);
-            VirtualDisplay display = manager.createVirtualDisplay("Solbraid", WIDTH, HEIGHT, 240, reader.getSurface(), flags);
+            VirtualDisplay display = createIsolatedDisplay(manager, reader);
             if (display == null) throw new IllegalStateException("系统拒绝创建独立显示屏");
             try {
                 if ((display.getDisplay().getFlags() & REQUIRED_DISPLAY_FLAGS) != REQUIRED_DISPLAY_FLAGS)

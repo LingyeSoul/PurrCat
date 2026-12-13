@@ -1,5 +1,6 @@
 package com.galiais.agent
 
+import com.galiais.agent.BuildConfig.APP_NAME
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -68,12 +69,28 @@ class VmRuntimeService : Service() {
         private const val CHANNEL = "linux-runtime"
         private const val NOTIFICATION = 2
         private const val RUNTIME_ASSETS = "galiais/runtime"
-        private const val RUNTIME_GENERATION_FILE = "runtime-generation"
         private const val MAXIMUM_EVENTS = 8192
         private const val MAXIMUM_EVENT_BYTES = 16 * 1024 * 1024
+        private const val RUNTIME_GENERATION_FILE = "runtime-generation"
         private const val GUEST_NODE = "/opt/galiais-codex/usr/lib/chatgpt/resources/node"
         private const val GUEST_MUX = "/opt/galiais-codex/android/guest-mux.mjs"
         @Volatile private var activeInstance: VmRuntimeService? = null
+
+        /** 只更新仍在显示的运行通知，保留当前进度、操作和唤醒提示。 */
+        internal fun refreshStatusIcon() {
+            val service = activeInstance ?: return
+            if (service.destroyed.get() || !service.startedByCommand) return
+            runCatching {
+                val manager = service.getSystemService(NotificationManager::class.java)
+                val current = manager.activeNotifications.firstOrNull { it.id == NOTIFICATION && it.tag == null }
+                    ?: return
+                val updated = Notification.Builder.recoverBuilder(service, current.notification)
+                    .setSmallIcon(service.statusIcon())
+                    .setOnlyAlertOnce(true)
+                    .build()
+                manager.notify(NOTIFICATION, updated)
+            }
+        }
 
         /** 同进程内直接请求停止正在运行的运行服务，避免 Android 12+ 后台调用 startService() 抛出异常。 */
         fun requestStopIfRunning(): Boolean {
@@ -180,6 +197,8 @@ class VmRuntimeService : Service() {
     @Volatile var message = "运行环境已停止"
         private set
     @Volatile var engineInfo: String? = null
+        private set
+    @Volatile var codexVersion: String? = null
         private set
     private val lockSync = Any()
     private var wakeLock: PowerManager.WakeLock? = null
@@ -345,8 +364,6 @@ class VmRuntimeService : Service() {
 
     private val settings get() = (application as GaliaisApplication).settings.state.value
     private fun linuxRoot(mode: String = activeMode) = File(filesDir, if (mode == RUNTIME_MODE_PROOT) "linux-proot" else "linux")
-    private fun codexInstalled(mode: String): Boolean =
-        File(linuxRoot(mode), "home/agent/.galiais/cli/codex/active.json").isFile
     private fun runScript(mode: String = activeMode) = if (mode == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
     private fun prepareScript(mode: String = activeMode) = if (mode == RUNTIME_MODE_PROOT) "prepare-proot-runtime.sh" else "prepare-vm-runtime.sh"
 
@@ -423,7 +440,7 @@ class VmRuntimeService : Service() {
         if (needsForeground) {
             runCatching {
                 val initText = when {
-                    state == "ready" -> if (activeTurnRunning) "Agent 任务执行中（熄屏防休眠）" else message
+                    state == "ready" -> if (activeTurnRunning) "任务执行中，熄屏后保持唤醒" else message
                     busy -> message
                     intent?.action == STANDBY -> "Agent 与耗电模块已停止，随时可启动"
                     else -> "正在准备本地运行环境"
@@ -619,7 +636,7 @@ class VmRuntimeService : Service() {
         check(!cancelled.get()) { "启动已取消" }
         if (!recovered) checkpoint.selectInstalledNative()
         if (mode == RUNTIME_MODE_PROOT) {
-            check(LinuxRuntime.prootBinariesPresent(this)) { "安装包缺少内置 PRoot 用户态引擎（libproot.so）" }
+            check(LinuxRuntime.prootBinariesPresent(this)) { "安装包缺少 libproot.so" }
         }
         update("preparing", if (firstTimeSetup) "正在准备安装文件" else "正在检查本地运行环境",
             progress = if (firstTimeSetup) 0.05f else 0.18f, step = 1, label = if (firstTimeSetup) "安装 Linux 系统" else "检查运行环境")
@@ -629,10 +646,11 @@ class VmRuntimeService : Service() {
         }
         writeNativeLibMarker()
         val linux = LinuxRuntime(this, mode)
+        val mountGeneration = (application as GaliaisApplication).fileManager.refreshDirectMounts()
         linux.syncResolvConf(installControl)
         if (linux.ready && linux.vmProvisioned && (daemonPresent(mode) || linux.hasAnyMuxArtifacts())) {
             syncHotRuntimeScripts(mode)
-            if (daemonPresent(mode) && linux.daemonGenerationMatches(runtimeGeneration(mode))) {
+            if (daemonPresent(mode) && linux.daemonGenerationMatches(runtimeGeneration(mode, mountGeneration))) {
                 reattached = true
                 update("starting-engine", "正在重新连接后台引擎", progress = 0.68f, step = 2, label = "连接引擎")
                 startEngine(mode, recovered = recovered)
@@ -928,14 +946,14 @@ class VmRuntimeService : Service() {
         return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
-    private fun runtimeGeneration(mode: String): String {
+    private fun runtimeGeneration(mode: String, mountGeneration: String): String {
         val native = RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath
         // Fallback baselines predate the content hash and only record the native directory.
         val script = File(filesDir, "vm-runtime/${runScript(mode)}")
         val hashAware = runCatching { script.readText(Charsets.UTF_8).contains(RUNTIME_GENERATION_FILE) }.getOrDefault(false)
-        if (!hashAware) return native
+        if (!hashAware) return native + mountGeneration
         val hash = runCatching { File(filesDir, "vm-runtime/$RUNTIME_GENERATION_FILE").readText(Charsets.US_ASCII).trim() }.getOrDefault("")
-        return if (hash.isEmpty()) native else "$native:$hash"
+        return (if (hash.isEmpty()) native else "$native:$hash") + mountGeneration
     }
 
     private fun prepare(linux: LinuxRuntime) {
@@ -952,7 +970,7 @@ class VmRuntimeService : Service() {
         val directory = File(filesDir, "vm-runtime")
         val prepStep = if (isFirst) 2 else 1
         val prepLabel = if (isFirst) "准备运行组件" else "检查运行环境"
-        update("preparing", "正在准备 Codex、Claude Code 和 Node.js",
+        update("preparing", "正在准备 Node.js 和共享工具",
             progress = if (isFirst) 0.55f else 0.35f, step = prepStep, label = prepLabel)
         if (mode == RUNTIME_MODE_PROOT) {
             linux.prepareProotPayloads(directory, installControl)
@@ -1057,6 +1075,7 @@ class VmRuntimeService : Service() {
 
     /**
      * 单引擎进程级热重载：仅重启 codex 或 claude 守护通道，完全保留运行中的本地终端 PTY、SSH、SFTP、Gateway 与 Agent Hub。
+     * 单个引擎握手失败时保留已安装版本，允许在管理页重试。
      */
     fun reloadSingleEngine(channel: String): CompletableFuture<JSONObject> {
         val future = CompletableFuture<JSONObject>()
@@ -1065,7 +1084,7 @@ class VmRuntimeService : Service() {
             return future
         }
         if (state != "ready" || stopping.get() || maintaining) {
-            future.completeExceptionally(IllegalStateException("当前运行环境状态不允许热重载（$state）"))
+            future.completeExceptionally(IllegalStateException("当前状态不支持热重载 · $state"))
             return future
         }
         if (!reloadingChannels.add(channel)) {
@@ -1099,35 +1118,28 @@ class VmRuntimeService : Service() {
                         "codex" -> if (proot) "launch-engine-proot.sh" else "launch-engine.sh"
                         else -> if (proot) "launch-claude-proot.sh" else "launch-claude.sh"
                     }
-                    val label = if (channel == "codex") "Codex" else "Claude Code"
-                    val conn = synchronized(processLock) {
-                        check(!stopping.get()) { "运行环境正在停止" }
-                        CliRpcConnection(
-                            this,
-                            { engineEvent(channel, it) },
-                            { reason -> if (channel !in reloadingChannels) fail("$label：$reason") },
-                            launcher,
-                            mode,
-                        ).also {
-                            if (channel == "codex") engine = it else claude = it
-                        }
-                    }
+                    val conn = newOptionalConnection(channel, launcher, mode)
                     return conn.start()
                 }
 
-                // 3. 启动新进程；安装损坏时直接把错误返回给更新界面，不停止整个运行环境
+                // An unavailable optional engine must not invalidate the shared runtime or delete its release.
                 val info = connectChannel()
-
+                if (channel == "codex") {
+                    codexVersion = info.optString("userAgent").substringAfter('/', "").substringBefore(' ').ifBlank { BuildConfig.BUNDLED_CODEX_VERSION }
+                }
                 val merged = runCatching { JSONObject(engineInfo ?: "{}") }.getOrDefault(JSONObject())
                 merged.put(channel, info)
+                recoveringChannels.remove(channel)
                 engineInfo = merged.toString()
                 emit(snapshot())
-                future.complete(
-                    JSONObject()
-                        .put("channel", channel)
-                        .put("info", info),
-                )
+                future.complete(JSONObject().put("channel", channel).put("info", info))
             } catch (error: Exception) {
+                if (channel == "codex") { runCatching { engine?.close() }; engine = null; codexVersion = null }
+                else { runCatching { claude?.close() }; claude = null }
+                val merged = JSONObject(engineInfo ?: "{}")
+                merged.remove(channel)
+                engineInfo = merged.toString()
+                emit(snapshot())
                 future.completeExceptionally(error)
             } finally {
                 reloadingChannels.remove(channel)
@@ -1176,7 +1188,7 @@ class VmRuntimeService : Service() {
                     turnWifiLock = null
                 }
                 main.postDelayed(wakeLockRenewRunnable, 15 * 60 * 1000L)
-                getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification("Agent 任务执行中（熄屏防休眠）"))
+                getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification("任务执行中，熄屏后保持唤醒"))
                 broadcastPowerStateToMux()
             } else {
                 turnWakeLockStartedAtMs = 0L
@@ -1222,8 +1234,30 @@ class VmRuntimeService : Service() {
             if (tail.length > 16384) tail.delete(0, tail.length - 16384)
         }
     }
+    // Serialize disconnect handling with startup and reload. A late callback cannot clear a replacement.
+    private fun newOptionalConnection(id: String, launcher: String, mode: String): CliRpcConnection = synchronized(processLock) {
+        check(!stopping.get()) { "运行环境正在停止" }
+        lateinit var connection: CliRpcConnection
+        connection = CliRpcConnection(this, { engineEvent(id, it) }, { reason ->
+            if (!destroyed.get()) worker.execute {
+                if (state != "ready" || stopping.get()) return@execute
+                synchronized(processLock) {
+                    if ((if (id == "codex") engine else claude) !== connection) return@execute
+                    if (id == "codex") { engine = null; codexVersion = null } else claude = null
+                    engineInfo = JSONObject(engineInfo ?: "{}").apply { remove(id) }.toString()
+                }
+                android.util.Log.w("VmRuntimeService", "$id 引擎已断开，工作区服务保持运行")
+                emit(snapshot())
+                engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
+                    .put("params", JSONObject().put("disconnected", true).put("reason", reason.take(512))))
+            }
+        }, launcher, mode)
+        if (id == "codex") engine = connection else claude = connection
+        connection
+    }
+
     private fun startEngine(mode: String, recovered: Boolean = false) {
-        if (stopping.get() || engine != null) return
+        if (stopping.get() || gateway != null) return
         val engStep = if (firstTimeSetup) 3 else 2
         val proot = mode == RUNTIME_MODE_PROOT
         update("starting-engine", "正在启动服务商网关", progress = if (firstTimeSetup) 0.80f else 0.72f, step = engStep, label = "连接引擎")
@@ -1235,46 +1269,42 @@ class VmRuntimeService : Service() {
         var connecting = "协议网关"
         try {
             val gatewayInfo = gatewayConnection.start()
-            var codexInfo: JSONObject? = null
-            var restoredSnapshot = false
-            if (codexInstalled(mode)) {
-                connecting = "Codex"
-                update("starting-engine", "正在连接 Codex", progress = if (firstTimeSetup) 0.87f else 0.82f, step = engStep, label = "连接引擎")
-                val connection = synchronized(processLock) {
-                    if (stopping.get()) return
-                    CliRpcConnection(this, { engineEvent("codex", it) }, { if ("codex" !in reloadingChannels) fail("Codex：$it") },
-                        if (proot) "launch-engine-proot.sh" else "launch-engine.sh", mode).also { engine = it }
-                }
-                codexInfo = connection.start()
-                restoredSnapshot = WorkspaceArchive.restoreAfterVmResetIfNeeded(this, connection, mode)
-            }
-            connecting = "Claude Code"
-            update("starting-engine", "正在连接 Claude Code", progress = if (firstTimeSetup) 0.94f else 0.92f, step = engStep, label = "连接引擎")
-            val claudeConnection = synchronized(processLock) {
-                if (stopping.get()) return
-                CliRpcConnection(this, { engineEvent("claude", it) }, { if ("claude" !in reloadingChannels) fail("Claude Code：$it") },
-                    if (proot) "launch-claude-proot.sh" else "launch-claude.sh", mode).also { claude = it }
-            }
-            val claudeInfo = claudeConnection.start()
             connecting = "Agent 服务"
-            update("starting-engine", "正在启动 Agent 服务", progress = 0.98f, step = engStep, label = "连接 Agent 引擎")
-            val hubInfo = run {
-                val hubConnection = synchronized(processLock) {
-                    if (stopping.get()) return
-                    CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
-                        if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh", mode).also { agentHub = it }
-                }
-                hubConnection.start()
+            update("starting-engine", "正在启动工作区服务", progress = 0.86f, step = engStep, label = "连接服务")
+            val hub = synchronized(processLock) {
+                if (stopping.get()) return
+                CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
+                    if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh", mode).also { agentHub = it }
             }
-            val merged = JSONObject().put("claude", claudeInfo).put("gateway", gatewayInfo).put("agentHub", hubInfo)
-            codexInfo?.let { merged.put("codex", it) }
-            engineInfo = merged.toString()
+            val hubInfo = hub.start()
+            val restoredSnapshot = WorkspaceArchive.restoreAfterVmResetIfNeeded(this, hub, mode)
+            val info = JSONObject().put("gateway", gatewayInfo).put("agentHub", hubInfo)
+            val statuses = (hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject).getJSONArray("updates")
+            for (index in 0 until statuses.length()) {
+                val status = statuses.getJSONObject(index)
+                val id = status.getString("id")
+                if (id !in setOf("codex", "claude") || status.optString("installedVersion").isBlank()) continue
+                if (stopping.get()) return
+                val label = if (id == "codex") "Codex" else "Claude Code"
+                val script = if (id == "codex") "launch-engine" else "launch-claude"
+                update("starting-engine", "正在连接 $label", progress = 0.93f, step = engStep, label = "连接引擎")
+                val connection = newOptionalConnection(id, script + if (proot) "-proot.sh" else ".sh", mode)
+                try {
+                    info.put(id, connection.start())
+                    if (id == "codex") codexVersion = status.getString("installedVersion")
+                } catch (error: Exception) {
+                    runCatching { connection.close() }
+                    if (id == "codex") engine = null else claude = null
+                    android.util.Log.w("VmRuntimeService", "$label 未能启动", error)
+                }
+            }
+            engineInfo = info.toString()
             if (!stopping.get()) {
                 // 启动与准备阶段完成，释放唤醒锁避免空闲后台 24/7 持续耗电
                 releaseStartupWakeLock()
                 val modeTag = if (proot) "免 Root" else "Root"
                 val readyText = when {
-                    recovered -> "$modeTag 环境已就绪（安全模式）"
+                    recovered -> "$modeTag 安全模式已就绪"
                     restoredSnapshot -> "$modeTag 环境已就绪，项目备份已恢复"
                     reattached -> if (proot) "PRoot 后台运行中" else "Root 后台运行中"
                     settings.keepRuntimeOnExit && !proot -> "Root 后台运行中"
@@ -1342,7 +1372,7 @@ class VmRuntimeService : Service() {
                                 engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", info).toString() }
                                 broadcastPowerStateToMux()
                                 scheduleAsyncRootHardening(mode)
-                                update("ready", if (proot) "PRoot 前台低耗能保活中（已自愈）" else "Root 系统级低耗能保活中（已自愈）", progress = 1f)
+                                update("ready", if (proot) "PRoot 前台保活已恢复" else "Root 系统保活已恢复", progress = 1f)
                             } else {
                                 synchronized(processLock) {
                                     if (agentHub === hubConnection) agentHub = null
@@ -1357,7 +1387,7 @@ class VmRuntimeService : Service() {
                             hubAutoHealing.set(false)
                             engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", JSONObject().put("error", reason)).toString() }
                             engineEvent("agent-hub", JSONObject().put("method", "hub/disconnected").put("params", JSONObject().put("message", reason)))
-                            update(state, "外部 Agent 服务已断开：$reason（可点击「重启环境」恢复）", progress = progress)
+                            update(state, "外部 Agent 服务已断开 · $reason。请重启运行环境", progress = progress)
                         }
                     }
                 }
@@ -1365,7 +1395,7 @@ class VmRuntimeService : Service() {
             }
             engineInfo = engineInfo?.let { JSONObject(it).put("agentHub", JSONObject().put("error", reason)).toString() }
             engineEvent("agent-hub", JSONObject().put("method", "hub/disconnected").put("params", JSONObject().put("message", reason)))
-            update(state, "外部 Agent 服务已断开：$reason（可点击「重启环境」恢复）", progress = progress)
+            update(state, "外部 Agent 服务已断开 · $reason。请重启运行环境", progress = progress)
         }
     }
 
@@ -1530,7 +1560,7 @@ class VmRuntimeService : Service() {
             agentHub = null
             gateway = null
             claude = null
-            engine = null; engineInfo = null
+            engine = null; engineInfo = null; codexVersion = null
             recoveringChannels.clear()
             synchronized(serverRequests) { serverRequests.clear(); serverRequestBytes = 0 }
             try { command?.close() } catch (cleanup: Exception) { record(cleanup) }
@@ -1593,8 +1623,8 @@ class VmRuntimeService : Service() {
         if (maintaining || pendingMaintenance != null) return
         if (operation == OP_RESET_VM || operation == OP_RESTORE_LEGACY) {
             val requestedMode = intent.getStringExtra(EXTRA_MODE) ?: settings.effectiveRuntimeMode
-            if (state != "ready" || engine == null || requestedMode != activeMode) {
-                update(state, "请先启动所选模式的环境并安装 Codex，完成项目备份后才能重置", progress = progress)
+            if (state != "ready" || agentHub == null || requestedMode != activeMode) {
+                update(state, "请先启动所选模式的环境，完成项目备份后才能重置", progress = progress)
                 if (!busy) stopSelf()
                 return
             }
@@ -1610,7 +1640,7 @@ class VmRuntimeService : Service() {
             return
         }
         if (operation == OP_RESTORE_LEGACY) {
-            val connection = engine ?: return
+            val connection = agentHub ?: return
             val mode = activeMode
             maintaining = true
             update("backing-up", "正在恢复旧版项目备份，已有文件将保留", progress = null)
@@ -1627,13 +1657,13 @@ class VmRuntimeService : Service() {
         }
         if (busy) {
             pendingMaintenance = intent
-            val activeCodex = if (operation == OP_RESET_VM && state == "ready") engine else null
-            if (activeCodex != null) {
+            val activeHub = if (operation == OP_RESET_VM && state == "ready") agentHub else null
+            if (activeHub != null) {
                 resetBackupReady = false
                 update("backing-up", "正在备份项目，完成后重置…", progress = null)
                 Thread({
                     try {
-                        WorkspaceArchive.backupBeforeVmReset(this, activeCodex, settings.projects, activeMode)
+                        WorkspaceArchive.backupBeforeVmReset(this, activeHub, settings.projects, activeMode)
                         if (pendingMaintenance === intent) {
                             resetBackupReady = true
                             stopRuntime(null, killDaemons = true)
@@ -1727,11 +1757,11 @@ class VmRuntimeService : Service() {
         )
         val isStandby = state == "standby"
         val title = when {
-            state == "ready" -> "Solbraid · 本地环境运行中"
-            isStandby -> "Solbraid · 常驻待命"
-            else -> "Solbraid 本地运行环境"
+            state == "ready" -> "$APP_NAME · 本地环境运行中"
+            isStandby -> "$APP_NAME · 常驻待命"
+            else -> "$APP_NAME 本地运行环境"
         }
-        val builder = Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_notif_runtime)
+        val builder = Notification.Builder(this, CHANNEL).setSmallIcon(statusIcon())
             .setContentTitle(title)
             .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(open).setOngoing(busy || isStandby).setShowWhen(false)
@@ -1793,7 +1823,7 @@ private fun handleNotificationDecision(app: GaliaisApplication, intent: Intent) 
     val locked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
     if (locked || conversation.isNullOrBlank()) {
         // Legacy notifications have no bound conversation. Open the normal keyguard-protected UI for review.
-        android.widget.Toast.makeText(app, "请进入 Solbraid 查看待处理审批", android.widget.Toast.LENGTH_SHORT).show()
+        android.widget.Toast.makeText(app, "请进入 $APP_NAME 查看待处理审批", android.widget.Toast.LENGTH_SHORT).show()
         val review = Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ENGINE, engine)
             .putExtra(DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ID, conversation)

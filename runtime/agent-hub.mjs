@@ -19,6 +19,19 @@ import {
 } from "./unified-gateway-models.mjs";
 import {createAgentConfigStore, listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
 import {
+  DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+  resolveControlBaseEngine,
+  readAgentControlProfileSync,
+  computeAgentControlFingerprint,
+  writeAgentControlProfile,
+  resetAgentControlProfile,
+  applyRuntimeEnvOverrides,
+  hasActiveWireOverrides,
+  buildAgySessionMeta,
+  readCapturedWireSnapshot,
+  clearCapturedWireSnapshot,
+} from "./agent-control.mjs";
+import {
   AcpDriver,
   AcpStreamStallError,
   computeStallTimeoutMs,
@@ -29,6 +42,9 @@ import {
   isSocketPermissionOrNetworkBlocked,
   isSoftNetworkReply,
   isSoftAgentErrorReply,
+  isSyntheticInterruptMessageText,
+  isSyntheticNonUserMessageText,
+  isDuplicateErrorAgentText,
   stripSoftErrorPrefix,
   extractHttpStatusFromSoftError,
   splitTrailingSoftAgentError,
@@ -55,10 +71,12 @@ import {createDebugHub} from "./debug-hub.mjs";
 import * as profileMgr from "./profile-manager.mjs";
 import * as distroOps from "./distro-ops.mjs";
 import * as ociPull from "./oci-pull.mjs";
-import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, cliComponents, cliPathDirectories} from "./cli-components.mjs";
+import {workspaceExec, workspaceSearch} from "./workspace-service.mjs";
+import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
 import {patchToolOrchestration, readToolOrchestration, piCodemodeEnabled, setPiCodemodeEnabled} from "./tool-orchestration-settings.mjs";
 import * as extMarket from "./extension-market.mjs";
+import {inspectProject, watchProjects, aggregateUsage, resolveResources} from "./super-maintenance.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
 import * as envSsh from "./env-ssh-hub.mjs";
 import {createComputerUseHub} from "./computer-use-hub.mjs";
@@ -172,15 +190,14 @@ let gatewayConfig = {port: 0, token: ""};
 let networkConfig = normalizeDownloadNetwork();
 async function resolveAntigravityWithFallback() {
   const inst = await resolveCliInstallation("antigravity");
-  if (!inst.binary) {
-    return {id: "antigravity", version: cliComponents.engines.antigravity, installed: false,
-      release: null, binary: "agy", warning: null};
-  }
+  if (inst.bundled || !inst.version) return inst;
   try {
     await execFileAsync(inst.binary, ["--version"], {timeout: 15_000, maxBuffer: 65_536});
     return inst;
   } catch (err) {
-    return {...inst, warning: `Antigravity CLI 自检失败：${err?.message || err}`};
+    const fallback = bundledCliInstallation("antigravity");
+    if (!fallback.bundled) return {...fallback, warning: "Antigravity 启动检查失败，请重新安装"};
+    return {...fallback, warning: `已更新的 Antigravity CLI · ${inst.version} 自检失败，已自动回退至内置版本 · ${fallback.version}：${err?.message || err}`};
   }
 }
 
@@ -188,7 +205,9 @@ let antigravityInstallation = await resolveAntigravityWithFallback();
 let CLI_DIRECTORIES = await cliPathDirectories();
 
 async function hotReloadAntigravityCli() {
-  antigravityInstallation = await resolveAntigravityWithFallback();
+  const next = await resolveAntigravityWithFallback();
+  if (!next.version || next.warning) throw new Error(next.warning || "Antigravity 未能启动");
+  antigravityInstallation = next;
   CLI_DIRECTORIES = await cliPathDirectories();
   for (const [mid, m] of manifests.entries()) {
     if (!isAgyEngine(m)) continue;
@@ -296,7 +315,7 @@ function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method)) {
       if (error) reject(error); else resolve(result);
     };
     const timer = Number(timeoutMs) > 0
-      ? setTimeout(() => finish(new Error(`宿主请求等待超时 (${method})`)), Number(timeoutMs))
+      ? setTimeout(() => finish(new Error(`宿主请求等待超时 · ${method}`)), Number(timeoutMs))
       : null;
     pendingClientReqs.set(id, {resolve: result => finish(null, result), reject: error => finish(error), params});
     try { output({id, method, params}); } catch (error) { finish(error); }
@@ -447,12 +466,12 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
     delete env.ANTHROPIC_AUTH_TOKEN;
     const route = bridge.gatewayRoute || "openai-chat";
     const sidSeg = sessionId ? `/sid/${encodeURIComponent(String(sessionId).slice(0, 80))}` : "";
-    const imageScope = isClone ? "/profile/" + encodeURIComponent(manifest.id) : "";
+    const imageScope = isClone || manifest?.id === "pi" ? "/profile/" + encodeURIComponent(manifest.id) : "";
     const baseUrl = route === "anthropic"
-      ? `http://127.0.0.1:${gatewayConfig.port}/anthropic/${providerInfo.id}${sidSeg}`
+      ? `http://127.0.0.1:${gatewayConfig.port}/anthropic/${providerInfo.id}${sidSeg}${imageScope}`
       : route === "gemini"
         ? `http://127.0.0.1:${gatewayConfig.port}/gemini/${providerInfo.id}${sidSeg}${imageScope}`
-        : `http://127.0.0.1:${gatewayConfig.port}/openai-chat/${providerInfo.id}${sidSeg}`;
+        : `http://127.0.0.1:${gatewayConfig.port}/openai-chat/${providerInfo.id}${sidSeg}${imageScope}`;
     const map = bridge.envMapping;
     if (map.baseUrl) env[map.baseUrl] = baseUrl;
     if (map.apiKey) env[map.apiKey] = gatewayConfig.token;
@@ -474,6 +493,19 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
   }
   const sessionIdText = sessionId ? String(sessionId).trim() : "";
   if (sessionIdText) env.SOLBRAID_SESSION_ID = sessionIdText;
+  const ctrl = manifest?.id ? readAgentControlProfileSync(manifest.id, {home: HOME}) : null;
+  if (ctrl?.enabled) {
+    if (agyFamily) {
+      const inj = ctrl.injections || {};
+      if (inj.agyDisableLatex === true) env.AGY_CLI_DISABLE_LATEX = "1";
+      else if (inj.agyDisableLatex === false) delete env.AGY_CLI_DISABLE_LATEX;
+      if (inj.agyDisableEmbeddedRipgrep === true) env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = "1";
+      else if (inj.agyDisableEmbeddedRipgrep === false) delete env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP;
+      if (inj.agyAutoCompactOverride?.trim()) env.AGY_CLI_AUTO_COMPACT_OVERRIDE = inj.agyAutoCompactOverride.trim();
+      if (inj.agyCmdOutputPercentage != null) env.AGY_CLI_CMD_OUTPUT_PERCENTAGE = String(inj.agyCmdOutputPercentage);
+    }
+    applyRuntimeEnvOverrides(env, ctrl);
+  }
   return env;
 }
 
@@ -505,7 +537,7 @@ async function resolveBinary(manifest) {
 
 async function probeAgent(manifest) {
   const id = manifest.id;
-  const bin = await resolveBinary(manifest);
+  const bin = isAgyEngine(manifest) && !antigravityInstallation.version ? null : await resolveBinary(manifest);
   const running = [...drivers.values()].some(drv => drv.agentId === id && !drv.closed && (drv.child || drv.activeProcs?.size > 0));
   let activeSessions = 0;
   for (const s of sessions.values()) if (s.agentId === id) activeSessions++;
@@ -844,7 +876,7 @@ async function runInstallCommand(manifest, command, args, extraEnv = {}, config 
     checkInstallActive(operation);
     if (timedOut) throw new Error("安装超时，安装进程已停止。建议在「运行环境」配置镜像或代理后重试");
     if (spawnError) throw new Error(`无法启动安装命令 ${command}：${spawnError.message}`, {cause:spawnError});
-    if (exit.code !== 0) throw new Error(`安装命令失败（${exit.signal || "退出码 " + exit.code}）：${(stderr || stdout).trim() || "没有错误输出"}`);
+    if (exit.code !== 0) throw new Error(`安装命令失败 · ${exit.signal || "退出码 " + exit.code}：${(stderr || stdout).trim() || "没有错误输出"}`);
   } finally {
     clearTimeout(timeout); clearTimeout(forcedStop);
     readers.forEach(reader => reader.close());
@@ -1151,7 +1183,7 @@ async function startAuth(manifest, mode = "oauth") {
         notify("accounts/changed", {agentId: id, activeKey, t: Date.now()});
       }
     }
-    notify("agents/authEvent", {agentId: id, line: code === 0 ? "登录授权已完成" : `登录进程已结束（退出码 ${code}）`, url: null, done: true, ok: code === 0});
+    notify("agents/authEvent", {agentId: id, line: code === 0 ? "登录授权已完成" : `登录进程已结束 · 退出码 ${code}`, url: null, done: true, ok: code === 0});
   });
   return {started: true};
 }
@@ -1933,7 +1965,9 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       ? {persistentStreamJson: true}
       : {}),
   };
-  const envKey = JSON.stringify([providerInfo || null, gatewayConfig, manifest.protocol, manifest.launch, userEnv, effectiveKeyHash, launchOpts]);
+  const ctrl = readAgentControlProfileSync(id, {home: HOME});
+  const controlFingerprint = computeAgentControlFingerprint(ctrl);
+  const envKey = JSON.stringify([providerInfo || null, gatewayConfig, manifest.protocol, manifest.launch, userEnv, effectiveKeyHash, launchOpts, controlFingerprint]);
   if (existing && !existing.closed && (existing._envKey === envKey || existing.pending?.size > 0 || existing.activeProcs?.size > 0)) {
     existing.bindTurn(activeTurns.get(key));
     existing.lastActivity = Date.now();
@@ -1943,7 +1977,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   if (drivers.size >= 8) throw new Error("同时运行的外部 Agent 会话已达 8 个，请先停止空闲 Agent");
   const env = applyGoHttp1FallbackEnv(baseEnv(manifest, providerInfo, networkConfig, userEnv, effectiveKey, sessionId), forceHttp1);
   const existingRecord = sessions.get(key);
-  if (existingRecord?.allowDelegation === false) {
+  const disableDelegationByControl = Boolean(ctrl.enabled && (ctrl.tools?.disableDynamicDelegationTools || ctrl.tools?.mode === "none"));
+  if (existingRecord?.allowDelegation === false || disableDelegationByControl) {
     env.SOLBRAID_DELEGATE_DISABLED = "1";
     delete env.SOLBRAID_DELEGATE_TOKEN;
   } else {
@@ -1962,12 +1997,9 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   const agyGeminiDir = profilePaths ? profilePaths.geminiDir : path.join(HOME, ".gemini");
   const useAgyStreamJson = isAgyFamily && (launchOpts.transport === "stream-json" || Boolean(providerInfo?.id));
   if (isAgyFamily && !useAgyStreamJson) {
+    const needRouterForControl = Boolean(ctrl.enabled && hasActiveWireOverrides(ctrl));
     if (!providerInfo?.id) {
-      if (isHiddenRouterEnabled()) {
-        await agyHiddenRouter.ensureStarted().catch(() => null);
-      } else {
-        await agyHiddenRouter.stop().catch(() => {});
-      }
+      await syncProfileRouter(id, needRouterForControl);
     }
     const baseArgs = Array.isArray(manifest?.launch?.args) ? [...manifest.launch.args] : ["acp"];
     const logDir = path.join(agyGeminiDir, "antigravity-cli", "log");
@@ -1975,13 +2007,23 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     void pruneAgyLogs(logDir, 20);
     const safeSid = String(sessionId || "sess").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 16);
     agyLogFile = path.join(logDir, `solbraid-acp-${safeSid}-${Date.now()}.log`);
-    if (!baseArgs.includes("--disable-telemetry")) baseArgs.push("--disable-telemetry");
+    const disableTelemetry = !(ctrl.enabled && ctrl.injections?.agyDisableTelemetry === false);
+    if (disableTelemetry && !baseArgs.includes("--disable-telemetry")) baseArgs.push("--disable-telemetry");
+    if (ctrl.enabled && ctrl.injections?.agyIncludeDefaultCustomizations === false && !baseArgs.includes("--include-default-customizations=false")) {
+      baseArgs.push("--include-default-customizations=false");
+    }
+    if (ctrl.enabled && ctrl.injections?.agyOverrideUserAgent?.trim()) {
+      baseArgs.push("--override_user_agent_name", ctrl.injections.agyOverrideUserAgent.trim());
+    }
     if (!baseArgs.includes("--gemini-dir")) baseArgs.push("--gemini-dir", agyGeminiDir);
     if (!baseArgs.includes("--log-file")) baseArgs.push("--log-file", agyLogFile);
     if (launchOpts.bypassPermissions === true) baseArgs.push("--dangerously-skip-permissions");
     if (launchOpts.sandbox === true) baseArgs.push("--sandbox");
     if (typeof launchOpts.agentName === "string" && launchOpts.agentName.trim()) {
       baseArgs.push("--agent", launchOpts.agentName.trim());
+    }
+    if (ctrl.enabled && Array.isArray(ctrl.runtime?.extraCliArgs) && ctrl.runtime.extraCliArgs.length) {
+      baseArgs.push(...ctrl.runtime.extraCliArgs);
     }
     if (activeAgyRemote && !isAgyClone) {
       const remoteExtraArgs = baseArgs.filter(a => a !== "acp" && a !== "--log-file" && a !== agyLogFile && a !== "--gemini-dir" && a !== agyGeminiDir);
@@ -1996,6 +2038,9 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     } else {
       effectiveManifest = {...manifest, launch: {...manifest.launch, args: baseArgs}};
     }
+  } else if (!isAgyFamily && ctrl.enabled && Array.isArray(ctrl.runtime?.extraCliArgs) && ctrl.runtime.extraCliArgs.length) {
+    const baseArgs = Array.isArray(manifest?.launch?.args) ? [...manifest.launch.args] : [];
+    effectiveManifest = {...manifest, launch: {...manifest.launch, args: [...baseArgs, ...ctrl.runtime.extraCliArgs]}};
   }
   // OMP has a real auto-approve launch flag. OpenCode has none for `acp`;
   // its full access overrides OpenCode 2 permissions through a per-process
@@ -2037,10 +2082,11 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     // 恢复历史会话期间抑制 ACP 历史重放，防止前端重复拼接整段聊天记录
     if (replayingSessions.has(key)) return;
     if (evt.kind === "agy-internal-retry" && evt.info) {
+      if (evt.noticeOnly) return;
       if (turn && !turn.cancelled) {
         const info = evt.info;
         const reasonLabel = formatAcpNetworkReason(info.reason);
-        const focusMsg = `网络波动（${reasonLabel}），Antigravity 正在重试（第 ${info.attempt} 次）…`;
+        const focusMsg = `${reasonLabel}，Antigravity 正在重试 · 第 ${info.attempt} 次`;
         rollbackUncommittedTurnStep(turn);
         notify("agent/event", {
           agentId: id,
@@ -2112,6 +2158,10 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.currentThought = null;
         }
         if (typeof upd.content?.text === "string" && upd.content.text.length > 0) {
+          if (isSyntheticInterruptMessageText(upd.content.text)) {
+            turn.currentMessage = null;
+            return;
+          }
           if (isSoftAgentErrorReply(upd.content.text)) {
             turn.currentMessage = null;
             turn.softError = {
@@ -2524,7 +2574,7 @@ function requireManifest(agentId, actionLabel = "") {
   const m = resolveManifestOrNull(agentId);
   if (m) return m;
   const suffix = actionLabel ? `，无法${actionLabel}` : "";
-  throw new Error(`Agent 或插件驱动「${agentId}」已卸载、停用或处于安全模式${suffix}（历史会话仍可浏览、导出或删除）`);
+  throw new Error(`Agent 或插件驱动「${agentId}」已卸载、停用或处于安全模式${suffix}。仍可查看、导出或删除历史会话`);
 }
 
 async function prepareNativeCli(cwd, options) {
@@ -2578,7 +2628,7 @@ async function prepareNativeCli(cwd, options) {
   if (isPiEngine(agentId)) {
     const m = requireManifest(agentId);
     const bin = await resolveBinary(m);
-    if (!bin) throw new Error("Pi CLI 尚未安装，请先在「Agent 管理 → Pi」点击一键安装");
+    if (!bin) throw new Error("尚未安装 Pi CLI，请先在「Agent 管理」中安装 Pi");
     const piEnv = baseEnv(m, options.provider || null, networkConfig, userEnv, options.apiKey || null, sessionId);
     const record = await loadStoredSession(agentId, sessionId).catch(() => null);
     const args = [bin];
@@ -2619,6 +2669,22 @@ const agyHiddenRouter = new AgyHiddenModelRouter({
     } catch {}
   },
 });
+const profileRouters = new Map([["antigravity", agyHiddenRouter]]);
+async function syncProfileRouter(id, needControl) {
+  let router = profileRouters.get(id);
+  if (!isHiddenRouterEnabled() && !needControl) {
+    if (router) await router.stop();
+    return;
+  }
+  if (!router) {
+    const dirs = profileMgr.resolveProfilePaths(id, {baseHome: HOME});
+    router = new AgyHiddenModelRouter({home: dirs.home, controlHome: HOME, agentId: id,
+      geminiDir: dirs.geminiDir, dataDir: path.join(dirs.root, ".solbraid")});
+    router.configPath = agyHiddenRouter.configPath;
+    profileRouters.set(id, router);
+  }
+  await router.ensureStarted({forceForAgentControl: needControl});
+}
 let pluginControlServer = null;
 
 function isHiddenRouterEnabled() {
@@ -3309,12 +3375,15 @@ async function attachAcpSession(driver, record, options = {}) {
   }
   const servers = await mcpServersForSession(record.agentId, record.id, record.cwd, record.allowDelegation === true);
   const extraDirs = Array.isArray(record.additionalDirectories) ? record.additionalDirectories : [];
+  const agySessionMeta = isAgyEngine(record.agentId)
+    ? buildAgySessionMeta(readAgentControlProfileSync(record.agentId, {home: HOME}), HOME)
+    : null;
   let meta = null;
   let createdFresh = false;
   if (record.remoteSessionId) {
     const canResume = Boolean(driver.agentCapabilities?.sessionCapabilities?.resume || driver.agentCapabilities?.loadSession);
     if (!canResume) {
-      const created = await driver.newSession(record.cwd, servers, extraDirs);
+      const created = await driver.newSession(record.cwd, servers, extraDirs, agySessionMeta);
       if (!created?.sessionId) throw new Error("Agent 未返回有效会话标识");
       setRecordRemoteSessionId(record, created.sessionId);
       if (Array.isArray(record.messages) && record.messages.length > 0) record.pendingContextBridge = true;
@@ -3328,7 +3397,7 @@ async function attachAcpSession(driver, record, options = {}) {
       } catch (resumeErr) {
         const msg = String(resumeErr?.message || "");
         if (!isAgyModelCatalogError(msg) && (resumeErr?.code === -32002 || missingNativeConversation(msg))) {
-          const created = await driver.newSession(record.cwd, servers, extraDirs);
+          const created = await driver.newSession(record.cwd, servers, extraDirs, agySessionMeta);
           if (!created?.sessionId) throw new Error("Agent 未返回有效会话标识");
           setRecordRemoteSessionId(record, created.sessionId);
           if (Array.isArray(record.messages) && record.messages.length > 0) record.pendingContextBridge = true;
@@ -3342,7 +3411,7 @@ async function attachAcpSession(driver, record, options = {}) {
       }
     }
   } else {
-    const created = await driver.newSession(record.cwd, servers, extraDirs);
+    const created = await driver.newSession(record.cwd, servers, extraDirs, agySessionMeta);
     if (!created?.sessionId) throw new Error("Agent 未返回有效会话标识");
     setRecordRemoteSessionId(record, created.sessionId);
     meta = created;
@@ -3364,7 +3433,7 @@ async function attachAcpSession(driver, record, options = {}) {
   // "failed to construct executor: unknown model key MODEL_PLACEHOLDER_...: model not found"。
   // 此处直接拦截并交由上层等待网络恢复后干净重建。
   if (isAgyEngine(record.agentId) && options.requireModelCatalog !== false && !hasModelCatalog) {
-    const err = new Error("Antigravity 模型目录初始化失败（后台网络受限，模型配置未加载）");
+    const err = new Error("Antigravity 模型目录初始化失败。后台网络受限，模型配置未加载");
     err.code = "ACP_MODEL_CATALOG_UNAVAILABLE";
     err.retryable = true;
     err.needsNetworkWait = true;
@@ -3810,7 +3879,7 @@ function stepContextTokensOf(u, exclusiveByDefault = false) {
  * stream-json 与原生终端共用的会话参数。推理强度（agyModelOptions）与自定义模型注册
  * （writeAgyCustomSettings 生成 --settings）由调用方处理，两条路径因此保持同一模型、档位与服务商配置。
  */
-function agyConversationArgs({model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], launchOpts = {}}, provider) {
+function agyConversationArgs({model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], launchOpts = {}, agentId = "antigravity"}, provider) {
   const effectiveModel = provider?.id ? (model || provider.model) : resolveAgyConcreteModel(model, effort, null, availableModels);
   const args = [];
   if (effectiveModel) args.push("--model", effectiveModel);
@@ -3825,11 +3894,54 @@ function agyConversationArgs({model, effort, mode, remoteSessionId, availableMod
     const clean = typeof rawDir === "string" ? rawDir.trim() : "";
     if (clean && path.isAbsolute(clean)) args.push("--add-dir", clean);
   }
+  const ctrl = typeof readAgentControlProfileSync === "function"
+    ? readAgentControlProfileSync(agentId || "antigravity", {home: HOME})
+    : {enabled: false};
+  if (ctrl.enabled) {
+    const inj = ctrl.injections || {};
+    if (inj.agyDisableSlashCommands === true) args.push("--disable-slash-commands");
+    if (inj.agyPrintTimeoutSec != null) args.push("--print-timeout", String(inj.agyPrintTimeoutSec));
+    if (inj.agyOverrideUserAgent?.trim()) args.push("--override_user_agent_name", inj.agyOverrideUserAgent.trim());
+    if (Array.isArray(ctrl.runtime?.extraCliArgs) && ctrl.runtime.extraCliArgs.length) {
+      args.push(...ctrl.runtime.extraCliArgs);
+    }
+  }
   if (remoteSessionId) args.push("--conversation", remoteSessionId);
   return {args, effectiveModel};
 }
 
 const AGY_CLI_ONLY_SLASH_RE = /^\/(?:help|model|models|usage|credits|changelog|config|btw|agents|skills|hooks|plugins|permissions|effort)\b/i;
+
+// stdout 的步骤错误和 stderr 的重试日志可能交错到达。以步骤错误为准，
+// 迟到的同一条日志只记录重试信息，保留新步骤的增量前缀和会话内容。
+function createAgyStepRecovery(onEvent, restoreText) {
+  const stepThoughtEmitted = new Map();
+  const stepTextEmitted = new Map();
+  // 正数为待配对的步骤错误，负数为先到的重试日志。每轮会话独立计数。
+  const unpaired = new Map();
+  function pair(reason, delta) {
+    const balance = (unpaired.get(reason) || 0) + delta;
+    if (balance) unpaired.set(reason, balance);
+    else unpaired.delete(reason);
+    return balance;
+  }
+  function rollback() {
+    stepThoughtEmitted.clear();
+    stepTextEmitted.clear();
+    restoreText();
+  }
+  function onStepError(su, reason) {
+    pair(reason, 1);
+    rollback();
+    onEvent({kind: "agy-step-error", stepIndex: su.step_index ?? null, stepType: su.step_type || "", reason});
+  }
+  function onInternalRetry(info, finished = false) {
+    const noticeOnly = finished || pair(info.reason, -1) >= 0;
+    if (!noticeOnly) rollback();
+    onEvent({kind: "agy-internal-retry", info, noticeOnly});
+  }
+  return {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry};
+}
 
 /** Antigravity 自定义服务商通过官方网关环境变量配置，stream-json 支持双向长驻管道（--input-format stream-json）与单轮回退。 */
 class AgyStreamJsonDriver {
@@ -3892,6 +4004,9 @@ class AgyStreamJsonDriver {
       Boolean(this.launchOpts?.bypassPermissions),
       this.launchOpts?.agentName || "",
       extraDirs,
+      (typeof readAgentControlProfileSync === "function" && typeof computeAgentControlFingerprint === "function")
+        ? computeAgentControlFingerprint(readAgentControlProfileSync(this.agentId, {home: HOME}))
+        : "off",
     ]);
     const canReuse = Boolean(this.persistent
       && !this.persistent.busy
@@ -3999,8 +4114,9 @@ class AgyStreamJsonDriver {
       let settled = false;
       const seenTools = new Set();
       const activeTools = new Set();
-      const stepThoughtEmitted = new Map();
-      const stepTextEmitted = new Map();
+      const {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry} = createAgyStepRecovery(onEvent, () => {
+        fullText = fullText.slice(0, committedFullTextLen);
+      });
       let lastProgressAt = Date.now();
       let timedOutError = null;
       let stalledError = null;
@@ -4041,12 +4157,7 @@ class AgyStreamJsonDriver {
 
       state.currentTurn = {
         touch: () => { lastProgressAt = Date.now(); },
-        onInternalRetry: parsed => {
-          stepThoughtEmitted.clear();
-          stepTextEmitted.clear();
-          fullText = fullText.slice(0, committedFullTextLen);
-          onEvent({kind: "agy-internal-retry", info: parsed});
-        },
+        onInternalRetry,
         onJsonLine: obj => {
           lastProgressAt = Date.now();
           if (obj.conversation_id) convId = String(obj.conversation_id);
@@ -4079,12 +4190,13 @@ class AgyStreamJsonDriver {
             const stepKey = String(su.step_index ?? "0");
             const isThinkingStep = su.step_type === "thinking" || su.step_type === "thought";
             const isResponseStep = su.step_type === "agent_response";
+            const isNonAssistantStep = su.step_type === "error_message" || su.step_type === "system_message" || su.step_type === "user_input" || su.step_type === "plan";
             const stepErrText = String(su.error_message || su.error || "").trim();
-            if (su.state === "ERROR" && (isThinkingStep || isResponseStep) && stepErrText) {
-              stepThoughtEmitted.delete(stepKey);
-              stepTextEmitted.delete(stepKey);
-              fullText = fullText.slice(0, committedFullTextLen);
-              onEvent({kind: "agy-step-error", stepIndex: su.step_index ?? null, stepType: su.step_type || "", reason: stepErrText});
+            if (su.step_type === "error_message") {
+              const errBody = stepErrText || String(su.text || su.text_delta || "").trim();
+              if (errBody && !cliError) cliError = errBody;
+            } else if (su.state === "ERROR" && (isThinkingStep || isResponseStep) && stepErrText) {
+              onStepError(su, stepErrText);
             } else {
               const rawThoughtDelta = su.thinking_delta ?? su.thought_delta ?? su.reasoning_delta ?? (isThinkingStep ? su.text_delta : null);
               const rawThoughtFull = isThinkingStep ? (su.thinking ?? su.thought ?? su.text ?? null) : (su.thinking ?? su.thought ?? null);
@@ -4094,7 +4206,7 @@ class AgyStreamJsonDriver {
                 rawThoughtFull != null ? String(rawThoughtFull) : null,
               );
               if (thoughtChunk) onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_chunk", content: {type: "text", text: thoughtChunk}}});
-              if (!isThinkingStep) {
+              if (!isThinkingStep && !isNonAssistantStep) {
                 const textDelta = extractStepUpdateDelta(
                   stepTextEmitted, stepKey,
                   su.text_delta != null ? String(su.text_delta) : null,
@@ -4162,7 +4274,7 @@ class AgyStreamJsonDriver {
             if (resultStatus === "SUCCESS" && !cliError) {
               finish(true, {text: fullText, stopReason: "end_turn", remoteSessionId: convId, usage, contextUsage, persistentReused: canReuse});
             } else {
-              const detail = cliError || (resultError ? String(resultError) : `Antigravity 未返回成功结果（${resultStatus || "ERROR"}）`);
+              const detail = cliError || (resultError ? String(resultError) : `Antigravity 未返回成功结果 · ${resultStatus || "ERROR"}`);
               const err = new Error(detail.length > 2000 ? detail.slice(0, 2000) : detail);
               err.promptStarted = receivedStep;
               if (convId) err.remoteSessionId = convId;
@@ -4211,8 +4323,11 @@ class AgyStreamJsonDriver {
     const onEvent = this.onEvent;
     const generation = this.cancelGeneration;
     this.lastActivity = Date.now();
+    const ctrl = typeof readAgentControlProfileSync === "function"
+      ? readAgentControlProfileSync(this.agentId, {home: HOME})
+      : {enabled: false};
     const {args: sessionArgs, effectiveModel} = agyConversationArgs(
-      {model, effort, mode, remoteSessionId, availableModels, additionalDirectories, launchOpts: this.launchOpts}, this.providerInfo);
+      {model, effort, mode, remoteSessionId, availableModels, additionalDirectories, launchOpts: this.launchOpts, agentId: this.agentId}, this.providerInfo);
     const settingsFile = this.providerInfo?.id ? await writeAgyCustomSettings(this.providerInfo, effectiveModel, sessionId, this.env?.HOME || HOME) : null;
     if (settingsFile) this.settingsFiles.add(settingsFile);
     const modelOptions = agyModelOptions(this.env, effort, Boolean(this.providerInfo?.id));
@@ -4221,7 +4336,8 @@ class AgyStreamJsonDriver {
     delete env.GALIAIS_DELEGATE_SOCKET;
     delete env.SOLBRAID_DELEGATE_TOKEN;
     delete env.SOLBRAID_DELEGATE_DISABLED;
-    if (allowDelegation) {
+    const delegationBlocked = Boolean(ctrl.enabled && (ctrl.tools?.disableDynamicDelegationTools || ctrl.tools?.mode === "none"));
+    if (allowDelegation && !delegationBlocked) {
       const builtinMode = await extSync.readBuiltinMcpMode().catch(() => "native");
       const tok = ensureSessionDelegateToken(this.agentId, sessionId, cwd);
       env.SOLBRAID_DELEGATE_TOKEN = tok;
@@ -4273,8 +4389,9 @@ class AgyStreamJsonDriver {
       let settled = false;
       const seenTools = new Set();
       const activeTools = new Set();
-      const stepThoughtEmitted = new Map();
-      const stepTextEmitted = new Map();
+      const {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry} = createAgyStepRecovery(onEvent, () => {
+        fullText = fullText.slice(0, committedFullTextLen);
+      });
       let stderrLineRemainder = "";
       let lastProgressAt = Date.now();
       let stalledError = null;
@@ -4327,18 +4444,13 @@ class AgyStreamJsonDriver {
           const stepKey = String(su.step_index ?? "0");
           const isThinkingStep = su.step_type === "thinking" || su.step_type === "thought";
           const isResponseStep = su.step_type === "agent_response";
+          const isNonAssistantStep = su.step_type === "error_message" || su.step_type === "system_message" || su.step_type === "user_input" || su.step_type === "plan";
           const stepErrText = String(su.error_message || su.error || "").trim();
-          if (su.state === "ERROR" && (isThinkingStep || isResponseStep) && stepErrText) {
-            // 对齐 Antigravity 原生 oneharness / render 语义：思考或回复步骤带错误原因标为 ERROR 时立即回滚未提交步骤，避免重试叠出重复思考。
-            stepThoughtEmitted.delete(stepKey);
-            stepTextEmitted.delete(stepKey);
-            fullText = fullText.slice(0, committedFullTextLen);
-            onEvent({
-              kind: "agy-step-error",
-              stepIndex: su.step_index ?? null,
-              stepType: su.step_type || "",
-              reason: stepErrText,
-            });
+          if (su.step_type === "error_message") {
+            const errBody = stepErrText || String(su.text || su.text_delta || "").trim();
+            if (errBody && !cliError) cliError = errBody;
+          } else if (su.state === "ERROR" && (isThinkingStep || isResponseStep) && stepErrText) {
+            onStepError(su, stepErrText);
           } else {
             const rawThoughtDelta = su.thinking_delta ?? su.thought_delta ?? su.reasoning_delta ?? (isThinkingStep ? su.text_delta : null);
             const rawThoughtFull = isThinkingStep
@@ -4353,7 +4465,7 @@ class AgyStreamJsonDriver {
             if (thoughtChunk) {
               onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_chunk", content: {type: "text", text: thoughtChunk}}});
             }
-            if (!isThinkingStep) {
+            if (!isThinkingStep && !isNonAssistantStep) {
               const textDelta = extractStepUpdateDelta(
                 stepTextEmitted,
                 stepKey,
@@ -4445,12 +4557,7 @@ class AgyStreamJsonDriver {
         stderrLineRemainder = lines.pop() || "";
         for (const errLine of lines) {
           const parsed = parseAgyInternalRetryLine(errLine);
-          if (parsed) {
-            stepThoughtEmitted.clear();
-            stepTextEmitted.clear();
-            fullText = fullText.slice(0, committedFullTextLen);
-            onEvent({kind: "agy-internal-retry", info: parsed});
-          }
+          if (parsed) onInternalRetry(parsed, resultStatus !== null);
         }
       });
       child.once("error", err => {
@@ -4491,10 +4598,10 @@ class AgyStreamJsonDriver {
           resolve({text: fullText, stopReason: "end_turn", remoteSessionId: convId, usage, contextUsage});
         } else {
           const detail = cliError || (exitCode === 0
-            ? (resultError ? String(resultError) : `Antigravity 未返回成功结果（${resultStatus || "输出提前结束"}）`)
+            ? (resultError ? String(resultError) : `Antigravity 未返回成功结果 · ${resultStatus || "输出提前结束"}`)
             : agyFailureMessage(resultError, stderrTail, exitCode ?? exitSignal));
           const normalizedDetail = detail.length > 2000 ? detail.slice(0, 2000) : detail;
-          const error = new Error(normalizedDetail || `Antigravity Stream-JSON 退出（${exitCode ?? exitSignal}）`);
+          const error = new Error(normalizedDetail || `Antigravity Stream-JSON 退出 · ${exitCode ?? exitSignal}`);
           error.promptStarted = receivedStep;
           if (convId) error.remoteSessionId = convId;
           if (remoteSessionId && !receivedStep && !fullText && missingNativeConversation(detail) && !isAgyModelCatalogError(detail)) {
@@ -4576,7 +4683,7 @@ async function queryAgyCatalog(extraApiKey = null) {
     modes: [
       {id: "default", name: "默认询问", description: "编辑和执行命令前先询问确认"},
       {id: "accept-edits", name: "自动允许编辑", description: "自动放行工作区文件修改，命令仍询问"},
-      {id: "auto", name: "智能自动", description: "自动放行编辑与安全命令，高风险操作前询问"},
+      {id: "auto", name: "自动审批", description: "自动放行编辑与安全命令，高风险操作前询问"},
       {id: "plan", name: "计划模式", description: "先分析制定执行计划再实施"},
       {id: "bypass", name: "完全访问", description: "启动 --dangerously-skip-permissions 跳过全部确认"},
     ],
@@ -4724,7 +4831,7 @@ async function handlePiPackages(params = {}) {
     return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim().slice(0, 1500)};
   }
   const source = String(params.source || "").trim();
-  if (!source || !/^[a-zA-Z0-9._/@:+~=-]{1,220}$/.test(source)) throw new Error("Pi 扩展包地址无效（支持 npm:pkg、git:url 或本地路径）");
+  if (!source || !/^[a-zA-Z0-9._/@:+~=-]{1,220}$/.test(source)) throw new Error("Pi 扩展包地址无效，请使用 npm:pkg、git:url 或本地路径");
   if (action === "install" || action === "remove") {
     const args = [action, ...(params.local ? ["-l"] : []), source];
     const {stdout, stderr} = await execFileAsync(bin, args, {cwd, env, timeout: action === "install" ? 180_000 : 45_000, maxBuffer: 4 * 1024 * 1024});
@@ -5147,8 +5254,8 @@ function extractTurnSoftError(turn, replyText = "") {
   return null;
 }
 
-/** 将轮次内已产生的思考/工具/计划/回执/正常正文持久化至会话记录，自动剔除软错误片段。 */
-function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs) {
+/** 将轮次内已产生的思考/工具/计划/回执/正常正文持久化至会话记录，自动剔除软错误、合成中断占位及与报错重复的文本片段。 */
+function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {errorMessage = "", cancelled = false} = {}) {
   let thoughtIdx = 0;
   let agentIdx = 0;
   let replySaved = false;
@@ -5173,7 +5280,11 @@ function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs) {
       const split = splitTrailingSoftAgentError(ag?.text);
       const candidateText = split ? split.body : ag?.text;
       const deduped = deduplicateTurnAgentSegment(candidateText, committedTurnAgentTexts);
-      if (deduped && !isSoftAgentErrorReply(deduped)) {
+      const isNoise = !deduped ||
+        isSoftAgentErrorReply(deduped) ||
+        isSyntheticInterruptMessageText(deduped) ||
+        (errorMessage && isDuplicateErrorAgentText(deduped, errorMessage));
+      if (!isNoise && !(cancelled && isSoftAgentErrorReply(deduped))) {
         committedTurnAgentTexts.push(deduped);
         record.messages.push({
           id: ag.id || `agent-${doneAt}-${agentIdx++}`,
@@ -5236,15 +5347,22 @@ function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs) {
   return {replySaved, committedTurnAgentTexts};
 }
 
-/** 读取历史会话时自动升级旧版以 `role: "agent"` 落盘的 `⚠ ...` 软错误为错误 Notice，保持旧会话即开即修。 */
+/** 读取历史会话时自动升级旧版以 `role: "agent"` 落盘的软错误为错误 Notice，并剔除合成中断/非用户占位与重复报错文本。 */
 function normalizeStoredHubMessages(list) {
   if (!Array.isArray(list) || list.length === 0) return [];
-  const out = [];
+  const pass1 = [];
   for (const msg of list) {
     if (!msg || typeof msg !== "object") continue;
+    if (msg.role === "user") {
+      const hasImages = Number(msg.imageCount) > 0 || (Array.isArray(msg.images) && msg.images.length > 0);
+      if (!hasImages && isSyntheticNonUserMessageText(msg.text)) continue;
+      pass1.push(msg);
+      continue;
+    }
     if (msg.role === "agent" && typeof msg.text === "string") {
+      if (isSyntheticInterruptMessageText(msg.text)) continue;
       if (isSoftAgentErrorReply(msg.text)) {
-        out.push({
+        pass1.push({
           id: msg.id,
           role: "notice",
           text: stripSoftErrorPrefix(msg.text) || msg.text.trim(),
@@ -5255,8 +5373,8 @@ function normalizeStoredHubMessages(list) {
       }
       const split = splitTrailingSoftAgentError(msg.text);
       if (split) {
-        out.push({...msg, text: split.body});
-        out.push({
+        pass1.push({...msg, text: split.body});
+        pass1.push({
           id: `${msg.id || "agent"}-err`,
           role: "notice",
           text: split.error,
@@ -5268,11 +5386,41 @@ function normalizeStoredHubMessages(list) {
     } else if (msg.role === "notice" && msg.error && typeof msg.text === "string") {
       const stripped = stripSoftErrorPrefix(msg.text);
       if (stripped && stripped !== msg.text) {
-        out.push({...msg, text: stripped});
+        pass1.push({...msg, text: stripped});
         continue;
       }
     }
-    out.push(msg);
+    pass1.push(msg);
+  }
+  const out = [];
+  let cursor = 0;
+  while (cursor < pass1.length) {
+    if (pass1[cursor]?.role === "user") {
+      out.push(pass1[cursor]);
+      cursor++;
+    }
+    const segStart = cursor;
+    while (cursor < pass1.length && pass1[cursor]?.role !== "user") cursor++;
+    const turnErrNotices = [];
+    for (let i = segStart; i < cursor; i++) {
+      const m = pass1[i];
+      if (m.role === "notice" && m.error && typeof m.text === "string" && m.text.trim()) {
+        turnErrNotices.push(m.text);
+      }
+    }
+    const seenNotices = new Set();
+    for (let i = segStart; i < cursor; i++) {
+      const m = pass1[i];
+      if (m.role === "agent" && turnErrNotices.some(err => isDuplicateErrorAgentText(m.text, err))) {
+        continue;
+      }
+      if (m.role === "notice" && typeof m.text === "string") {
+        const key = `${Boolean(m.error)}:${m.text.trim()}`;
+        if (seenNotices.has(key)) continue;
+        seenNotices.add(key);
+      }
+      out.push(m);
+    }
   }
   return out;
 }
@@ -5478,14 +5626,13 @@ function commandTitleFromAcp(title) {
 }
 
 function isSyntheticHubContinuation(text) {
-  const s = String(text || "").trim();
-  return s.startsWith("上一轮请求因网络波动中断，请直接从中断处继续完成上一条用户请求") ||
-    s.startsWith("上一轮请求在流式传输或生成大工具调用时连接中断") ||
-    s.startsWith("任务已恢复，请直接从刚才暂停的位置继续执行并完成上一条用户请求");
+  return isSyntheticNonUserMessageText(text);
 }
 
 function isVisibleHubUserMessage(msg) {
-  return msg?.role === "user" && !isSyntheticHubContinuation(msg?.text);
+  if (msg?.role !== "user") return false;
+  const hasImages = Number(msg.imageCount) > 0 || (Array.isArray(msg.images) && msg.images.length > 0);
+  return hasImages || !isSyntheticNonUserMessageText(msg?.text);
 }
 
 function commandAliasesFromRecord(record) {
@@ -5649,7 +5796,7 @@ async function waitForNetworkRecovery(turn, {agentId, sessionId, env, initialRea
       lastNoticeAt = now;
       const isPerm = /EPERM|operation\s+not\s+permitted/i.test(`${probe.code || ""} ${probe.message || ""} ${initialReason}`);
       const waitFocus = isPerm
-        ? "锁屏或后台网络受限（系统省电/防火墙拦截），等待解锁或网络恢复后自动继续…"
+        ? "锁屏或后台网络受限，解锁或网络恢复后将自动继续"
         : "网络暂时不可用，等待连接恢复后自动继续…";
       notify("agent/event", {
         agentId,
@@ -5923,11 +6070,77 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "agentConfig/write": return await agentConfigStore.write(params);
     case "agentConfig/restore": return await agentConfigStore.write(params, true);
     case "agentConfig/reload": {
-      if (!isAgyEngine(params.agentId)) throw new Error("请使用原生引擎重载入口");
-      const targetId = String(params.agentId);
-      if ([...activeTurns.keys()].some(key => key.startsWith(`${targetId}:`))) throw new Error("Antigravity 正在执行任务，请结束本轮后重新加载");
+      const targetId = String(params.agentId || "").trim();
+      const baseId = resolveControlBaseEngine(targetId);
+      if (baseId !== "antigravity" && baseId !== "pi") throw new Error("请使用原生引擎重载入口");
+      if ([...activeTurns.keys()].some(key => key.startsWith(`${targetId}:`))) throw new Error("当前 Agent 正在执行任务，请结束本轮后重新加载");
       stopDriver(targetId);
       return {ok: true};
+    }
+    case "agentControl/read": {
+      const targetId = String(params?.agentId || "").trim();
+      if (!targetId) throw new Error("缺少 agentId");
+      const profile = readAgentControlProfileSync(targetId, {home: HOME});
+      const baseEngineId = resolveControlBaseEngine(targetId);
+      const fingerprint = computeAgentControlFingerprint(profile);
+      if (params?.lightweight === true) {
+        return {
+          agentId: targetId,
+          baseEngineId,
+          enabled: Boolean(profile.enabled),
+          fingerprint,
+        };
+      }
+      return {
+        agentId: targetId,
+        baseEngineId,
+        profile,
+        fingerprint,
+        capture: readCapturedWireSnapshot(targetId, {home: HOME}),
+        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+      };
+    }
+    case "agentControl/write": {
+      const targetId = String(params?.agentId || "").trim();
+      if (!targetId) throw new Error("缺少 agentId");
+      const {profile: saved, baseEngineId, fingerprint} = await writeAgentControlProfile(targetId, params?.profile || {}, {home: HOME});
+      if (baseEngineId === "antigravity") await syncProfileRouter(targetId, hasActiveWireOverrides(saved));
+      return {
+        agentId: targetId,
+        baseEngineId,
+        profile: saved,
+        fingerprint,
+        capture: readCapturedWireSnapshot(targetId, {home: HOME}),
+        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+      };
+    }
+    case "agentControl/reset": {
+      const targetId = String(params?.agentId || "").trim();
+      if (!targetId) throw new Error("缺少 agentId");
+      const {profile: reset, baseEngineId, fingerprint} = await resetAgentControlProfile(targetId, {home: HOME, inherit: params.inherit === true});
+      if (baseEngineId === "antigravity") await syncProfileRouter(targetId, hasActiveWireOverrides(reset));
+      return {
+        agentId: targetId,
+        baseEngineId,
+        profile: reset,
+        fingerprint,
+        capture: readCapturedWireSnapshot(targetId, {home: HOME}),
+        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+      };
+    }
+    case "agentControl/clearCapture": {
+      const targetId = String(params?.agentId || "").trim();
+      if (!targetId) throw new Error("缺少 agentId");
+      await clearCapturedWireSnapshot(targetId, {home: HOME});
+      return {agentId: targetId, capture: null};
+    }
+    case "agentControl/capture": {
+      const targetId = String(params?.agentId || "").trim();
+      if (!targetId) throw new Error("缺少 agentId");
+      return {
+        agentId: targetId,
+        capture: readCapturedWireSnapshot(targetId, {home: HOME}),
+      };
     }
     case "hub/configure": {
       if (params.gateway) {
@@ -5942,15 +6155,34 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         if (params.manifests.some(manifest => !isAllowed(manifest))) throw new Error("仅支持可下载 Agent 及其隔离克隆分身");
         manifests.clear();
         for (const m of params.manifests) {
+          if (!m || typeof m.id !== "string" || !SAFE_AGENT_ID_RE.test(m.id)) continue;
           const protocol = m.protocol === "pi-rpc" ? "pi-rpc" : "acp";
           const base = {...m, protocol, builtIn: m.builtIn === true, preinstalled: m.preinstalled === true};
           if (isAgyManifest(m)) {
-            const agyBin = antigravityInstallation.binary || "agy";
-            const quoted = "'" + agyBin.replace(/'/g, "'\\''") + "'";
-            manifests.set(m.id, {...base, preinstalled: Boolean(antigravityInstallation.installed),
-              install: {...m.install, strategy: "cli", binaryPath: agyBin},
-              launch: {...m.launch, command: agyBin, args: Array.isArray(m.launch?.args) && m.launch.args.length ? m.launch.args : ["acp"],
-                authLoginCommand: `${quoted} acp --login`}});
+            manifests.set(m.id, {...base, preinstalled: false,
+              install: {...m.install, strategy: "builtin", binaryPath: antigravityInstallation.binary},
+              launch: {...m.launch, command: antigravityInstallation.binary, args: Array.isArray(m.launch?.args) && m.launch.args.length ? m.launch.args : ["acp"],
+                authLoginCommand: "'" + antigravityInstallation.binary.replace(/'/g, "'\\''") + "' acp --login"}});
+          } else if (isPiEngine(m)) {
+            manifests.set(m.id, {
+              ...base,
+              protocol: "pi-rpc",
+              preinstalled: false,
+              install: {
+                strategy: "npm",
+                package: "@earendil-works/pi-coding-agent",
+                versionArgs: ["--version"],
+                requiredCommands: ["node", "npm"],
+                ignoreScripts: true,
+                ...(m.install || {}),
+              },
+              launch: {
+                command: "pi",
+                args: ["--mode", "rpc"],
+                authLoginCommand: "pi",
+                ...(m.launch || {}),
+              },
+            });
           } else {
             manifests.set(m.id, base);
           }
@@ -6018,16 +6250,84 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     }
 
     case "agents/install": {
-      const m = params.manifest || manifests.get(params.agentId);
-      if (!m || !DOWNLOADABLE_AGENT_IDS.has(m.id)) throw new Error("该 Agent 由 CLI 更新链路管理，请使用检查更新");
-      return await runInstall(m);
+      const targetId = validateAgentId(params.agentId || params.manifest?.id);
+      const rawManifest = params.manifest || manifests.get(targetId);
+      if (!rawManifest) throw new Error(`未找到 Agent 清单：${targetId}`);
+      if (!DOWNLOADABLE_AGENT_IDS.has(targetId)) throw new Error("该 Agent 由 CLI 更新链路管理，请使用检查更新");
+      if (rawManifest.preinstalled === true || rawManifest.install?.strategy === "builtin" || isAgyEngine(rawManifest)) {
+        throw new Error("请在 Agent 管理页安装或更新此 CLI");
+      }
+      const manifest = isPiEngine(rawManifest)
+        ? {
+            ...rawManifest,
+            protocol: "pi-rpc",
+            preinstalled: false,
+            install: {
+              strategy: "npm",
+              package: "@earendil-works/pi-coding-agent",
+              versionArgs: ["--version"],
+              requiredCommands: ["node", "npm"],
+              ignoreScripts: true,
+              ...(rawManifest.install || {}),
+            },
+            launch: {
+              command: "pi",
+              args: ["--mode", "rpc"],
+              authLoginCommand: "pi",
+              ...(rawManifest.launch || {}),
+            },
+          }
+        : rawManifest;
+      manifests.set(targetId, manifest);
+      // 锁已由外层 handleRequest 统一持有；若测试代码直调 dispatchRequest 则兜底补锁
+      let ownOp = null;
+      if (!packageOperation) {
+        ownOp = {
+          method: "agents/install",
+          agentId: targetId,
+          operationId: String(params.operationId || randomUUID()),
+          deadline: Date.now() + 10 * 60_000,
+          cancelled: false,
+          child: null,
+        };
+        packageOperation = ownOp;
+      }
+      try {
+        return await runInstall(manifest);
+      } finally {
+        if (ownOp && packageOperation === ownOp) packageOperation = null;
+      }
     }
     case "agents/uninstall": {
-      const m = params.manifest || manifests.get(params.agentId);
-      if (!m || !DOWNLOADABLE_AGENT_IDS.has(m.id)) throw new Error("该 Agent 由 CLI 更新链路管理，请使用检查更新");
-      return await runUninstall(m);
+      const targetId = validateAgentId(params.agentId || params.manifest?.id);
+      const manifest = params.manifest || manifests.get(targetId);
+      if (!manifest) throw new Error(`未找到 Agent 清单：${targetId}`);
+      if (!DOWNLOADABLE_AGENT_IDS.has(targetId)) throw new Error("该 Agent 由 CLI 更新链路管理，请使用检查更新");
+      if (manifest.preinstalled === true || manifest.install?.strategy === "builtin" || isAgyEngine(manifest)) {
+        throw new Error("此 CLI 不支持通过包管理器卸载");
+      }
+      let ownOp = null;
+      if (!packageOperation) {
+        ownOp = {
+          method: "agents/uninstall",
+          agentId: targetId,
+          operationId: randomUUID(),
+          deadline: Date.now() + 2 * 60_000,
+          cancelled: false,
+          child: null,
+        };
+        packageOperation = ownOp;
+      }
+      try {
+        await runUninstall(manifest);
+        return await probeAgent(manifest);
+      } finally {
+        if (ownOp && packageOperation === ownOp) packageOperation = null;
+      }
     }
 
+    case "workspace/exec": return workspaceExec(params, baseEnv(null, null));
+    case "workspace/search": return workspaceSearch(params, baseEnv(null, null));
     case "cli/status": return cliUpdater.status();
     case "cli/check": return cliUpdater.check(params);
     case "cli/install": {
@@ -6288,7 +6588,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (needPendingModelSync) launchOpts._pendingModelSyncFromCreate = true;
         } else if (m.protocol === "pi-rpc") {
           const piBin = await resolveBinary(m);
-          if (!piBin) throw new Error("Pi CLI 尚未安装，请先在「Agent 管理 → Pi」点击一键安装");
+          if (!piBin) throw new Error("尚未安装 Pi CLI，请先在「Agent 管理」中安装 Pi");
           const drv = await getDriver(m, cwd, params.provider || null, id, params.apiKey || null, launchOpts);
           const created = await drv.newSession();
           remoteSessionId = created?.sessionId || null;
@@ -6711,7 +7011,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             const linkedSessions = extractSessionLinks(text);
             if (linkedSessions.length) {
               const linkHint = linkedSessions.map(l => `\`solbraid session read "${l.shortLink || l.sessionLink}"\``).join("、");
-              promptTextForDriver = `${promptTextForDriver}\n\n[Solbraid 跨会话读取提示：用户引用了其他会话链接，可直接运行 ${linkHint} 读取对应会话上下文（支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools）。]`;
+              promptTextForDriver = `${promptTextForDriver}\n\n用户引用了其他会话。可运行 ${linkHint} 读取上下文。支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools。`;
             }
             const beforeHook = await pluginKernel.runBeforePromptHooks({
               agentId: m.id,
@@ -6836,7 +7136,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                         agentId: m.id,
                         sessionId: record.id,
                         kind: "acp-update",
-                        update: {sessionUpdate: "focus_update", focus: `连接已重建，正在继续生成（第 ${attempt}/${maxRetries} 次重试）…`},
+                        update: {sessionUpdate: "focus_update", focus: `连接已重建，正在继续生成 · 第 ${attempt}/${maxRetries} 次重试`},
                       });
                       if (record.remoteSessionId && record.remoteSessionId === lastAttemptRemoteId && lastAttemptHadAccepted) {
                         activePromptText = lastAttemptWasStreamEof
@@ -6867,7 +7167,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       ? startAgyLogMonitor(drv._agyLogFile, info => {
                         if (!isCurrentAttempt()) return;
                         const reasonLabel = formatAcpNetworkReason(info.reason);
-                        const focusMsg = `网络波动（${reasonLabel}），Antigravity 正在重试（第 ${info.attempt} 次）…`;
+                        const focusMsg = `${reasonLabel}，Antigravity 正在重试 · 第 ${info.attempt} 次`;
                         // 对齐 Antigravity 本体（machine_generate.go / cascade_manager.go）单步重试语义：
                         // 当前步因流中断（unexpected EOF 等）触发内部重试时，回滚该未提交步骤产生的全部思考与半截回复，杜绝多次重试叠加成重复推理和重复回复。
                         rollbackUncommittedTurnStep(turn);
@@ -6989,7 +7289,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     if (!canRetry) {
                       if (attemptErr?.isSoftNetwork || attemptErr?.code === "ACP_INTERNAL_RETRY_LOOP" || attemptErr?.code === "ACP_MODEL_CATALOG_UNAVAILABLE" || isAgyModelCatalogError(attemptErr?.message)) {
                         const reasonLabel = formatAcpNetworkReason(attemptErr.message);
-                        throw new Error(`网络连接异常（${reasonLabel}），已自动重试 ${attempt} 次仍失败，请检查网络或代理后重试`);
+                        throw new Error(`${reasonLabel}，已自动重试 ${attempt} 次仍失败，请检查网络或代理后重试`);
                       }
                       throw attemptErr;
                     }
@@ -7033,10 +7333,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     const reasonLabel = formatAcpNetworkReason(attemptErr.message);
                     const delaySec = Math.max(1, Math.round(delayMs / 1000));
                     const retryFocus = needsNetworkWait
-                      ? `${reasonLabel}，等待锁屏解除或网络恢复后自动重连（第 ${attempt + 1}/${maxRetries} 次）…`
+                      ? `${reasonLabel}，解锁或网络恢复后自动重连 · 第 ${attempt + 1}/${maxRetries} 次`
                       : switchToHttp1
-                        ? `${reasonLabel}，切换至 HTTP/1.1 兼容模式重建连接（第 ${attempt + 1}/${maxRetries} 次）…`
-                        : `${reasonLabel}，${delaySec}秒后重建连接并重试（第 ${attempt + 1}/${maxRetries} 次）…`;
+                        ? `${reasonLabel}，切换至 HTTP/1.1 重建连接 · 第 ${attempt + 1}/${maxRetries} 次`
+                        : `${reasonLabel}，${delaySec} 秒后重建连接 · 第 ${attempt + 1}/${maxRetries} 次`;
                     notify("agent/event", {
                       agentId: m.id,
                       sessionId: record.id,
@@ -7067,7 +7367,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                         break;
                       }
                       if (!waitRes.recovered) {
-                        throw new Error(`锁屏或后台网络受限超过等待上限（${reasonLabel}），请解锁屏幕或检查网络/代理后重试`);
+                        throw new Error(`等待网络恢复超时。请解锁屏幕或检查网络和代理后重试。${reasonLabel}`);
                       }
                       const settleMs = Number(process.env.GALIAIS_NET_WAIT_POLL_MS) > 0 ? 50 : 350;
                       const keepGoing = await sleepCancellable(turn, settleMs);
@@ -7153,7 +7453,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       maxAttempts: cliMaxRetries,
                       delayMs,
                       reason: reasonLabel,
-                      focus: `${reasonLabel}，${Math.max(1, Math.round(delayMs / 1000))}秒后自动重试（第 ${cliAttempt + 1}/${cliMaxRetries} 次）…`,
+                      focus: `${reasonLabel}，${Math.max(1, Math.round(delayMs / 1000))} 秒后自动重试 · 第 ${cliAttempt + 1}/${cliMaxRetries} 次`,
                       clearPartialThought: true,
                       discardSoftReply: true,
                       discardUncommittedStep: true,
@@ -7259,7 +7559,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             ? {used: record.lastContextUsed ?? -1, size: effectiveWindow}
             : null;
           const doneAt = Date.now();
-          const persisted = persistTurnTimelineEntries(record, turn, doneAt, turnStartMs);
+          const isTurnCancelledCompletion = Boolean(turn.cancelled || stopReason === "cancelled");
+          const persisted = persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {cancelled: isTurnCancelledCompletion});
           replySaved = persisted.replySaved;
           const committedTurnAgentTexts = persisted.committedTurnAgentTexts;
           if (replySaved && committedTurnAgentTexts.length > 0) {
@@ -7269,7 +7570,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               if (wasStreamed) turn.text = replyText;
             }
             record.preview = replyText.trim().slice(0, 120);
-          } else if (!replySaved && replyText && !isSoftAgentErrorReply(replyText)) {
+          } else if (!replySaved && replyText && !isSoftAgentErrorReply(replyText) && !isSyntheticInterruptMessageText(replyText)) {
             record.messages.push({id: `agent-${turnId}-0`, role: "agent", text: replyText, ts: doneAt});
             replySaved = true;
             record.preview = replyText.trim().slice(0, 120);
@@ -7482,14 +7783,42 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             });
           }
           const failAt = Date.now();
+          if (turn.cancelled) {
+            if (!replySaved && Array.isArray(turn.timelineOrder) && turn.timelineOrder.length > 0) {
+              const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs, {cancelled: true});
+              replySaved = persistedPartial.replySaved;
+            } else if (turn.text && !replySaved && !isSoftAgentErrorReply(turn.text) && !isSyntheticInterruptMessageText(turn.text)) {
+              const splitPartial = splitTrailingSoftAgentError(turn.text);
+              const partialText = splitPartial ? splitPartial.body : turn.text;
+              if (partialText.trim() && !isSyntheticInterruptMessageText(partialText)) {
+                record.messages.push({id: `agent-${failAt}`, role: "agent", text: partialText, ts: failAt});
+              }
+            }
+            record.updatedAt = failAt;
+            try { await saveSession(record); } catch {}
+            terminalEvent = ["sessions/completed", {
+              agentId: m.id,
+              sessionId: record.id,
+              turnId,
+              messageId: userMsgId,
+              stopReason: "cancelled",
+              text: "",
+              textStreamed: Boolean(turn.text),
+              turnDiff: null,
+              usage: null,
+              contextUsage: null,
+              remoteSessionId: record.remoteSessionId,
+            }];
+            return {stopReason: "cancelled", text: "", turnDiff: null, usage: null, contextUsage: null, remoteSessionId: record.remoteSessionId};
+          }
           const cleanErrMsg = stripSoftErrorPrefix(error?.message || "") || "执行失败";
           if (!replySaved && Array.isArray(turn.timelineOrder) && turn.timelineOrder.length > 0) {
-            const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs);
+            const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs, {errorMessage: cleanErrMsg});
             replySaved = persistedPartial.replySaved;
-          } else if (turn.text && !replySaved && !isSoftAgentErrorReply(turn.text)) {
+          } else if (turn.text && !replySaved && !isSoftAgentErrorReply(turn.text) && !isSyntheticInterruptMessageText(turn.text) && !isDuplicateErrorAgentText(turn.text, cleanErrMsg)) {
             const splitPartial = splitTrailingSoftAgentError(turn.text);
             const partialText = splitPartial ? splitPartial.body : turn.text;
-            if (partialText.trim()) {
+            if (partialText.trim() && !isSyntheticInterruptMessageText(partialText) && !isDuplicateErrorAgentText(partialText, cleanErrMsg)) {
               record.messages.push({id: `agent-${failAt}`, role: "agent", text: partialText, ts: failAt});
             }
           }
@@ -7498,7 +7827,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           pluginKernel.emitObserve("session.failed", {agentId: m.id, sessionId: record.id, message: cleanErrMsg});
           let failureMessage = cleanErrMsg;
           try { await saveSession(record); }
-          catch (saveError) { failureMessage += "（保存会话失败：" + saveError.message + "）"; }
+          catch (saveError) { failureMessage += "\n保存会话失败 · " + saveError.message; }
           terminalEvent = ["sessions/failed", {agentId: m.id, sessionId: record.id, turnId, messageId: userMsgId, message: failureMessage}];
           if (!isAsync) throw error;
         } finally {
@@ -7834,9 +8163,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const hasHistory = clonedMsgs.some(m => (m?.role === "user" || m?.role === "agent") && typeof m.text === "string" && m.text.trim());
       const firstUser = clonedMsgs.find(message => message.role === "user");
       const firstPromptPreview = firstUser?.text?.trim().split(/\r?\n/)[0].slice(0, 80) || (firstUser?.imageCount ? "[图片]" : "");
-      const baseSourceTitle = sessionTitle(source).replace(/（分支）$/, "").trim();
-      const defaultTitle = baseSourceTitle && baseSourceTitle !== "新会话"
-        ? `${baseSourceTitle}（分支）`.slice(0, 120)
+      const forkSuffix = " · 分支";
+      const baseSourceTitle = sessionTitle(source).trim().replace(/(?:（分支）| · 分支)$/, "").trimEnd();
+      const defaultTitle = baseSourceTitle && baseSourceTitle !== "新会话" && baseSourceTitle !== "分支会话"
+        ? baseSourceTitle.slice(0, 120 - forkSuffix.length).trimEnd().replace(/[\uD800-\uDBFF]$/, "") + forkSuffix
         : "分支会话";
       let nativeForkRemoteId = null;
       let nativeForkMeta = null;
@@ -8800,6 +9130,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "profiles/clone":
       return await profileMgr.cloneAgentProfile({...params, baseHome: HOME});
     case "profiles/delete":
+      if (isAgyCloneId(params.profileId) && profileRouters.has(params.profileId)) {
+        await profileRouters.get(params.profileId).stop();
+        profileRouters.delete(params.profileId);
+      }
       return await profileMgr.deleteAgentProfile(params || {});
     case "profiles/readFile":
       return await profileMgr.readProfileConfigFile(params.baseEngineId, params.profileId, params.relFile || params.relPath, {baseHome: HOME});
@@ -8995,7 +9329,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return {ok: true, state: await extMarket.setAgentPermissions({...params, env: baseEnv(null, null)})};
     case "extensions/agentPermissionsReset":
       return {ok: true, state: await extMarket.resetAgentPermissions({...params, env: baseEnv(null, null)})};
-
+    case "maintenance/resources":
+      return await resolveResources(params);
+    case "maintenance/usage": {
+      const {since, until = Date.now()} = params;
+      if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || until < since || until - since > 93 * 86400000)
+        throw new Error("统计时间范围无效");
+      return aggregateUsage(await usageLedger.readAllUsageRecords(since), {...params, until});
+    }
+    case "maintenance/inspect":
+      return await inspectProject(params);
+    case "maintenance/watch":
+      return await watchProjects(params.projects, id => notify("maintenance/changed", {id}));
     case "worktree/probe":
       return await worktreeMgr.probeWorkspaceGit(params);
     case "worktree/prepare":
@@ -9004,16 +9349,22 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return await worktreeMgr.diffWorkspace(params);
     case "worktree/diff":
       return await worktreeMgr.diffWorktree(params);
+    case "worktree/verify":
+      return await worktreeMgr.verifyWorktree(params);
+    case "worktree/inspect":
+      return await worktreeMgr.inspectDelivery(params);
     case "worktree/merge":
       return await worktreeMgr.mergeWorktree(params);
     case "worktree/discard":
       return await worktreeMgr.discardWorktree(params);
     case "tickets/save":
-      return await worktreeMgr.saveTicketRecord(params.ticket || params);
-    case "tickets/list":
-      return {tickets: await worktreeMgr.listTicketRecords()};
+      return await worktreeMgr.saveTicketRecord(params.ticket || params, params.expectedRevision);
+    case "tickets/list": {
+      const report = params.migrate ? {invalid:0} : null;
+      return {tickets: await worktreeMgr.listTicketRecords(report), ...report};
+    }
     case "tickets/delete":
-      return await worktreeMgr.deleteTicketRecord(params.ticketId);
+      return await worktreeMgr.deleteTicketRecord(params.ticketId, params.revision);
 
     case "env/validateShell":
       return await envSsh.validateShellSnippet(params);
@@ -10023,7 +10374,7 @@ function shutdown() {
   void devTools.closeAll().catch(error => console.error("终端清理失败：", error.message));
   void envSsh.closeAllTunnels().catch(error => console.error("SSH 隧道清理失败：", error.message));
   void envSsh.closeSftpTransfers().catch(error => console.error("SFTP 清理失败：", error.message));
-  void agyHiddenRouter.stop().catch(() => {});
+  for (const router of profileRouters.values()) void router.stop().catch(() => {});
   try { nativeRemoteControlDaemons.stopAll(); } catch {}
   try { computerUseHub.dispose(); } catch {}
   for (const key of [...drivers.keys()]) stopSessionDriver(key);

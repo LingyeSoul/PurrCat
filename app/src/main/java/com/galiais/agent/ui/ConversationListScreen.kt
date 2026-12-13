@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.BuildConfig.APP_NAME
+import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,15 +34,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -77,8 +72,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.fs.externalDisplayPath
 import com.galiais.agent.R
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.ui.ds.solLazyListEdgeFade
@@ -107,11 +102,15 @@ fun ConversationListScreen(
     onConsumePendingAddProject: () -> Unit = {},
     onOpenDirectory: (String) -> Unit = {},
     onOpenSuperAgentSettings: (() -> Unit)? = null,
+    onOpenAgents: () -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val environment by app.runtime.environment.collectAsState()
     val summaries by app.conversations.summaries.collectAsState()
     val hubStatuses by app.conversations.hub.statuses.collectAsState()
+    val available = remember(hubStatuses) {
+        AgentCatalog.baseOnly().filter { hubStatuses[it.id]?.let { s -> s.installed && s.error == null } == true }
+    }
     val requests by app.conversations.requests.collectAsState()
     val tickets by app.superAgent.tickets.collectAsState()
     val loading by app.conversations.loading.collectAsState()
@@ -161,11 +160,12 @@ fun ConversationListScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var selectedFilter by rememberSaveable { mutableStateOf(FILTER_ALL) }
     val activeFilterOrSearch = query.isNotBlank() || selectedFilter != FILTER_ALL
-    var expandedLists by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    val duplicateProjectNames = remember(summaries, settings.projects) {
+    var expandedLists by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    val trees = LocalExternalTrees.current
+    val duplicateProjectNames = remember(summaries, settings.projects, trees) {
         (settings.projects.asSequence() + summaries.asSequence().mapNotNull { it.cwd })
             .map { it.trim().trimEnd('/').ifEmpty { "/" } }.distinct()
-            .groupingBy(::projectDisplayName).eachCount().filterValues { it > 1 }.keys
+            .groupingBy { projectDisplayName(it, trees) }.eachCount().filterValues { it > 1 }.keys
     }
     var fullTextHits by remember { mutableStateOf<List<com.galiais.agent.engine.HistorySearchHit>>(emptyList()) }
     var historySearchTruncated by remember { mutableStateOf(false) }
@@ -232,7 +232,7 @@ fun ConversationListScreen(
         scope.launch {
             try {
                 val count = WorkspaceArchive.exportDirectoryToZipUri(context, uri, src, files)
-                app.conversations.notify("已导出「${projectDisplayName(src)}」共 $count 个文件")
+                app.conversations.notify("已导出「${projectDisplayName(src, trees)}」共 $count 个文件")
             } catch (e: Exception) {
                 app.conversations.notify("导出失败：${e.message}")
             }
@@ -324,13 +324,15 @@ fun ConversationListScreen(
 
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            // 统一极简页头：Wordmark + 活跃编排角标 + 搜索 + 更多菜单（避免 360dp 屏截断 Solbraid）
+            // 统一极简页头：Wordmark + 活跃编排角标 + 搜索 + 更多菜单（避免 360dp 屏截断 PurrCat）
             Row(
-                modifier = Modifier.fillMaxWidth().height(if (D.material) 64.dp else 56.dp).padding(start = 16.dp, end = 6.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp).padding(start = 16.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Row(
+                if (D.yarnCat) {
+                    YarnWordmark(Modifier.weight(1f))
+                } else Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -342,8 +344,8 @@ fun ConversationListScreen(
                         modifier = Modifier.size(24.dp).clip(D.shape(6.dp)).border(0.75.dp, G.border, D.shape(6.dp)),
                     )
                     Text(
-                        "Solbraid",
-                        style = MaterialTheme.typography.titleLarge,
+                        APP_NAME,
+                        style = SolTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = G.ink,
                         maxLines = 1,
@@ -370,7 +372,7 @@ fun ConversationListScreen(
                 }
                 if (summaries.isNotEmpty()) {
                     IconButton(onClick = { searching = !searching; if (!searching) query = "" }) {
-                        Icon(
+                        SolIcon(
                             if (searching) GaliaisIcons.Close else GaliaisIcons.Search,
                             contentDescription = if (searching) "关闭搜索" else "搜索会话",
                             tint = if (searching) G.accent else G.inkMuted,
@@ -523,6 +525,25 @@ fun ConversationListScreen(
                     }
                 }
 
+                if (runtime.ready && initialSyncDone && available.isEmpty()) {
+                    item(key = "agent-setup") {
+                        CrispCard(onClick = onOpenAgents) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("选择要安装的 Agent", style = SolTheme.typography.titleSmall, color = G.ink)
+                                Text("按需下载。编辑文件和使用终端无需安装 Agent。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AgentCatalog.baseOnly().forEach { agent ->
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            AgentAppIcon(engine = agent.engineKind, size = 20.dp)
+                                            Text(agent.name, style = SolTheme.typography.labelSmall, color = G.ink)
+                                        }
+                                    }
+                                }
+                                CompactActionButton("选择安装", primary = true, onClick = onOpenAgents)
+                            }
+                        }
+                    }
+                }
                 if (!showAttentionStrip && linkedRequests.isNotEmpty()) {
                     item(key = "linked-approvals", contentType = "linked_approvals") {
                         ApprovalCardContainer(badgeText = "${linkedRequests.size} 个请求等待确认") {
@@ -539,13 +560,13 @@ fun ConversationListScreen(
                                     EngineLabel(request.engine)
                                     Text(
                                         request.title,
-                                        style = MaterialTheme.typography.bodySmall,
+                                        style = SolTheme.typography.bodySmall,
                                         color = G.ink,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Text("前往 →", style = MaterialTheme.typography.labelSmall, color = G.warning)
+                                    Text("前往 →", style = SolTheme.typography.labelSmall, color = G.warning)
                                 }
                             }
                         }
@@ -564,14 +585,14 @@ fun ConversationListScreen(
                         ) {
                             Text(
                                 if (searchingHistory) "正在检索三引擎全历史消息…" else "全历史消息匹配 · ${extraHistorySearchHits.size}",
-                                style = MaterialTheme.typography.labelMedium,
+                                style = SolTheme.typography.labelMedium,
                                 color = G.accent,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             if (!searchingHistory && historySearchTruncated) {
                                 Text(
                                     "历史记录较多，已优先扫描最近会话；可细化关键词或筛选单个引擎",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = SolTheme.typography.labelSmall,
                                     color = G.inkMuted,
                                 )
                             }
@@ -625,7 +646,7 @@ fun ConversationListScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(D.space(12.dp)),
                             ) {
-                                Icon(
+                                SolIcon(
                                     if (query.isNotBlank()) GaliaisIcons.Search else GaliaisIcons.Comments,
                                     contentDescription = null,
                                     tint = G.inkMuted,
@@ -637,14 +658,14 @@ fun ConversationListScreen(
                                         selectedFilter == FILTER_ACTIVE -> "没有匹配的进行中会话"
                                         else -> "没有匹配的会话"
                                     },
-                                    style = MaterialTheme.typography.titleSmall,
+                                    style = SolTheme.typography.titleSmall,
                                     color = G.ink,
                                     textAlign = TextAlign.Center,
                                 )
                                 if (query.isNotBlank()) {
                                     Text(
                                         "尝试其他关键词，或清除筛选查看全部会话。",
-                                        style = MaterialTheme.typography.bodySmall,
+                                        style = SolTheme.typography.bodySmall,
                                         color = G.inkMuted,
                                         textAlign = TextAlign.Center,
                                     )
@@ -660,17 +681,15 @@ fun ConversationListScreen(
                     runtime.ready &&
                     initialSyncDone &&
                     !loading &&
-                    summaries.isEmpty() &&
+                    summaries.isEmpty() && available.isNotEmpty() &&
                     query.isBlank() &&
                     selectedFilter == FILTER_ALL &&
                     settings.projects.size <= 1 &&
                     settings.projects.all { it == DEFAULT_WORKSPACE }
                 ) {
                     item {
-                        val agyManifest = AgentCatalog.find("antigravity")
-                        val hasAntigravity = agyManifest != null && (agyManifest.preinstalled || hubStatuses["antigravity"]?.installed == true)
                         EmptyWorkspaceWelcome(
-                            showAntigravity = hasAntigravity,
+                            agents = available,
                             onLaunch = { engine ->
                                 creating = PendingCreate(settings.defaultCwd, engine = engine)
                             },
@@ -686,7 +705,7 @@ fun ConversationListScreen(
                         ProjectGroupHeader(
                             path = dir,
                             sessionCount = sessions.size,
-                            showParent = projectDisplayName(dir) in duplicateProjectNames,
+                            showParent = projectDisplayName(dir, trees) in duplicateProjectNames,
                             expanded = expanded,
                             hasRunning = sessions.any { it.running },
                             hasPending = sessions.any { it.key in pendingKeys },
@@ -699,15 +718,15 @@ fun ConversationListScreen(
                             onBrowseFiles = if (dir != UNASSIGNED_PROJECT) ({ onOpenDirectory(dir) }) else null,
                             onExportZip = if (dir != UNASSIGNED_PROJECT) ({
                                 exportingDir = dir
-                                exportZipLauncher.launch("${projectDisplayName(dir)}.zip")
+                                exportZipLauncher.launch("${projectDisplayName(dir, trees)}.zip")
                             }) else null,
                             onSetDefault = if (dir != UNASSIGNED_PROJECT) ({
                                 app.settings.setDefaultCwd(dir)
-                                app.conversations.notify("已将「${projectDisplayName(dir)}」设为默认项目")
+                                app.conversations.notify("已将「${projectDisplayName(dir, trees)}」设为默认项目")
                             }) else null,
                             onRemove = if (canRemove) ({
                                 app.settings.removeProject(dir)
-                                app.conversations.notify("已从项目列表移除「${projectDisplayName(dir)}」")
+                                app.conversations.notify("已从项目列表移除「${projectDisplayName(dir, trees)}」")
                             }) else null,
                         )
                     }
@@ -739,7 +758,7 @@ fun ConversationListScreen(
                                                 !initialSyncDone || loading -> "正在加载会话列表…"
                                                 else -> "此项目暂无会话"
                                             },
-                                            style = MaterialTheme.typography.bodySmall,
+                                            style = SolTheme.typography.bodySmall,
                                             color = G.inkMuted,
                                             modifier = Modifier.weight(1f),
                                         )
@@ -806,7 +825,7 @@ fun ConversationListScreen(
                             if (hasMore && !activeFilterOrSearch) {
                                 item(key = "project-more-$dir", contentType = "project_more") {
                                     CompactActionButton(text = if (showAll) "收起" else "展开其余 ${sessions.size - visibleCount} 个会话", ghost = true, onClick = {
-                                        expandedLists = ArrayList(if (showAll) expandedLists - dir else expandedLists + dir)
+                                        expandedLists = if (showAll) expandedLists - dir else expandedLists + dir
                                     })
                                 }
                             }
@@ -844,9 +863,13 @@ fun ConversationListScreen(
     if (addingProject) {
         AddProjectSheet(
             app = app,
+            onOpenExternal = { tree ->
+                addingProject = false
+                onOpenDirectory("saf://${tree.id}")
+            },
             onAdded = { path ->
                 addingProject = false
-                app.conversations.notify("已添加项目：${projectDisplayName(path)}")
+                app.conversations.notify("已添加项目：${projectDisplayName(path, trees)}")
             },
             onDismiss = { addingProject = false },
         )
@@ -864,6 +887,7 @@ fun ConversationListScreen(
         NewConversationSheet(
             app = app,
             initial = request,
+            onOpenAgents = onOpenAgents,
             onDismiss = { creating = null },
             onCreated = { key ->
                 request.referenceFile?.let { file -> app.conversations.putInitialDraft(key, "@$file ") }
@@ -968,38 +992,27 @@ fun ConversationListScreen(
 }
 
 @Composable
-private fun EmptyWorkspaceWelcome(showAntigravity: Boolean = false, onLaunch: (EngineKind) -> Unit) {
+private fun EmptyWorkspaceWelcome(agents: List<com.galiais.agent.engine.AgentManifest>, onLaunch: (EngineKind) -> Unit) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (D.yarnCat) YarnKitten(Modifier.size(146.dp, 80.dp).align(Alignment.CenterHorizontally), playful = true)
         Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("开始编码任务", style = MaterialTheme.typography.headlineSmall, color = G.ink)
+            Text("开始编码任务", style = SolTheme.typography.headlineSmall, color = G.ink)
             Text(
                 "选择 Agent，在项目中创建会话。",
-                style = MaterialTheme.typography.bodyMedium,
+                style = SolTheme.typography.bodyMedium,
                 color = G.inkMuted,
             )
         }
         Spacer(Modifier.height(4.dp))
-        QuickEngineCard(
-            engine = EngineKind.CODEX,
-            title = "使用 Codex",
-            subtitle = "代码执行、审查与运行中引导",
-            onClick = { onLaunch(EngineKind.CODEX) },
-        )
-        QuickEngineCard(
-            engine = EngineKind.CLAUDE,
-            title = "使用 Claude Code",
-            subtitle = "计划模式、权限分级与会话分支",
-            onClick = { onLaunch(EngineKind.CLAUDE) },
-        )
-        if (showAntigravity) {
+        agents.forEach { agent ->
             QuickEngineCard(
-                engine = EngineKind.of("antigravity"),
-                title = "使用 Antigravity",
-                subtitle = "思考强度、五档权限与产物工作台",
-                onClick = { onLaunch(EngineKind.of("antigravity")) },
+                engine = agent.engineKind,
+                title = "使用 ${agent.name}",
+                subtitle = agent.description,
+                onClick = { onLaunch(agent.engineKind) },
             )
         }
     }
@@ -1015,10 +1028,10 @@ private fun QuickEngineCard(engine: EngineKind, title: String, subtitle: String,
         ) {
             AgentAppIcon(engine = engine, size = 42.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text(title, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
-            Icon(GaliaisIcons.ChevronRight, contentDescription = null, tint = G.inkSubtle, modifier = Modifier.size(18.dp))
+            SolIcon(GaliaisIcons.ChevronRight, contentDescription = null, tint = G.inkSubtle, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -1062,14 +1075,14 @@ fun RuntimeCard(
     val isProot = runtime.mode == RUNTIME_MODE_PROOT
     CrispCard {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("本地运行环境", style = MaterialTheme.typography.titleMedium, color = G.ink, modifier = Modifier.weight(1f))
+            Text("本地运行环境", style = SolTheme.typography.titleMedium, color = G.ink, modifier = Modifier.weight(1f))
             TagPill(if (isProot) "免 Root" else "Root", fg = G.inkMuted, bg = G.surfaceSubtle)
             RuntimeBadge(runtime)
         }
         Spacer(Modifier.height(8.dp))
         Text(
             runtime.message,
-            style = MaterialTheme.typography.bodyMedium,
+            style = SolTheme.typography.bodyMedium,
             color = if (runtime.state == "error") G.danger else G.inkMuted,
         )
         if (runtime.busy) {
@@ -1083,7 +1096,7 @@ fun RuntimeCard(
                 ) {
                     Text(
                         "步骤 ${runtime.stepIndex}/${runtime.stepTotal} · ${runtime.stepLabel}",
-                        style = MaterialTheme.typography.labelMedium,
+                        style = SolTheme.typography.labelMedium,
                         color = G.accent,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1092,8 +1105,7 @@ fun RuntimeCard(
                     )
                     Text(
                         "${(p.coerceIn(0f, 1f) * 100).toInt()}%",
-                        fontFamily = Mono,
-                        fontSize = 12.sp,
+                        style = SolTextRole.Code.style(),
                         fontWeight = FontWeight.Bold,
                         color = G.accent,
                     )
@@ -1130,7 +1142,7 @@ fun RuntimeCard(
                             StatusGlyph(visual = visual, color = dotColor, size = 13.5.dp)
                             Text(
                                 name,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = SolTheme.typography.labelSmall,
                                 color = textColor,
                                 fontWeight = if (active || done) FontWeight.SemiBold else FontWeight.Normal,
                             )
@@ -1145,8 +1157,8 @@ fun RuntimeCard(
                 if (isProot)
                     "从安装包准备免 Root 运行环境，在线模型需联网。"
                 else
-                    "从安装包准备 Root 运行环境（需 Root 权限），在线模型需联网。",
-                style = MaterialTheme.typography.bodySmall,
+                    "将从安装包配置运行环境，需要 Root 权限。使用在线模型时需联网。",
+                style = SolTheme.typography.bodySmall,
                 color = G.inkSubtle,
             )
         }
@@ -1201,7 +1213,7 @@ internal fun ConversationOverflowMenu(
 ) {
     Box {
         IconButton(onClick = { onExpandedChange(true) }, modifier = Modifier.size(36.dp)) {
-            Icon(GaliaisIcons.MoreHoriz, contentDescription = label, tint = G.inkMuted, modifier = Modifier.size(17.dp))
+            SolIcon(GaliaisIcons.MoreHoriz, contentDescription = label, tint = G.inkMuted, modifier = Modifier.size(17.dp))
         }
         GaliaisDropdownMenu(expanded = expanded, onDismissRequest = { onExpandedChange(false) }) {
             Column(Modifier.padding(horizontal = 5.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -1272,7 +1284,7 @@ private fun ConversationRow(
             ) {
                 Text(
                     summary.title,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = SolTheme.typography.titleSmall,
                     color = G.ink,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -1287,15 +1299,14 @@ private fun ConversationRow(
                     }
                 }
                 if (snippet != null) {
-                    Text(snippet, style = MaterialTheme.typography.bodySmall, color = G.inkMuted,
+                    Text(snippet, style = SolTheme.typography.bodySmall, color = G.inkMuted,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (showCwd) {
                     summary.cwd?.let {
                         Text(
                             it,
-                            fontFamily = Mono,
-                            fontSize = 12.sp,
+                            style = SolTextRole.Code.style(),
                             color = G.inkSubtle,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1341,7 +1352,7 @@ private fun ConversationRow(
             }
             Text(
                 relativeTime(summary.updatedAt),
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 color = G.inkSubtle,
                 maxLines = 1,
                 softWrap = false,
@@ -1366,7 +1377,7 @@ private fun ConversationRow(
                 )
                 if (summary.key.engine == EngineKind.CLAUDE) {
                     GaliaisMenuRow(
-                        title = if (summary.tag.isNullOrBlank()) "设置标签" else "编辑标签 (#${summary.tag})",
+                        title = if (summary.tag.isNullOrBlank()) "设置标签" else "编辑标签 · #${summary.tag}",
                         icon = GaliaisIcons.Sparkles,
                         onClick = { menu = false; onTag() },
                     )
@@ -1426,11 +1437,11 @@ fun TextInputDialog(title: String, initial: String, onDismiss: () -> Unit, onCon
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NewConversationSheet(
     app: GaliaisApplication,
     initial: PendingCreate,
+    onOpenAgents: () -> Unit,
     onDismiss: () -> Unit,
     onCreated: (ConversationKey) -> Unit,
 ) {
@@ -1440,20 +1451,30 @@ private fun NewConversationSheet(
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val installedAgents = remember(settings.customAgents, settings.agentProfiles, hubStatuses, cliStates, hostPlugins, initial.engine) {
         val builtins = AgentCatalog.all().filter { agent ->
-            agent.preinstalled || AgentCatalog.isClonedProfile(agent.id) || hubStatuses[agent.id]?.installed == true ||
+            agent.preinstalled || AgentCatalog.isClonedProfile(agent.id) ||
+                hubStatuses[AgentCatalog.baseEngineOf(agent.id)]?.let { s -> s.installed && s.error == null } == true ||
                 cliStates[agent.baseEngineId ?: agent.id]?.installedVersion?.isNotBlank() == true
         }.map { it.engineKind }
         val pluginDrivers = if (hostPlugins.safeMode) emptyList() else hostPlugins.drivers
             .filter { it.executable && builtins.none { b -> b.id == it.id } }
             .map { EngineKind(it.id, it.name) }
-        val list = builtins + pluginDrivers
-        if (initial.engine != null && initial.engine !in list) list + initial.engine else list
+        builtins + pluginDrivers
     }
-    val startEngine = initial.engine ?: EngineKind.CODEX
+    if (installedAgents.isEmpty()) {
+        GaliaisConfirmDialog(
+            title = "尚无可用的 Agent",
+            message = "请先在 Agent 管理中安装需要的 Agent。",
+            confirmText = "选择安装",
+            onConfirm = { onDismiss(); onOpenAgents() },
+            onDismiss = onDismiss,
+        )
+        return
+    }
+    val startEngine = initial.engine?.takeIf { it in installedAgents } ?: installedAgents.first()
     var engine by remember { mutableStateOf(startEngine) }
     LaunchedEffect(installedAgents) {
         if (engine !in installedAgents) {
-            engine = installedAgents.firstOrNull() ?: EngineKind.CODEX
+            engine = installedAgents.first()
         }
     }
     var providerId by remember(startEngine, settings.codexProviderId, settings.claudeProviderId, settings.agentProviders) {
@@ -1483,6 +1504,7 @@ private fun NewConversationSheet(
         "claude" -> "Anthropic 官方"
         else -> "Agent 自带配置"
     }
+    val external = LocalExternalTrees.current.externalDisplayPath(cwd.trim())
     val trusted = cwd.trim() in settings.trustedProjects
     val selectableProviders = settings.allSelectableProviders()
     val needsKey = engine == EngineKind.CLAUDE && selectedProvider == null && !settings.hasClaudeKey && !settings.hasClaudeOauthToken && settings.claudeBaseUrl == null
@@ -1498,7 +1520,7 @@ private fun NewConversationSheet(
                 .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text("新建会话", style = MaterialTheme.typography.titleLarge, color = G.ink)
+            Text("新建会话", style = SolTheme.typography.titleLarge, color = G.ink)
 
             if (installedAgents.size >= 2) {
                 SegmentedPillBar(
@@ -1509,138 +1531,149 @@ private fun NewConversationSheet(
                 )
             }
 
-            if (arenaMode) {
-                Text(
-                    "选择至少 2 个 Agent 执行同一任务。它们共享工作目录，文件修改可能相互影响。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = G.inkMuted,
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    installedAgents.forEach { item ->
-                        val picked = item in arenaAgents
-                        AgentSelectableChip(
-                            engine = item,
-                            selected = picked,
-                            onClick = {
-                                arenaAgents = if (picked && arenaAgents.size > 1) arenaAgents - item else arenaAgents + item
-                            },
+            AnimatedTabContent(
+                targetState = arenaMode,
+                tabOrder = listOf(false, true),
+                modifier = Modifier.fillMaxWidth(),
+                label = "newConvMode",
+            ) { isArena ->
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (isArena) {
+                        Text(
+                            "选择至少 2 个 Agent 执行同一任务。它们共享工作目录，文件修改可能相互影响。",
+                            style = SolTheme.typography.bodySmall,
+                            color = G.inkMuted,
                         )
-                    }
-                }
-                GaliaisTextField(
-                    value = arenaPrompt,
-                    onValueChange = { arenaPrompt = it },
-                    label = { Text("任务描述") },
-                    minLines = 2,
-                    maxLines = 4,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-            // Agent 选择（支持所有已安装的内置与第三方 Agent，统一带真实应用图标）
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                installedAgents.forEach { item ->
-                    AgentSelectableChip(
-                        engine = item,
-                        selected = engine == item,
-                        onClick = {
-                            engine = item
-                            val nextProvider = settings.defaultProviderIdFor(item)
-                            providerId = nextProvider
-                            model = settings.defaultModelFor(item) ?: settings.provider(nextProvider)?.models?.firstOrNull() ?: ""
-                            settings.agentProfiles.firstOrNull { it.id == item.id }?.let { prof ->
-                                selectedLinuxEnvId = prof.defaultLinuxEnvId
-                            }
-                        },
-                    )
-                }
-            }
-
-            // 服务商选择行（含启用的自定义服务商与路由组）
-            if (selectableProviders.isNotEmpty()) {
-                Box {
-                    Surface(
-                        onClick = { providerMenu = true },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = D.shape(12.dp),
-                        color = G.surfaceSubtle,
-                        border = BorderStroke(D.borderWidth, G.border),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("服务商", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    selectedProvider?.let { "${it.name} · ${it.displayTypeBadge()}" } ?: officialLabel,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = G.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Icon(GaliaisIcons.ChevronDown, contentDescription = "选择服务商", tint = G.inkMuted, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }, matchAnchorWidth = true) {
-                        Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            GaliaisMenuRow(
-                                title = officialLabel,
-                                selected = providerId == null,
-                                onClick = {
-                                    providerId = null
-                                    model = settings.defaultModelFor(engine).takeIf { settings.defaultProviderIdFor(engine) == null } ?: ""
-                                    providerMenu = false
-                                },
-                            )
-                            selectableProviders.forEach { p ->
-                                GaliaisMenuRow(
-                                    title = p.name,
-                                    subtitle = if (p.isRoutingGroup) "多服务商路由组" else p.displayTypeBadge(),
-                                    selected = providerId == p.id,
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            installedAgents.forEach { item ->
+                                val picked = item in arenaAgents
+                                AgentSelectableChip(
+                                    engine = item,
+                                    selected = picked,
                                     onClick = {
-                                        providerId = p.id
-                                        model = p.models.firstOrNull() ?: if (p.isRoutingGroup) "auto" else ""
-                                        providerMenu = false
+                                        arenaAgents = if (picked && arenaAgents.size > 1) arenaAgents - item else arenaAgents + item
                                     },
                                 )
                             }
                         }
-                    }
-                }
-            }
+                        GaliaisTextField(
+                            value = arenaPrompt,
+                            onValueChange = { arenaPrompt = it },
+                            label = { Text("任务描述") },
+                            minLines = 2,
+                            maxLines = 4,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        // Agent 选择（支持所有已安装的内置与第三方 Agent，统一带真实应用图标）
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            installedAgents.forEach { item ->
+                                AgentSelectableChip(
+                                    engine = item,
+                                    selected = engine == item,
+                                    onClick = {
+                                        engine = item
+                                        val nextProvider = settings.defaultProviderIdFor(item)
+                                        providerId = nextProvider
+                                        model = settings.defaultModelFor(item) ?: settings.provider(nextProvider)?.models?.firstOrNull() ?: ""
+                                        settings.agentProfiles.firstOrNull { it.id == item.id }?.let { prof ->
+                                            selectedLinuxEnvId = prof.defaultLinuxEnvId
+                                        }
+                                    },
+                                )
+                            }
+                        }
 
-            // 模型选择与快速标签
-            if (selectedProvider != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GaliaisTextField(
-                        value = model,
-                        onValueChange = { model = it.trim() },
-                        label = { Text("模型 ID") },
-                        singleLine = true,
-                        shape = D.fieldShape,
-                        colors = galiaisTextFieldColors(),
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (selectedProvider.models.isNotEmpty()) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            selectedProvider.models.forEach { m ->
-                                SelectableChip(text = m, selected = m == model, onClick = { model = m })
+                        // 服务商选择行（含启用的自定义服务商与路由组）
+                        if (selectableProviders.isNotEmpty()) {
+                            Box {
+                                Surface(
+                                    onClick = { providerMenu = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = D.shape(12.dp),
+                                    color = G.surfaceSubtle,
+                                    border = BorderStroke(D.borderWidth, G.border),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("服务商", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                selectedProvider?.let { "${it.name} · ${it.displayTypeBadge()}" } ?: officialLabel,
+                                                style = SolTheme.typography.titleSmall,
+                                                color = G.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        SolIcon(GaliaisIcons.ChevronDown, contentDescription = "选择服务商", tint = G.inkMuted, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }, matchAnchorWidth = true) {
+                                    Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        GaliaisMenuRow(
+                                            title = officialLabel,
+                                            selected = providerId == null,
+                                            onClick = {
+                                                providerId = null
+                                                model = settings.defaultModelFor(engine).takeIf { settings.defaultProviderIdFor(engine) == null } ?: ""
+                                                providerMenu = false
+                                            },
+                                        )
+                                        selectableProviders.forEach { p ->
+                                            GaliaisMenuRow(
+                                                title = p.name,
+                                                subtitle = if (p.isRoutingGroup) "多服务商路由组" else p.displayTypeBadge(),
+                                                selected = providerId == p.id,
+                                                onClick = {
+                                                    providerId = p.id
+                                                    model = p.models.firstOrNull() ?: if (p.isRoutingGroup) "auto" else ""
+                                                    providerMenu = false
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 模型选择与快速标签
+                        if (selectedProvider != null) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GaliaisTextField(
+                                    value = model,
+                                    onValueChange = { model = it.trim() },
+                                    label = { Text("模型 ID") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (selectedProvider.models.isNotEmpty()) {
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        selectedProvider.models.forEach { m ->
+                                            SelectableChip(text = m, selected = m == model, onClick = { model = m })
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            }
 
-            if (settings.linuxEnvs.size > 1) {
+            if (external != null) {
+                Text("默认 Linux 环境 · 原文件 · $external", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            } else if (settings.linuxEnvs.size > 1) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("运行 Linux 环境", style = MaterialTheme.typography.labelMedium, color = G.inkMuted)
+                    Text("运行 Linux 环境", style = SolTheme.typography.labelMedium, color = G.inkMuted)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         settings.linuxEnvs.forEach { env ->
                             SelectableChip(
@@ -1668,11 +1701,11 @@ private fun NewConversationSheet(
             GaliaisTextField(
                 value = cwd,
                 onValueChange = { cwd = it },
-                label = { Text("工作目录（Linux 路径）") },
+                label = { Text("Linux 工作目录") },
                 singleLine = true,
                 shape = D.fieldShape,
                 colors = galiaisTextFieldColors(),
-                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -1693,7 +1726,7 @@ private fun NewConversationSheet(
                 ) {
                     GaliaisCheckbox(trust)
                     Spacer(Modifier.width(10.dp))
-                    Text("我信任此项目，允许 Claude Code 加载其中的配置与钩子", style = MaterialTheme.typography.bodySmall, color = G.ink)
+                    Text("我信任此项目，允许 Claude Code 加载其中的配置与钩子", style = SolTheme.typography.bodySmall, color = G.ink)
                 }
             }
 
@@ -1702,7 +1735,7 @@ private fun NewConversationSheet(
                     Text(
                         "未检测到 Claude 凭据；若已在终端登录可直接创建，或在设置中配置凭据与服务商。",
                         color = G.warning,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = SolTheme.typography.bodySmall,
                         modifier = Modifier.padding(10.dp),
                     )
                 }
@@ -1712,14 +1745,14 @@ private fun NewConversationSheet(
                     Text(
                         "「${selectedProvider.name}」未设置 API Key，请前往「设置 → 服务商」补充。",
                         color = G.warning,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = SolTheme.typography.bodySmall,
                         modifier = Modifier.padding(10.dp),
                     )
                 }
             }
             if (!arenaMode && needsModel) {
                 Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
-                    Text("请为自定义服务商选择或填写模型 ID。", color = G.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
+                    Text("请为自定义服务商选择或填写模型 ID。", color = G.danger, style = SolTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
                 }
             }
             if (busy) {
@@ -1735,7 +1768,7 @@ private fun NewConversationSheet(
                     cwdValid && !needsModel && (!includesClaude || trusted || trust)
                 }
                 PrimaryPillButton(
-                    text = if (arenaMode) "并行启动 (${arenaAgents.size})" else "创建",
+                    text = if (arenaMode) "并行启动 · ${arenaAgents.size}" else "创建",
                     modifier = Modifier.weight(1f),
                     enabled = !busy && canCreate,
                     onClick = {
@@ -1758,7 +1791,8 @@ private fun NewConversationSheet(
                                             model = model.trim().ifBlank { null },
                                         ),
                                     )
-                                    app.settings.setConversationLinuxEnvId(created.route, selectedLinuxEnvId)
+                                    val envId = if (external == null) selectedLinuxEnvId else com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID
+                                    app.settings.setConversationLinuxEnvId(created.route, envId)
                                     onCreated(created)
                                 }
                             } catch (error: Exception) {

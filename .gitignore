@@ -3,8 +3,10 @@
 /**/build/
 /local.properties
 /downloads/
+/dist/
 /vendor/
 /.agent-notes/
+__pycache__/
 *.iml
 /.idea/
 /signing.properties

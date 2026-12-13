@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+
+import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.background
@@ -13,10 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -93,25 +91,25 @@ internal fun InstructionEditorSheet(
                 })
                 CompactActionButton(text = "Kotlin / Compose", tonal = true, onClick = {
                     if (title.isBlank()) title = "Android Kotlin / Compose 规范"
-                    content = "- 编译目标保持零警告（0 warnings），优先复用项目既有 UI 原语。\n- 避免在 Composable 重组路径内执行阻塞 I/O 或高频分配。"
+                    content = "- 编译目标保持零警告，优先复用项目既有 UI 原语。\n- 避免在 Composable 重组路径内执行阻塞 I/O 或高频分配。"
                 })
             }
         }
         GaliaisTextField(
             value = title, onValueChange = { title = it },
-            label = { Text("指令标题（如：中文回复与代码规范）") }, singleLine = true,
+            label = { Text("指令标题") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
             value = content, onValueChange = { content = it },
-            label = { Text("指令正文（Markdown · ${content.length} 字 · 约 $estTokens tokens）") },
+            label = { Text("指令正文 · ${content.length} 字 · 约 $estTokens 个 Token") },
             minLines = 6, maxLines = 12,
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
         TargetAgentsPicker(targetAll, selectedTargets, ALL_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
-        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger) }
+        error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
 
@@ -128,7 +126,7 @@ internal fun InstructionsMergedPreviewDialog(
             .sortedBy { it.priority }
     }
     val merged = remember(active) {
-        if (active.isEmpty()) "(当前引擎无已启用的托管指令)"
+        if (active.isEmpty()) "当前引擎未启用托管指令"
         else active.joinToString("\n\n") { "## ${it.title}\n\n${it.content.trim()}" }
     }
     val totalTokens = remember(active) { active.sumOf { it.estimatedTokens } }
@@ -165,9 +163,23 @@ internal fun InstructionsMergedPreviewDialog(
             selected = target,
             onSelect = { target = it },
         )
-        CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
-            SelectionContainer {
-                Text(merged, fontFamily = Mono, fontSize = 12.sp, color = G.ink, lineHeight = 17.sp)
+        AnimatedTabContent(
+            targetState = target,
+            tabOrder = listOf("claude", "codex", "antigravity", "pi"),
+            modifier = Modifier.fillMaxWidth(),
+            label = "mergedInstTab",
+        ) { activeTarget ->
+            val tabMerged = remember(instructions, activeTarget) {
+                val list = instructions
+                    .filter { it.enabled && it.content.isNotBlank() && ("all" in it.targets || activeTarget in it.targets) }
+                    .sortedBy { it.priority }
+                if (list.isEmpty()) "当前引擎未启用托管指令"
+                else list.joinToString("\n\n") { "## ${it.title}\n\n${it.content.trim()}" }
+            }
+            CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
+                SelectionContainer {
+                    Text(tabMerged, style = SolTextRole.Code.style(), color = G.ink, lineHeight = 17.sp)
+                }
             }
         }
     }
@@ -252,76 +264,85 @@ internal fun SubagentEditorSheet(
             selected = if (previewMd) "preview" else "edit",
             onSelect = { previewMd = it == "preview" },
         )
-        if (!previewMd) {
-            GaliaisTextField(
-                value = name, onValueChange = { name = it },
-                label = { Text("子代理名称（建议英文短横线，如 code-reviewer）") }, singleLine = true,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
-            )
-            GaliaisTextField(
-                value = description, onValueChange = { description = it },
-                label = { Text("职责描述（告诉主代理何时委派）") }, singleLine = true,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
-            )
-            GaliaisTextField(
-                value = model, onValueChange = { model = it.trim() },
-                label = { Text("推荐模型（可选，留空继承主会话）") }, singleLine = true,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-            )
-            if (modelSuggestions.isNotEmpty()) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    modelSuggestions.take(6).forEach { m ->
-                        SelectableChip(m, selected = model == m, onClick = { model = if (model == m) "" else m })
+        AnimatedTabContent(
+            targetState = previewMd,
+            tabOrder = listOf(false, true),
+            modifier = Modifier.fillMaxWidth(),
+            label = "subagentPreviewMode",
+        ) { isPreview ->
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!isPreview) {
+                    GaliaisTextField(
+                        value = name, onValueChange = { name = it },
+                        label = { Text("子代理名称") }, singleLine = true,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
+                    )
+                    GaliaisTextField(
+                        value = description, onValueChange = { description = it },
+                        label = { Text("委派条件") }, singleLine = true,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
+                    )
+                    GaliaisTextField(
+                        value = model, onValueChange = { model = it.trim() },
+                        label = { Text("推荐模型，留空继承主会话") }, singleLine = true,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (modelSuggestions.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            modelSuggestions.take(6).forEach { m ->
+                                SelectableChip(m, selected = model == m, onClick = { model = if (model == m) "" else m })
+                            }
+                        }
+                    }
+                    Text("工具权限与模式", style = SolTheme.typography.labelMedium, color = G.inkMuted)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CompactActionButton(text = "只读工具集", onClick = { toolsText = "Read, Grep, Glob"; disallowedText = "Write, Edit, Bash" })
+                        CompactActionButton(text = "读写+终端", onClick = { toolsText = "Read, Write, Edit, Grep, Glob, Bash"; disallowedText = "" })
+                        CompactActionButton(text = "不限工具", onClick = { toolsText = ""; disallowedText = "" })
+                    }
+                    GaliaisTextField(
+                        value = toolsText, onValueChange = { toolsText = it },
+                        label = { Text("允许的工具，用逗号分隔，留空不限") }, singleLine = true,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                    )
+                    GaliaisTextField(
+                        value = disallowedText, onValueChange = { disallowedText = it },
+                        label = { Text("禁用的工具，用逗号分隔") }, singleLine = true,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                    )
+                    SegmentedPillBar(
+                        options = listOf("" to "继承权限", "plan" to "只读规划", "acceptEdits" to "自动编辑"),
+                        selected = permissionMode,
+                        onSelect = { permissionMode = it },
+                    )
+                    GaliaisTextField(
+                        value = maxTurnsText, onValueChange = { maxTurnsText = it.filter { ch -> ch.isDigit() }.take(3) },
+                        label = { Text("最大执行轮次，留空不限") }, singleLine = true,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                    )
+                    GaliaisTextField(
+                        value = prompt, onValueChange = { prompt = it },
+                        label = { Text("系统提示词") }, minLines = 5, maxLines = 10,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                    )
+                    ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
+                    TargetAgentsPicker(targetAll, selectedTargets, SUBAGENT_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
+                    Text("Pi 核心无原生子代理发现机制，子代理会投影到 Codex、Claude Code、Antigravity、OpenCode 与 OMP。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                } else {
+                    CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
+                        SelectionContainer {
+                            Text(buildCandidate().toMarkdownPreview(), style = SolTextRole.Code.style(), color = G.ink, lineHeight = 17.sp)
+                        }
                     }
                 }
             }
-            Text("工具权限与模式", style = MaterialTheme.typography.labelMedium, color = G.inkMuted)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                CompactActionButton(text = "只读工具集", onClick = { toolsText = "Read, Grep, Glob"; disallowedText = "Write, Edit, Bash" })
-                CompactActionButton(text = "读写+终端", onClick = { toolsText = "Read, Write, Edit, Grep, Glob, Bash"; disallowedText = "" })
-                CompactActionButton(text = "不限工具", onClick = { toolsText = ""; disallowedText = "" })
-            }
-            GaliaisTextField(
-                value = toolsText, onValueChange = { toolsText = it },
-                label = { Text("允许工具白名单（逗号分隔，留空不限）") }, singleLine = true,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-            )
-            GaliaisTextField(
-                value = disallowedText, onValueChange = { disallowedText = it },
-                label = { Text("禁用工具黑名单（可选，如 Write, Edit）") }, singleLine = true,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-            )
-            SegmentedPillBar(
-                options = listOf("" to "继承权限", "plan" to "只读规划", "acceptEdits" to "自动编辑"),
-                selected = permissionMode,
-                onSelect = { permissionMode = it },
-            )
-            GaliaisTextField(
-                value = maxTurnsText, onValueChange = { maxTurnsText = it.filter { ch -> ch.isDigit() }.take(3) },
-                label = { Text("最大执行轮次（可选，留空不限，如 15）") }, singleLine = true,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-            )
-            GaliaisTextField(
-                value = prompt, onValueChange = { prompt = it },
-                label = { Text("系统提示词（System Prompt）") }, minLines = 5, maxLines = 10,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-            )
-            ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-            TargetAgentsPicker(targetAll, selectedTargets, SUBAGENT_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
-            Text("Pi 核心无原生子代理发现机制，子代理会投影到 Codex、Claude Code、Antigravity、OpenCode 与 OMP。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
-        } else {
-            CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
-                SelectionContainer {
-                    Text(buildCandidate().toMarkdownPreview(), fontFamily = Mono, fontSize = 12.sp, color = G.ink, lineHeight = 17.sp)
-                }
-            }
         }
-        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger) }
+        error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
 
@@ -411,21 +432,21 @@ internal fun HookEditorSheet(
     ) {
         testResult?.let { res ->
             val (badge, fg, bg) = when {
-                res.blocked -> Triple("已阻断 (exit 2) · ${res.latencyMs}ms", G.warning, G.warningTint)
-                res.ok -> Triple("放行 (exit 0) · ${res.latencyMs}ms", G.success, G.successTint)
-                else -> Triple("失败 (exit ${res.exitCode}) · ${res.latencyMs}ms", G.danger, G.dangerTint)
+                res.blocked -> Triple("已阻断 · 退出码 2 · ${res.latencyMs} ms", G.warning, G.warningTint)
+                res.ok -> Triple("放行 · 退出码 0 · ${res.latencyMs} ms", G.success, G.successTint)
+                else -> Triple("失败 · 退出码 ${res.exitCode} · ${res.latencyMs} ms", G.danger, G.dangerTint)
             }
             CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("试运行结果", style = MaterialTheme.typography.labelMedium, color = G.ink, fontWeight = FontWeight.SemiBold)
+                        Text("试运行结果", style = SolTheme.typography.labelMedium, color = G.ink, fontWeight = FontWeight.SemiBold)
                         TagPill(badge, fg = fg, bg = bg)
                     }
                     if (res.stdout.isNotBlank()) {
-                        Text("stdout:\n${res.stdout.trim()}", fontFamily = Mono, fontSize = 11.sp, color = G.ink)
+                        Text("stdout:\n${res.stdout.trim()}", style = SolTextRole.CodeCaption.style(), color = G.ink)
                     }
                     if (res.stderr.isNotBlank()) {
-                        Text("stderr:\n${res.stderr.trim()}", fontFamily = Mono, fontSize = 11.sp, color = G.danger)
+                        Text("stderr:\n${res.stderr.trim()}", style = SolTextRole.CodeCaption.style(), color = G.danger)
                     }
                 }
             }
@@ -448,24 +469,24 @@ internal fun HookEditorSheet(
         }
         GaliaisTextField(
             value = name, onValueChange = { name = it },
-            label = { Text("钩子名称（如：编辑后自动格式化）") }, singleLine = true,
+            label = { Text("钩子名称") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
             value = description, onValueChange = { description = it },
-            label = { Text("用途备注（可选）") }, singleLine = true,
+            label = { Text("用途备注") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
         )
-        Text("触发事件", style = MaterialTheme.typography.labelMedium, color = G.inkMuted)
+        Text("触发事件", style = SolTheme.typography.labelMedium, color = G.inkMuted)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             HOOK_EVENT_SPECS.forEach { (ev, _) ->
                 SelectableChip(ev, selected = event == ev, onClick = { event = ev })
             }
         }
         HOOK_EVENT_SPECS.firstOrNull { it.first == event }?.second?.let { hint ->
-            Text(hint, style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
+            Text(hint, style = SolTheme.typography.labelSmall, color = G.inkSubtle)
         }
-        Text("工具匹配器（Matcher）", style = MaterialTheme.typography.labelMedium, color = G.inkMuted)
+        Text("工具匹配规则", style = SolTheme.typography.labelMedium, color = G.inkMuted)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf("*", "Bash", "Edit|Write", "Read", "mcp__*").forEach { preset ->
                 SelectableChip(preset, selected = matcher == preset, onClick = { matcher = preset })
@@ -473,26 +494,26 @@ internal fun HookEditorSheet(
         }
         GaliaisTextField(
             value = matcher, onValueChange = { matcher = it.trim() },
-            label = { Text("自定义 Matcher（支持正则管道，如 Edit|Write）") }, singleLine = true,
+            label = { Text("自定义匹配规则，支持正则表达式") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
             value = command, onValueChange = { command = it },
-            label = { Text("执行 Shell 命令（/bin/sh -lc，Stdin 接收 JSON）") }, minLines = 3, maxLines = 6,
+            label = { Text("Shell 命令，标准输入接收 JSON") }, minLines = 3, maxLines = 6,
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
             value = timeoutText, onValueChange = { timeoutText = it.filter { ch -> ch.isDigit() }.take(3) },
-            label = { Text("超时秒数（1~300，默认 30）") }, singleLine = true,
+            label = { Text("超时时间为 1 至 300 秒，默认 30 秒") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
         TargetAgentsPicker(targetAll, selectedTargets, HOOK_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
-        Text("OpenCode / Pi / OMP 使用各自的扩展 API，Claude 风格 Shell 钩子目前仅投影到 Codex、Claude Code 与 Antigravity。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
-        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger) }
+        Text("OpenCode / Pi / OMP 使用各自的扩展 API，Claude 风格 Shell 钩子目前仅投影到 Codex、Claude Code 与 Antigravity。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+        error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
 
@@ -544,14 +565,14 @@ internal fun PluginPackEditorSheet(
     ) {
         GaliaisTextField(
             value = name, onValueChange = { name = it },
-            label = { Text("插件包名称（如：团队工程快捷指令包）") }, singleLine = true,
+            label = { Text("插件包名称") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
             value = version, onValueChange = { version = it.trim() },
-            label = { Text("版本号（如 1.0.0）") }, singleLine = true,
+            label = { Text("版本号") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         GaliaisTextField(
             value = description, onValueChange = { description = it },
@@ -559,8 +580,8 @@ internal fun PluginPackEditorSheet(
             shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("快捷 `/` 指令 (${cmds.size})", style = MaterialTheme.typography.labelMedium, color = G.inkMuted, modifier = Modifier.weight(1f))
-            CompactActionButton("+ 添加指令", onClick = { cmds.add(PluginCommand("", "", "")) })
+            Text("快捷 `/` 指令 · ${cmds.size}", style = SolTheme.typography.labelMedium, color = G.inkMuted, modifier = Modifier.weight(1f))
+            CompactActionButton("添加指令", icon = GaliaisIcons.Add, onClick = { cmds.add(PluginCommand("", "", "")) })
         }
         cmds.forEachIndexed { idx, cmd ->
             CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
@@ -569,12 +590,12 @@ internal fun PluginPackEditorSheet(
                         GaliaisTextField(
                             value = cmd.name,
                             onValueChange = { cmds[idx] = cmd.copy(name = it.trim().removePrefix("/")) },
-                            label = { Text("指令名（无需 /）") }, singleLine = true,
+                            label = { Text("指令名，无需输入 /") }, singleLine = true,
                             shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.weight(1f),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.weight(1f),
                         )
                         IconButton(onClick = { cmds.removeAt(idx) }, modifier = Modifier.size(38.dp)) {
-                            Icon(GaliaisIcons.Close, contentDescription = "删除指令", tint = G.danger, modifier = Modifier.size(16.dp))
+                            SolIcon(GaliaisIcons.Close, contentDescription = "删除指令", tint = G.danger, modifier = Modifier.size(16.dp))
                         }
                     }
                     GaliaisTextField(
@@ -592,7 +613,7 @@ internal fun PluginPackEditorSheet(
                 }
             }
         }
-        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger) }
+        error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
 
@@ -617,16 +638,16 @@ internal fun ExtensionSyncTargetsDialog(onDismiss: () -> Unit) {
             CrispCard(padding = PaddingValues(12.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(engine, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
+                        Text(engine, style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                         TagPill(cap, fg = G.inkMuted, bg = G.surfaceSubtle)
                     }
-                    Text(paths, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, lineHeight = 16.sp)
+                    Text(paths, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, lineHeight = 16.sp)
                 }
             }
         }
         Text(
             "Pi/OMP 的指令目录遵循 PI_CODING_AGENT_DIR、OMP_PROFILE 与 PI_CONFIG_DIR；OpenCode 遵循 XDG_CONFIG_HOME。项目级指令共享 <project>/AGENTS.md，OMP 使用 <project>/.omp/AGENTS.md。Claude 风格 Shell 钩子仅投影到 Codex、Claude Code 与 Antigravity。",
-            style = MaterialTheme.typography.bodySmall,
+            style = SolTheme.typography.bodySmall,
             color = G.inkMuted,
         )
     }

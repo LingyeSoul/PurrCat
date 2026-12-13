@@ -169,7 +169,7 @@ class RuntimeClient(val app: Application) {
             if (droppedNow) {
                 val total = droppedCount.incrementAndGet()
                 if (total == 1 || total % 64 == 0) {
-                    Log.w("GALIAIS", "$name 溢出缓冲达到上限($maxOverflow)，已丢弃过载旧事件(累计 $total)")
+                    Log.w("GALIAIS", "$name 缓冲区已达上限 $maxOverflow，累计丢弃 $total 条旧事件")
                 }
             }
             wakeSignal.trySend(Unit)
@@ -398,7 +398,7 @@ class RuntimeClient(val app: Application) {
 
     /**
      * 切换运行模式（Root / 免 Root PRoot）：
-     * 默认全自动完成「停止旧模式 → 校验 Root 权限（若需）→ 自动安装离线内置环境（若未安装）→ 启动全部引擎」，
+     * 默认全自动完成「停止旧模式 → 校验 Root 权限（若需）→ 自动安装离线内置环境（若未安装）→ 启动已安装的引擎」，
      * 无需用户切换后再手动点击「安装运行环境」或「启动运行环境」。
      */
     fun switchMode(nextMode: String, autoStart: Boolean = true) {
@@ -747,7 +747,7 @@ class RuntimeClient(val app: Application) {
         runCatching {
             app.startService(Intent(app, VmRuntimeService::class.java).setAction(VmRuntimeService.STOP))
         }.onFailure {
-            Log.w("GALIAIS", "无法通过 startService 停止后台运行服务（可能未在运行或受后台限制）", it)
+            Log.w("GALIAIS", "无法停止后台服务。请检查服务状态和后台权限", it)
         }
     }
 

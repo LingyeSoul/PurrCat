@@ -1,0 +1,140 @@
+# PurrCat 历史缺陷
+
+改动前按受影响的入口查阅。每项保留触发条件、遗漏原因、用户可见结果和能捕获它的测试。复发时更新原条目，记录独立复现日期和新证据。涉及闪退、越权或数据损坏的规则立即写入开发规范。其余同因问题在三个不同日期复发时也写入规范。
+
+每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
+
+## 维护检查漏报改动和测试缺项
+
+2026-12-13 在独立仓库复现。只暂存的文件和改名显示为零项。移除设备用例的测试注解后引用检查仍然通过。一份仅含 54 个历史用例、声明有跳过的报告也能通过。旧检查仅查同名函数和部分报告，未核对完整测试清单。旧版只检查 Node 脚本是否存在，未核对实际执行。
+
+改动范围取暂存区、工作区、未跟踪文件和指定提交范围的并集。按测试注解建立清单，逐项核对结果。设备验收核对批次、两份 APK 和每个用例的开始与结束状态。上游连接失败时不能将本地固定版本报告为最新。
+
+- Python `RepositoryTest.test_staged_only` `RepositoryTest.test_staged_rename_and_unicode` `RepositoryTest.test_shared_theme` `RepositoryTest.test_registry_does_not_accept_a_helper_or_comment` `RepositoryTest.test_incomplete_suite_cannot_pass` `RepositoryTest.test_skipped_counter_cannot_pass` `RepositoryTest.test_node_needs_completion_and_each_registered_call` `DeviceReportTest.test_stale_packages_mode_and_wrong_target` `DeviceReportTest.test_ignored_failed_truncated_and_duplicate_events`
+- Node `tools/test-cli-watch.mjs` `tools/test-catalog-frames.mjs`
+
+## 外部文件夹挂载后闪退
+
+2026-12-12 复现。系统选择器返回授权后，文件页在创建工具浮层时向本地路径解析器传入 `saf://`，触发 `IllegalStateException`。此前仅验证了授权与绑定，漏过文件页重组。旧实现上有效授权和失效目录均在 `FilesProOverlayHost` 失败。
+
+目录浏览应走文档提供程序。本地工具按需检查两侧目录，遇到授权目录给出提示，禁止回退到默认工作区。卸载后所有标签页、双向历史和上次位置都要清除相关引用，保留相似前缀。真机须从文件页进入选择器，再检查子目录、切换、原文件写入和撤权。
+
+- JVM `engine.fs.ExternalTreeRegressionTest.fileBrowserDoesNotBypassTheStorageRouter` `engine.fs.ExternalTreeRegressionTest.documentTreesNeverReachPhysicalResolution` `engine.fs.ExternalTreeRegressionTest.localToolsPreserveOrderAndNeverRedirectMissingDestinations` `engine.fs.ExternalTreeRegressionTest.unmountPurgesOnlyItsTreeAndBindingsFromBothDirections` `DirectWorkspacesTest.staysInGrantAndRejectsUnsafeMountNames`
+- 设备 `FilesScreenTest.lostTreeIsRecoverableFromTheFilesScreen` `DirectWorkspaceDeviceTest.isolatedExternalDirectory` `ExternalTreePickerTest.persistBindAndRevoke`
+
+## 直接工作区重入、撤权和副本隔离
+
+2026-12-13 对照 #3 复查。旧测试只检查了首次绑定和读写。文件标签把「子目录 a」显示为挂载编号，重新进入仍给出首次连接提示。设置外部目录为默认项目后，副本目标落到了原目录下的 mounts 中。真机卸载后未列入项目的子目录仍受信任。模拟系统授权丢失时，重启检查跳过了绑定，仍保留关联和信任。
+
+显示名与执行路径分开。已关联的父目录可直接提供子目录，重入不能触发重启。同步副本必须位于独立的 Linux 目录，写回前必须有明确的副本记录。撤权要清理关联、默认项目、折叠和全部下级信任，保留相似前缀和独立副本。系统收回权限时保留可重新授权的目录入口。
+
+2026-12-13 锁屏复测时，自动化服务在超时后断开，测试恢复服务标志时的空指针掩盖了原始错误并留下测试目录。系统选择器验收先确认设备已亮屏解锁，断开时仍清理虚拟显示和临时目录。锁屏中止不计为通过。
+
+- JVM `DirectWorkspacesTest.externalNamesKeepNavigationTargetsAndDistinguishNestedProjects` `DirectWorkspacesTest.reusesTheNearestConnectedAncestorWithinTheGrant` `DirectWorkspacesTest.syncingACopyNeverWritesInsideTheOriginalOrAnotherExternalProject` `DirectWorkspacesTest.projectPickerRoutesOnlyMountedTreesToPhoneStorage`
+- 设备 `DirectWorkspaceDeviceTest.removingExpiredTreeClearsNestedTrustWithoutTouchingNeighbors` `DirectWorkspaceDeviceTest.runtimeRefreshDropsRevokedBindingsButKeepsTheCopy` `ExternalTreePickerTest.persistBindAndRevoke`
+
+## 安装选择和重复进度
+
+新装时允许选择四个 Agent，未确认前不下载。工作区独立可用。下载、解压和校验共用一个进度来源，管理页和详情页分别只显示一条进度。Pi 保留自己的安装状态。总量未知时不显示百分比。测试同时覆盖冷启动、取消和重复进入。
+
+- JVM `AgentFeedbackTest.onlyOneProgressOwnerPerAgent` `AgentFeedbackTest.byteCountsAndProgressAreOnlyForActiveTransfers` `AgentFeedbackTest.notificationDismissalAndCancellationDoNotRetainOldActions`
+- 设备 `AgentChooserTest.freshInstallOffersAllAgents` `OnDemandRuntimeTest.isolatedRuntime` `AgentFeedbackDeviceTest.agentsHaveOneProgressIndicatorAndDismissibleNotices`
+
+## 工具图片与活动状态
+
+图片折叠时不加载原图，展开显示缩略图，点击后按像素预算打开大图，加载失败可重试。已有活跃命令时应显示动作，不能被旧摘要、已完成事件或笼统的等待提示覆盖。只展示官方可见事件和摘要。
+
+- JVM `ToolImagesTest.imageToolsAndFileReads` `ToolImagesTest.fullScreenshotsKeepTheirResolutionWithinPixelBudget` `ActivityStatusTest.aFinishedTrailingItemAndOldFocusDoNotHideAnActiveCommand`
+- 设备 `ToolImagePreviewTest.expandAndPreviewOnDevice` `ActivityStatusAcceptanceTest.codexWireSummaryCommandAndExitStatus` `ActivityStatusAcceptanceTest.claudeWireTaskProgressAndFile`
+
+## 状态栏下方重复显示背景图
+
+2026-12-13 在 Android 16 真机的独立显示上复现。主导航已铺满整屏，SSH、文件、设置和插件页又按扣除系统栏后的高度裁剪同一张图。状态栏下方重复显示图片顶部，切换标签时背景也会错位。之前只验收了图片导入和缩放。
+
+主导航统一绘制背景和纹理，标签只排列内容。独立页面和主题预览保留自己的画布。导入顶端带色带的图片，分别模拟悬浮底栏和固定底栏的留白，切换各标签后与整屏背景逐像素比对顶部两段采样。
+
+- 设备 `BackdropImportAcceptanceTest.floatingTabsKeepOneBackdropBelowTheStatusBar` `BackdropImportAcceptanceTest.dockedTabsKeepOneBackdropBelowTheStatusBar`
+
+## 聊天顶部持续模糊
+
+2026-12-13 复查发现，长会话松手后仍有黑边。聊天列表只要能往回滚，就在实心顶栏下方绘制 10 dp 磨砂或渐变。白底列表的端点拖动测试没有经过聊天页，漏掉了这层遮罩。只在悬浮输入区后方绘制磨砂，贴底时停止录制列表。用长回复把文字滚到顶边，分别在浅色、深色大字号和生成中切换磨砂，比较同一位置的首行像素，并确认底部效果仍可用。
+
+- 设备 `ChatTopEdgeTest.lightChatKeepsFirstLineClear` `ChatTopEdgeTest.darkChatKeepsFirstLineClear` `ChatTopEdgeTest.streamingChatKeepsFirstLineClear`
+
+## 标签切换和预测性返回
+
+单测只看最终页会漏掉动画硬切。普通模式需检查中间帧和快速反向。返回预览跟随实际边缘，取消不改目录历史，提交后只前进一次。减少动态效果单独验证。
+
+- JVM `UiTransitionAndTabStabilityTest.tabBodiesBothMoveAndPassThroughVisibleIntermediateFrames` `UiTransitionAndTabStabilityTest.gestureDirectionIsPhysicalButToolbarAndTabPositionsFollowLayoutDirection` `UiTransitionAndTabStabilityTest.fileBackPreviewUsesTheSameHistoryOrParentAsTheCommittedReturn`
+- 设备 `MotionAcceptanceTest.bothTabHostsRenderIntermediateFramesAndReducedMotionSettlesDirectly` `MotionAcceptanceTest.directoryPreviewLeavesHistoryAloneAndRespectsSearchAndHiddenTabs`
+
+## 安装器提示缺少签名
+
+2026-12-12 核验 GitHub 的 v1.0.6 ARM64 包。文件 SHA-256 与发布记录一致，V2 验证通过，按 API 23 检查时缺少 META-INF/MANIFEST.MF。以应用最低版本为下限会漏掉 JAR 签名缺失。一加 Ace 2 的安装失败仍需在同机用完整文件复测。
+
+打包和发布均要求同一证书的 V1、V2、V3 签名。官方仓库额外匹配已发布证书的 SHA-256。检查 APK 的对齐和摘要，禁止用调试包覆盖正式安装。
+
+- 构建 `:app:verifyReleaseRuntimePackage` `:app:verifyDebugRuntimePackage`
+- 验证 `apksigner verify --min-sdk-version 23 --verbose --print-certs`
+- 设备 `ArchiveSignatureTest.androidRecognizesSingleSigner`
+
+## 工单存盘失败和下游误派发
+
+2026-12-12 复现。旧协调器发起异步保存后立即创建工作树，存盘失败仍会启动模型。取消父工单只停止了当前会话，排队的子孙仍可能启动。进一步注入合并回执写入失败和运行环境切换，还观察到下游提前执行及旧回调带回已切换环境的工单。
+
+派发前等待保存确认，取消前阻断全部后代。保留环境归属和操作代次。合并回执未持久化时只核对交付结果。真实数据库测试同时验证多次触发只认领一次，普通委派和工单的预留不能超出共享预算。
+
+- JVM `SuperAgentCoordinatorTest.unsavedExecutionMustNotCreateWorktreeOrStartModel` `SuperAgentCoordinatorTest.cancelledParentStopsQueuedDescendants` `SuperAgentCoordinatorTest.lostReceiptWriteKeepsDeliveryPendingUntilInspected` `SuperAgentCoordinatorTest.environmentReplacementNeverImportsRunningWorkFromOldCallbacks` `MaintenancePolicyTest.sameIssueAggregatesAndOnlyVerifiedSuccessResetsTheBaseline`
+- 设备 `MaintenanceStoreTest.concurrentClaimsRecoveryAndBudgetAreAtomic` `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+- Node `tools/test-super-agent-maintenance.mjs`
+
+## 审查后内容变化与工单旧写入
+
+2026-12-12 在临时仓库复现。旧版展示 v1 后会将未审的 v2 一并合入。两个工单分别修改下限和上限时各自检查成功，合并后约束失效。旧实现仅测试 Git 冲突和正常保存顺序。直接发送旧记录还能把已合并工单退回执行中。
+
+合并按冻结的集成版本交付，验收绑定到候选、目标、测试文件和合并选项。合并前保存请求，响应丢失时查回执。模型结论和空报告不能代替验证。保存工单要检查预期修订号。部分暂存或清理不确定时保留现场，禁止批量清除。
+
+- JVM `SuperAgentCoordinatorTest.changesInvalidateVerificationAndModelApprovalCannotDeliver` `SuperAgentCoordinatorTest.savedIntentRecoversLostMergeResponseWithoutSecondDelivery` `SuperAgentCoordinatorTest.plannerValidatesAllEdgesAndWaitsForEveryParent`
+- 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+- Node `tools/test-super-agent-worktrees.mjs`
+
+## 空测试文件取得工单验收凭据
+
+2026-12-13 在 GitHub Actions 和本地 Node 24.22.3 复现。未注册用例的文件也收到一条带行号的通过事件。旧检查用源码位置识别真实用例，内置 Node 22.14.0 的占位事件没有行号，单版本验证漏掉了误判。
+
+在测试运行器初始化时加载指定模块，关闭自动文件发现。核对实际用例事件与汇总计数。空文件、空套件、跳过、待办和加载失败都不能取得验收凭据。另用真实嵌套用例检查通过计数。
+
+- Node `tools/test-super-agent-worktrees.mjs`
+
+## 产物工作台超出 DEX 寄存器上限
+
+2026-12-12 独立 Debug 验收包在工作台布局方法使用 256 个寄存器，Release 经 R8 优化后没有暴露该问题。仅提取标题行仍超限。将顶栏、画布和底栏分别编译为独立 Compose 内容后，保留原来的 255 上限，继续检查未压缩的 Debug 包和优化后的 Release 包。
+
+- 构建 `:app:verifyDebugRuntimePackage` `:app:verifyReleaseRuntimePackage`
+
+## 清理、取消与维护工单的授权边界
+
+2026-12-13 复现。人工验收后清除父工单会解除子工单的实测要求。取消父工单后，正在验收或已验收的后代仍能合并。保存合并意图期间取消也未阻止发送。旧测试只检查排队和执行阶段，遗漏验收、清理和持久化交错。清理期间切换环境还可能删掉新环境的同名工单。隔离目录消失后再次清理会强删重建的同名分支。
+
+取消要覆盖整个依赖图，迟到结果只能补充现场信息。已发出的合并保留核对凭据。清理仅解除已满足的普通依赖。清理前后核对环境、工作树和分支提交。维护工单验收及交付都要匹配授权提交，损坏的报告不能降级为人工通过。旧版已取消的工单恢复时作废审批，缺少计数的失败报告不能显示负数。
+
+- JVM `SuperAgentCoordinatorTest.removingManuallyAcceptedParentCannotBypassRequiredTests` `SuperAgentCoordinatorTest.parentCancellationInvalidatesAlreadyVerifiedDescendant` `SuperAgentCoordinatorTest.lateVerificationCannotUndoAncestorCancellation` `SuperAgentCoordinatorTest.cancellingWhileSavingTheIntentStopsDeliveryBeforeTheRpc` `SuperAgentCoordinatorTest.removingAnOldWorktreeCannotDeleteItsNamesakeAfterEnvironmentChange` `SuperAgentCoordinatorTest.deletingAnActiveParentCannotLeaveAReviewOrphaned` `SuperAgentCoordinatorTest.maintenanceVerificationCannotAuthorizeAnotherHead` `MaintenancePolicyTest.malformedStoredEvidenceCannotBecomeAManualPass` `MaintenancePolicyTest.failedOrMalformedReportsNeverBecomeSuccessfulTestEvidence` `MaintenancePolicyTest.failedVerificationWithoutCountersCannotDisplayNegativeTotals` `MaintenancePolicyTest.restoredCancellationCannotDisplayAnApprovalFromAnOlderBuild`
+- Node `tools/test-super-agent-maintenance.mjs` `tools/test-super-agent-worktrees.mjs`
+- 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+
+## 条件派发与延迟巡检
+
+2026-12-13 复现。没有前置任务的失败分支直接启动，深层分支跳过不彻底。失败记录延迟落盘时，等待中的分支需要其他操作才会唤醒。之前用同步保存和短依赖链测试，没有覆盖这些时序。周期检查则把完成时刻或重试时间用作下轮基准，导致计划漂移，漏检窗口提前清空。
+
+规划、直接提交与恢复重试共用条件限制。落盘确认后重新检查队列。按原始计划合并错过的周期，重试和事件采用独立唤醒时间。真机使用充电条件和真实 JobScheduler，检查巡检来源、回执数量、下一轮安排与撤销。
+
+- JVM `SuperAgentCoordinatorTest.failureBranchWaitsForCommitThenRunsWithoutAnotherSignal` `SuperAgentCoordinatorTest.skippedConditionStopsArbitrarilyDeepBranches` `SuperAgentCoordinatorTest.conditionalRootIsNotAnUnconditionalWorker` `SuperAgentCoordinatorTest.directSubmissionRejectsEmptyOrBlankDependencies` `SuperAgentCoordinatorTest.restoredConditionalRootCannotStartOnRetry` `MaintenancePolicyTest.delayedAndMissedTriggersKeepTheOriginalClock` `MaintenancePolicyTest.aRetryMustNotMoveTheNextCalendarRunOrDiscardTheMissedWindow`
+- 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+
+## 真机验收首帧与测试结果
+
+2026-12-13 在系统调度回调之后复现。虚拟显示调用 `setContent` 后首帧尚未挂载，查找「维护报告」直接抛出 `No compose hierarchies found`。另一次控制连接提前断开，测试结果已写入，但运行器在断开 UiAutomation 时出错。
+
+等待按钮期间允许界面暂未挂载，仍须在原时限内找到并点击目标，失败也要撤销测试计划。长任务应保持设备端的测试进程直至正常结束，核对断言、最终状态和退出日志。仅凭 Shell 退出码或前次报告不能判定通过。
+
+- 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`

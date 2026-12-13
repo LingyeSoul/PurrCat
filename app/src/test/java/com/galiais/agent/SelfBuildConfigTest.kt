@@ -36,6 +36,28 @@ class SelfBuildConfigTest {
         )
 
     @Test
+    fun newRepositoryNameDoesNotOverwriteSavedSourcePaths() {
+        val defaultPath = "/home/agent/workspace/PurrCat"
+        assertEquals(defaultPath, SelfBuildConfig().repoDir)
+        assertEquals(defaultPath, SelfBuildConfig.fromJson("{}").repoDir)
+        for (path in listOf("/home/agent/workspace/Solbraid", "/home/agent/projects/my-fork")) {
+            val saved = SelfBuildConfig(repoDir = path)
+            assertEquals(path, SelfBuildConfig.fromJson(saved.toJson().toString()).repoDir)
+        }
+    }
+
+    @Test
+    fun fastDebugBuildIsOptInAndIndependentOfTestAndInstallSettings() {
+        assertFalse(SelfBuildConfig().fastDebugBuild)
+        assertFalse(SelfBuildConfig.fromJson("""{"enabled":true}""").fastDebugBuild)
+        val config = SelfBuildConfig(fastDebugBuild = true).validated()
+        val restored = SelfBuildConfig.fromJson(config.toJson().toString())
+        assertEquals(config, restored)
+        assertTrue(restored.runUnitTests)
+        assertFalse(restored.allowAgentApply)
+    }
+
+    @Test
     fun defaultsAndRoundTripsInstallConfirmMode() {
         val def = SelfBuildConfig()
         assertEquals(SELF_BUILD_CONFIRM_DIALOG, def.installConfirmMode)

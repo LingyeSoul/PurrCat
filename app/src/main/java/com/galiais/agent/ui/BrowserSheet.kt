@@ -24,11 +24,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -129,7 +124,7 @@ fun BrowserSheet(
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp)) {
-                                Icon(
+                                SolIcon(
                                     GaliaisIcons.Close,
                                     contentDescription = "关闭浏览器",
                                     tint = G.ink,
@@ -162,14 +157,14 @@ fun BrowserSheet(
                             ) {
                                 Text(
                                     uiState.title.ifBlank { "浏览器" },
-                                    style = MaterialTheme.typography.titleSmall,
+                                    style = SolTheme.typography.titleSmall,
                                     color = G.ink,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     browserHostLabel(uiState.url),
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = SolTheme.typography.labelSmall,
                                     fontFamily = Mono,
                                     color = G.inkMuted,
                                     maxLines = 1,
@@ -179,13 +174,13 @@ fun BrowserSheet(
                             if (uiState.loading) {
                                 Text(
                                     "加载中…",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = SolTheme.typography.labelSmall,
                                     color = G.inkMuted,
                                 )
                             } else if (uiState.userHasControl) {
                                 Text(
                                     "用户接管中",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = SolTheme.typography.labelSmall,
                                     color = G.success,
                                 )
                             }
@@ -204,9 +199,9 @@ fun BrowserSheet(
                                 singleLine = true,
                                 shape = D.fieldShape,
                                 colors = galiaisTextFieldColors(),
-                                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                                textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
                                 leadingIcon = {
-                                    Icon(
+                                    SolIcon(
                                         GaliaisIcons.Globe,
                                         contentDescription = null,
                                         tint = G.inkMuted,
@@ -253,7 +248,7 @@ fun BrowserSheet(
                     ) {
                         Text(
                             message,
-                            style = MaterialTheme.typography.bodySmall,
+                            style = SolTheme.typography.bodySmall,
                             color = G.danger,
                             modifier = Modifier.padding(10.dp),
                         )
@@ -270,7 +265,7 @@ fun BrowserSheet(
                         ) {
                             Text(
                                 if (uiState.loading) "正在加载网页…" else "浏览器引擎准备中…",
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = SolTheme.typography.bodyMedium,
                                 color = G.inkMuted,
                             )
                             GaliaisProgressBar(modifier = Modifier.width(150.dp), thin = false)
@@ -316,20 +311,20 @@ fun BrowserSheet(
                         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             Text(
                                 "浏览器操作确认 · ${request.action}",
-                                style = MaterialTheme.typography.titleSmall,
+                                style = SolTheme.typography.titleSmall,
                                 color = G.warning,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
                                 request.host,
-                                style = MaterialTheme.typography.bodySmall,
+                                style = SolTheme.typography.bodySmall,
                                 fontFamily = Mono,
                                 color = G.ink,
                             )
                             if (request.details.isNotBlank()) {
                                 Text(
                                     request.details,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = SolTheme.typography.labelSmall,
                                     color = G.inkMuted,
                                     maxLines = 3,
                                     overflow = TextOverflow.Ellipsis,
@@ -372,7 +367,7 @@ private fun BrowserNavButton(
         onClick = onClick,
         modifier = Modifier.size(38.dp),
     ) {
-        Icon(
+        SolIcon(
             icon,
             contentDescription = label,
             tint = if (enabled) G.ink else G.inkSubtle,
@@ -396,7 +391,6 @@ private fun BrowserControlBanner(
             if (controlling) G.success.copy(alpha = 0.55f) else G.accent.copy(alpha = 0.48f),
         ),
         shadowElevation = 0.dp,
-        tonalElevation = 0.dp,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -411,7 +405,7 @@ private fun BrowserControlBanner(
             )
             Text(
                 if (controlling) "你正在控制" else "AI 正在浏览",
-                style = MaterialTheme.typography.labelMedium,
+                style = SolTheme.typography.labelMedium,
                 color = G.ink,
                 fontWeight = FontWeight.Medium,
             )
@@ -473,7 +467,7 @@ private fun BrowserTabStrip(
                 .testTag("browser-new-tab"),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
+            SolIcon(
                 GaliaisIcons.Add,
                 contentDescription = "新建标签页",
                 tint = if (canAdd) G.ink else G.inkSubtle,
@@ -539,7 +533,7 @@ private fun BrowserTabChip(
     ) {
         Text(
             browserTabLabel(tab),
-            style = MaterialTheme.typography.labelSmall,
+            style = SolTheme.typography.labelSmall,
             color = if (tab.active) G.accent else G.inkMuted,
             fontWeight = if (tab.active) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
@@ -554,7 +548,7 @@ private fun BrowserTabChip(
                 .testTag("browser-tab-close-${tab.id}"),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
+            SolIcon(
                 GaliaisIcons.Close,
                 contentDescription = "关闭标签页",
                 tint = if (tab.active) G.accent else G.inkMuted,

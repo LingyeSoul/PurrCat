@@ -1,5 +1,6 @@
 package com.galiais.agent.engine
 
+import com.galiais.agent.BuildConfig.APP_NAME
 import androidx.compose.runtime.Immutable
 
 import android.content.Context
@@ -36,6 +37,7 @@ data class SettingsState(
     val codexServiceTier: String? = null,
     val codexCollaborationMode: String = "default",
     val codexWebSearch: String? = null,
+    val codexSearchRoute: String? = null,
     val claudeProviderId: String? = null,
     val claudeModel: String? = null,
     val claudeEffort: String? = null,
@@ -93,7 +95,7 @@ data class SettingsState(
     val autoScroll: Boolean = true,
     /** Claude 式「提问置顶 + 动态底部留白」流式阅读：发消息后提问平滑置顶，回复向下生长零追字。 */
     val anchorTopStreaming: Boolean = true,
-    /** Android 13+ GPU 渐进磨砂边缘（顶栏与底部输入区边缘动态毛玻璃）。 */
+    /** Android 13 及以上的聊天输入区背景模糊与阴影。 */
     val progressiveGlassChrome: Boolean = true,
     /** Agent 审批 / 异步提问到达时播放极轻提示音（自动遵循系统静音/勿扰模式）。 */
     val approvalSoundEnabled: Boolean = true,
@@ -146,7 +148,7 @@ data class SettingsState(
     /** 虚拟机内存档位（MiB）：支持 2048 / 3072 / 4096 / 6144。 */
     val vmMemoryMiB: Int = 4096,
     /** 完整外观主题配置（设计语言、配色、7 维外观组合、字号、代码配色等）。 */
-    val theme: ThemeConfig = ThemeConfig(),
+    val theme: ThemeConfig = ThemeConfig.DEFAULT,
     /** 用户保存的自定义混搭主题槽位。 */
     val customThemes: List<CustomThemeSlot> = emptyList(),
     /** 用户自定义/导入的外部 CLI Agent 清单（GUAP v1）。 */
@@ -221,11 +223,7 @@ data class SettingsState(
     }
     fun defaultReasoningSummaryFor(agent: EngineKind): String =
         if (agent.isClaudeFamily) {
-            when (claudeThinkingDisplay) {
-                "omitted" -> "none"
-                "summarized" -> "detailed"
-                else -> "auto"
-            }
+            CLAUDE_DISPLAY_TO_SUMMARY[claudeThinkingDisplay] ?: "auto"
         } else reasoningSummary
 
     val shouldRenderUserMessages: Boolean
@@ -369,13 +367,14 @@ data class SelfBuildConfig(
     val runUnitTests: Boolean = true,
     val watchdogEnabled: Boolean = true,
     val watchdogTimeoutSec: Int = 20,
-    val repoDir: String = "/home/agent/workspace/Solbraid",
+    val repoDir: String = DEFAULT_SELF_BUILD_REPO,
     val androidHome: String = "/home/agent/android-sdk",
     val javaHome: String = "",
     val aapt2Path: String = "",
     val signingPropertiesPath: String = "/home/agent/.galiais/self-build-signing.properties",
     val targetAbis: String = "arm64-v8a",
     val variant: String = "debug",
+    val fastDebugBuild: Boolean = false,
     val gradleHeapMb: Int = 4096,
     val customGradleArgs: String = "",
 ) {
@@ -397,7 +396,7 @@ data class SelfBuildConfig(
         require(variant in SELF_BUILD_VARIANTS) { "请选择有效的构建变体" }
         require(gradleHeapMb in SELF_BUILD_HEAP_OPTIONS) { "请选择有效的 Gradle 内存档位" }
         require(installConfirmMode in SELF_BUILD_CONFIRM_MODES) { "请选择有效的安装确认方式" }
-        require(watchdogTimeoutSec in 10..120) { "看门狗心跳超时需在 10 到 120 秒之间" }
+        require(watchdogTimeoutSec in 10..120) { "启动检查超时应为 10 至 120 秒" }
         val cleanExtra = customGradleArgs.trim()
         require(cleanExtra.length <= 512) { "附加 Gradle 参数不能超过 512 字符" }
         require(!Regex("""[;&|`$()<>\r\n\u0000]""").containsMatchIn(cleanExtra)) { "附加 Gradle 参数包含不允许的特殊字符" }
@@ -431,6 +430,7 @@ data class SelfBuildConfig(
         .put("signingPropertiesPath", signingPropertiesPath)
         .put("targetAbis", targetAbis)
         .put("variant", variant)
+        .put("fastDebugBuild", fastDebugBuild)
         .put("gradleHeapMb", gradleHeapMb)
         .put("customGradleArgs", customGradleArgs)
 
@@ -448,13 +448,14 @@ data class SelfBuildConfig(
                     runUnitTests = obj.optBoolean("runUnitTests", true),
                     watchdogEnabled = obj.optBoolean("watchdogEnabled", true),
                     watchdogTimeoutSec = obj.optInt("watchdogTimeoutSec", 20).coerceIn(10, 120),
-                    repoDir = obj.optString("repoDir", "/home/agent/workspace/Solbraid").ifBlank { "/home/agent/workspace/Solbraid" },
+                    repoDir = obj.optString("repoDir").ifBlank { DEFAULT_SELF_BUILD_REPO },
                     androidHome = obj.optString("androidHome", "/home/agent/android-sdk").ifBlank { "/home/agent/android-sdk" },
                     javaHome = obj.optString("javaHome", ""),
                     aapt2Path = obj.optString("aapt2Path", ""),
                     signingPropertiesPath = obj.optString("signingPropertiesPath", "/home/agent/.galiais/self-build-signing.properties"),
                     targetAbis = obj.optString("targetAbis", "arm64-v8a").takeIf { it in SELF_BUILD_ABIS } ?: "arm64-v8a",
                     variant = obj.optString("variant", "debug").takeIf { it in SELF_BUILD_VARIANTS } ?: "debug",
+                    fastDebugBuild = obj.optBoolean("fastDebugBuild", false),
                     gradleHeapMb = obj.optInt("gradleHeapMb", 4096).takeIf { it in SELF_BUILD_HEAP_OPTIONS } ?: 4096,
                     customGradleArgs = obj.optString("customGradleArgs", ""),
                 )
@@ -468,6 +469,7 @@ data class SelfBuildConfig(
 val SELF_BUILD_ABIS = setOf("arm64-v8a", "arm64-v8a,x86_64")
 val SELF_BUILD_VARIANTS = setOf("debug", "release")
 val SELF_BUILD_HEAP_OPTIONS = setOf(2048, 3072, 4096, 6144)
+private const val DEFAULT_SELF_BUILD_REPO = "/home/agent/workspace/$APP_NAME"
 const val SELF_BUILD_CONFIRM_DIALOG = "dialog"
 const val SELF_BUILD_CONFIRM_AUTO = "auto"
 const val SELF_BUILD_CONFIRM_MANUAL = "manual"
@@ -543,7 +545,10 @@ val WEB_SEARCH_APIS = listOf(
     "searxng" to "SearXNG",
 )
 val WEB_SEARCH_API_IDS = WEB_SEARCH_APIS.map { it.first }.toSet()
-val CLAUDE_THINKING_DISPLAYS = setOf("auto", "summarized", "omitted")
+internal val CLAUDE_DISPLAY_TO_SUMMARY = mapOf(
+    "auto" to "auto", "summarized" to "detailed", "highlights" to "highlights", "omitted" to "none",
+)
+val CLAUDE_THINKING_DISPLAYS = CLAUDE_DISPLAY_TO_SUMMARY.keys
 val CLAUDE_CACHE_TTLS = setOf("5m", "1h")
 val ANTIGRAVITY_PERMISSION_MODES = setOf("default", "accept-edits", "auto", "plan", "bypass")
 val ANTIGRAVITY_EFFORTS = setOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -670,6 +675,7 @@ class AppSettings(context: Context) {
             codexServiceTier = prefs.getString("codex.serviceTier", null),
             codexCollaborationMode = prefs.getString("codex.collaborationMode", "default")?.takeIf { it in CODEX_COLLABORATION_MODES } ?: "default",
             codexWebSearch = prefs.getString("codex.webSearch", null)?.takeIf { it in CODEX_WEB_SEARCH_MODES },
+            codexSearchRoute = prefs.getString("codex.searchRoute", null)?.takeIf { it == "native" || it == "mcp" },
             claudeProviderId = prefs.getString("claude.providerId", null)?.takeIf { it in ids },
             claudeModel = prefs.getString("claude.model", null),
             claudeEffort = prefs.getString("claude.effort", null),
@@ -1060,7 +1066,7 @@ class AppSettings(context: Context) {
 
     /** 添加自定义推理强度档位；若已存在或为内置档位，返回规范化值供直接选中。 */
     fun addCustomReasoningEffort(raw: String): String {
-        val token = normalizeModelOptionToken(raw) ?: error("档位名称仅支持字母、数字及 . _ -（最多 48 字符）")
+        val token = normalizeModelOptionToken(raw) ?: error("档位名称最多 48 个字符，只能使用字母、数字、点、下划线和连字符")
         if (REASONING_EFFORT_VALUES.any { it.equals(token, ignoreCase = true) }) {
             return REASONING_EFFORT_VALUES.first { it.equals(token, ignoreCase = true) }
         }
@@ -1085,7 +1091,7 @@ class AppSettings(context: Context) {
 
     /** 添加自定义速度 / 服务档位（如 ultrafast 之外的自定义服务商档位）；返回规范化值供直接选中。 */
     fun addCustomServiceTier(raw: String): String {
-        val token = normalizeModelOptionToken(raw) ?: error("速度名称仅支持字母、数字及 . _ -（最多 48 字符）")
+        val token = normalizeModelOptionToken(raw) ?: error("速度名称最多 48 个字符，只能使用字母、数字、点、下划线和连字符")
         if (SERVICE_TIER_VALUES.any { it.equals(token, ignoreCase = true) }) {
             return SERVICE_TIER_VALUES.first { it.equals(token, ignoreCase = true) }
         }
@@ -1107,6 +1113,10 @@ class AppSettings(context: Context) {
     }
     fun setCodexCollaborationMode(value: String) { require(value in CODEX_COLLABORATION_MODES); edit { putString("codex.collaborationMode", value) } }
     fun setCodexWebSearch(value: String?) { require(value == null || value in CODEX_WEB_SEARCH_MODES); edit { putOrRemove("codex.webSearch", value) } }
+    fun setCodexSearchRoute(value: String?) {
+        require(value == null || value == "native" || value == "mcp")
+        edit { putOrRemove("codex.searchRoute", value) }
+    }
     fun setClaudeProvider(id: String?) {
         val existing = stateFlow.value.claudeProviderId
         edit {
@@ -1171,7 +1181,7 @@ class AppSettings(context: Context) {
 
     internal fun conversationOptions(key: ConversationKey): ConversationOptions? {
         val raw = prefs.getString(conversationOptionsKey(key), null) ?: return null
-        return try { ConversationOptions.fromJson(JSONObject(raw)) }
+        return try { ConversationOptions.fromJson(JSONObject(raw), key.engine) }
         catch (error: Exception) { throw IllegalStateException("无法读取此会话的模型设置", error) }
     }
 
@@ -1228,6 +1238,20 @@ class AppSettings(context: Context) {
             putString("defaultCwd", nextDefault)
             putString("projects.list", JSONArray(nextList).toString())
             putStringSet("projects.collapsed", stateFlow.value.collapsedProjects - normalized)
+        }
+    }
+
+    internal fun removeExternalProjects(roots: Set<String>) {
+        if (roots.isEmpty()) return
+        fun detached(path: String) = roots.any { path == it || path.startsWith("$it/") }
+        val current = stateFlow.value
+        val remaining = current.projects.filterNot(::detached)
+        val nextDefault = current.defaultCwd.takeUnless(::detached) ?: remaining.firstOrNull() ?: DEFAULT_WORKSPACE
+        edit {
+            putString("defaultCwd", nextDefault)
+            putString("projects.list", JSONArray((remaining + nextDefault).distinct()).toString())
+            putStringSet("projects.collapsed", current.collapsedProjects.filterNotTo(mutableSetOf(), ::detached))
+            putStringSet("claude.trusted", current.trustedProjects.filterNotTo(mutableSetOf(), ::detached))
         }
     }
 
@@ -1394,9 +1418,8 @@ class AppSettings(context: Context) {
         }
     }
 
-    fun resetTheme(keepStyle: Boolean) {
-        val current = stateFlow.value.theme
-        updateTheme { ThemeConfig(style = if (keepStyle) current.style else ThemeConfig.STYLE_GALIAIS, mode = current.mode) }
+    fun resetTheme() {
+        updateTheme { ThemeConfig.DEFAULT.copy(customBackdropPath = it.customBackdropPath) }
     }
 
     /** 保存当前混搭方案为自定义主题槽位（最多保留 20 套）。 */
@@ -1422,7 +1445,7 @@ class AppSettings(context: Context) {
     fun untrust(project: String) = edit { putStringSet("claude.trusted", stateFlow.value.trustedProjects - project) }
 
     fun saveProvider(provider: CustomProvider, apiKey: String? = null, clearKey: Boolean = false, apiKeysPool: List<String>? = null) {
-        require(provider.name.isNotBlank() && provider.name.length <= 80) { "请填写服务商名称（不超过 80 字）" }
+        require(provider.name.isNotBlank() && provider.name.length <= 80) { "请填写服务商名称，最多 80 字" }
         require(Regex("^[a-z0-9_-]{1,64}$", RegexOption.IGNORE_CASE).matches(provider.id)) { "服务商标识无效" }
         val normalizedUrl = validateProviderBaseUrl(provider.baseUrl)
         val trimmedKey = apiKey?.trim()?.takeIf { it.isNotEmpty() }

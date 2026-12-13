@@ -3,6 +3,7 @@ import {randomUUID} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {StringDecoder} from "node:string_decoder";
+import {isDuplicateErrorAgentText, isSoftAgentErrorReply, isSyntheticInterruptMessageText} from "./acp-driver.mjs";
 
 import {AcpStreamStallError} from "./acp-driver.mjs";
 import {piModelEntry, unifiedGatewayModelSpecs} from "./unified-gateway-models.mjs";
@@ -74,7 +75,8 @@ export default function (pi) {
 `;
 
 /** Map Solbraid effort names onto Pi's native thinking-level vocabulary. */
-function piThinkingLevel(value) {  const clean = String(value || "").trim().toLowerCase();
+function piThinkingLevel(value) {
+  const clean = String(value || "").trim().toLowerCase();
   if (!clean || clean === "none" || clean === "default" || clean === "auto") return "off";
   if (clean === "ultra") return "max";
   return PI_THINKING_LEVELS.has(clean) ? clean : "";
@@ -140,6 +142,19 @@ function extractPiToolContentText(payload) {
   }
   if (typeof payload.text === "string") return payload.text;
   return "";
+}
+
+/**
+ * A turn that ended with `errorMessage` is only a failure when the assistant text adds no
+ * value: empty text, a soft error notice, a synthetic interrupt banner, or a duplicate of
+ * the error itself. Anything else is a real reply that should reach the user.
+ */
+function piErrorReplyDominates(text, lastError) {
+  const message = String(text || "");
+  if (!message.trim()) return true;
+  return isSoftAgentErrorReply(message)
+    || isSyntheticInterruptMessageText(message)
+    || isDuplicateErrorAgentText(message, lastError);
 }
 
 function addUsage(target, usage) {
@@ -246,7 +261,7 @@ function buildPiConfigOptions({currentModel, availableModels, thinkingLevel, ava
  * - 复用用户基础目录的 settings/auth/extensions/skills/prompts/mcp/AGENTS.md（软链）
  * - 生成仅含 $SOLBRAID_GATEWAY_TOKEN 占位引用的 models.json（绝不将密钥写入磁盘）
  */
-export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, providerInfo, gatewayConfig, sessionId, modelId}) {
+export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, providerInfo, gatewayConfig, sessionId, modelId, agentId = "pi"}) {
   fs.mkdirSync(overlayDir, {recursive: true, mode: 0o700});
   const sharedNames = [
     "settings.json",
@@ -288,7 +303,7 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
     route = "openai-responses";
     authHeader = true;
   }
-  const baseUrl = `http://127.0.0.1:${gatewayConfig.port}/${route}/${encodeURIComponent(providerInfo.id)}${sidSeg}`;
+  const baseUrl = `http://127.0.0.1:${gatewayConfig.port}/${route}/${encodeURIComponent(providerInfo.id)}${sidSeg}/profile/${encodeURIComponent(agentId)}`;
   const specs = unifiedGatewayModelSpecs(providerInfo);
   if (modelId && !specs.some(spec => spec.id === modelId)) {
     specs.unshift({id: modelId, name: modelId, contextWindow: null, maxOutputTokens: null, inputTypes: [], supportsReasoning: false, efforts: []});
@@ -296,7 +311,7 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
   const modelsJson = {
     providers: {
       solbraid: {
-        name: providerInfo?.name || "Solbraid Gateway",
+        name: providerInfo?.name || "PurrCat Gateway",
         baseUrl,
         apiKey: "$SOLBRAID_GATEWAY_TOKEN",
         api,
@@ -434,6 +449,7 @@ export class PiRpcDriver {
       const safeSid = String(this._sessionId || randomUUID()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
       const overlayDir = path.join(baseAgentDir, ".solbraid-sessions", safeSid);
       const prepared = await preparePiGatewayAgentDir({
+        agentId: this.agentId,
         baseAgentDir,
         overlayDir,
         providerInfo: this.providerInfo,
@@ -601,6 +617,7 @@ export class PiRpcDriver {
         this.pending.delete(id);
         reject(error);
       }
+
     });
   }
 
@@ -612,7 +629,7 @@ export class PiRpcDriver {
       const entry = this.pending.get(id);
       this.pending.delete(id);
       clearTimeout(entry.timer);
-      if (record.success === false) entry.reject(new Error(String(record.error || `Pi RPC ${record.command || ""} 失败`)));
+      if (record.success === false) entry.reject(new Error(String(record.error || `Pi RPC 命令失败 · ${record.command || ""}`)));
       else entry.resolve(record.data ?? null);
       return;
     }
@@ -944,7 +961,7 @@ export class PiRpcDriver {
 
   async prompt(sessionId, promptPayload, options = {}) {
     await this.start();
-    if (this.activePrompt) throw new Error("Pi 正在处理上一轮请求");
+    if (this.activePrompt) throw new Error("Pi 正在执行任务，可用 steer 补充指令或用 follow_up 排队");
     const converted = Array.isArray(promptPayload)
       ? toPiPrompt(promptPayload)
       : {
@@ -1018,7 +1035,7 @@ export class PiRpcDriver {
   async finalizePrompt(run, aborted) {
     if (run.finished) return;
     if (aborted || run.aborted) run.cancelled = true;
-    if (run.lastError && !run.cancelled) {
+    if (run.lastError && !run.cancelled && piErrorReplyDominates(run.text, run.lastError)) {
       this.failPrompt(run, new Error(run.lastError));
       return;
     }
@@ -1043,7 +1060,7 @@ export class PiRpcDriver {
         };
         this.emit({sessionUpdate: "usage_update", used: contextUsage.used, size: contextUsage.size});
       }
-      if (run.lastError) {
+      if (run.lastError && piErrorReplyDominates(run.text, run.lastError)) {
         run.reject(new Error(run.lastError));
         return;
       }

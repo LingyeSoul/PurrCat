@@ -1,5 +1,10 @@
 package com.galiais.agent.ui.files
 
+import com.galiais.agent.ui.SolTheme
+import com.galiais.agent.ui.Surface
+import com.galiais.agent.ui.Text
+import com.galiais.agent.ui.SolIcon
+import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.CompactActionButton
 
 import androidx.compose.foundation.BorderStroke
@@ -18,10 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -32,11 +33,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.galiais.agent.engine.fs.FileNode
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.engine.fs.FileTab
 import com.galiais.agent.engine.fs.MountedSafTree
+import com.galiais.agent.engine.fs.externalDisplayPath
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.ui.CrispCard
 import com.galiais.agent.ui.D
@@ -44,7 +45,6 @@ import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.GaliaisSheet
 import com.galiais.agent.ui.Hairline
-import com.galiais.agent.ui.Mono
 import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.SectionLabel
 import com.galiais.agent.ui.TagPill
@@ -67,6 +67,7 @@ internal fun FileActionSheet(
     onCompress: () -> Unit,
     onExtract: (() -> Unit)?,
     onProperties: () -> Unit,
+    onQuickShare: (() -> Unit)? = null,
     onReference: (() -> Unit)?,
     onStartMultiSelect: () -> Unit,
     onDelete: () -> Unit,
@@ -89,16 +90,16 @@ internal fun FileActionSheet(
                     modifier = Modifier.size(42.dp).clip(D.shape(11.dp)).background(bg),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                    SolIcon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(node.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(node.name, style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val meta = buildString {
                         append(node.scope.shortLabel)
                         if (!node.isDirectory) append(" · ").append(formatFileSize(node.size))
                         if (node.permissions.isNotBlank()) append(" · ").append(node.permissions)
                     }
-                    Text(meta, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(meta, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
 
@@ -140,6 +141,10 @@ internal fun FileActionSheet(
                     Hairline(Modifier.padding(start = 46.dp))
                     SheetActionRow("属性 · 权限 · SELinux · 哈希", GaliaisIcons.Info) { onDismiss(); onProperties() }
                 }
+                onQuickShare?.let { share ->
+                    Hairline(Modifier.padding(start = 46.dp))
+                    SheetActionRow("局域网扫码传输", GaliaisIcons.QrCode, tint = G.accent) { onDismiss(); share() }
+                }
                 onReference?.let { ref ->
                     Hairline(Modifier.padding(start = 46.dp))
                     SheetActionRow("在 AI 会话中引用", GaliaisIcons.AtSign, tint = G.accent) { onDismiss(); ref() }
@@ -174,6 +179,7 @@ internal fun CreateAndImportSheet(
     onCreateSymlink: (() -> Unit)?,
     onBookmarkDir: () -> Unit,
     onExportDirZip: () -> Unit,
+    directAction: SafWorkspaceAction? = null,
     onSyncSafToWorkspace: (() -> Unit)? = null,
     onOpenSafMirror: (() -> Unit)? = null,
     onPushWorkspaceToSaf: (() -> Unit)? = null,
@@ -195,8 +201,8 @@ internal fun CreateAndImportSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("新建与导入", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
-                Text("${scope.shortLabel} · $displayPath", fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("新建与导入", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
+                Text("${scope.shortLabel} · $displayPath", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
 
             // 第一排 3 格核心高频动作
@@ -208,34 +214,41 @@ internal fun CreateAndImportSheet(
 
             SectionLabel("外部存储导入与挂载")
             CrispCard(padding = PaddingValues(0.dp)) {
-                SheetActionRow("上传整个文件夹（递归保留结构）", GaliaisIcons.Folders) { onDismiss(); onUploadFolderTree() }
+                SheetActionRow("上传文件夹并保留目录结构", GaliaisIcons.Folders) { onDismiss(); onUploadFolderTree() }
                 Hairline(Modifier.padding(start = 46.dp))
                 SheetActionRow("选择 ZIP 并自动解压导入", GaliaisIcons.Archive) { onDismiss(); onUploadZipExtract() }
                 Hairline(Modifier.padding(start = 46.dp))
-                SheetActionRow("挂载外部手机目录 (SAF 持久直读)", GaliaisIcons.FolderSearch) { onDismiss(); onMountSafTree() }
+                SheetActionRow("挂载外部目录", GaliaisIcons.FolderSearch) { onDismiss(); onMountSafTree() }
             }
 
             if (onSyncSafToWorkspace != null || onOpenSafMirror != null || onPushWorkspaceToSaf != null || onUnmountSaf != null) {
-                SectionLabel("已挂载外部目录桥接")
+                SectionLabel("外部工作区")
                 CrispCard(padding = PaddingValues(0.dp)) {
                     var needSep = false
+                    directAction?.takeIf { it.enabled }?.let { action ->
+                        action.label?.let { label ->
+                            SheetActionRow(label, GaliaisIcons.Link, tint = G.accent) { onDismiss(); action.onClick() }
+                            needSep = true
+                        }
+                    }
                     onSyncSafToWorkspace?.let { sync ->
-                        SheetActionRow("同步到 Linux 工作区（供 AI / 终端读写）", GaliaisIcons.Folders, tint = G.accent) { onDismiss(); sync() }
+                        if (needSep) Hairline(Modifier.padding(start = 46.dp))
+                        SheetActionRow("同步整个挂载目录到副本", GaliaisIcons.Folders) { onDismiss(); sync() }
                         needSep = true
                     }
                     onOpenSafMirror?.let { openMirror ->
                         if (needSep) Hairline(Modifier.padding(start = 46.dp))
-                        SheetActionRow("打开工作区镜像目录", GaliaisIcons.FolderSearch) { onDismiss(); openMirror() }
+                        SheetActionRow("打开副本", GaliaisIcons.FolderSearch) { onDismiss(); openMirror() }
                         needSep = true
                     }
                     onPushWorkspaceToSaf?.let { push ->
                         if (needSep) Hairline(Modifier.padding(start = 46.dp))
-                        SheetActionRow("将工作区改动写回此外部目录", GaliaisIcons.Upload) { onDismiss(); push() }
+                        SheetActionRow("将副本写回原目录", GaliaisIcons.Upload) { onDismiss(); push() }
                         needSep = true
                     }
                     onUnmountSaf?.let { unmount ->
                         if (needSep) Hairline(Modifier.padding(start = 46.dp))
-                        SheetActionRow("卸载此外部挂载目录", GaliaisIcons.Trash, tint = G.danger) { onDismiss(); unmount() }
+                        SheetActionRow("卸载此外部目录", GaliaisIcons.Trash, tint = G.danger) { onDismiss(); unmount() }
                     }
                 }
             }
@@ -244,7 +257,7 @@ internal fun CreateAndImportSheet(
             CrispCard(padding = PaddingValues(0.dp)) {
                 var needSep = false
                 onCreateSymlink?.let { symlink ->
-                    SheetActionRow("创建符号链接 (ln -s)", GaliaisIcons.Link) { onDismiss(); symlink() }
+                    SheetActionRow("创建符号链接", GaliaisIcons.Link) { onDismiss(); symlink() }
                     needSep = true
                 }
                 if (needSep) Hairline(Modifier.padding(start = 46.dp))
@@ -298,8 +311,8 @@ internal fun TabManagerSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("多标签页 (${tabs.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink, modifier = Modifier.weight(1f))
-                CompactActionButton(text = "+ 新建标签", primary = true, onClick = { onOpenNewTab(); onDismiss() })
+                Text("多标签页 · ${tabs.size}", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink, modifier = Modifier.weight(1f))
+                CompactActionButton(text = "新建标签", icon = GaliaisIcons.Add, primary = true, onClick = { onOpenNewTab(); onDismiss() })
             }
             CrispCard(padding = PaddingValues(0.dp)) {
                 tabs.forEachIndexed { idx, tab ->
@@ -318,7 +331,7 @@ internal fun TabManagerSheet(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     tab.displayTitle(safTrees),
-                                    style = MaterialTheme.typography.titleSmall,
+                                    style = SolTheme.typography.titleSmall,
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                     color = G.ink,
                                     maxLines = 1,
@@ -330,7 +343,7 @@ internal fun TabManagerSheet(
                             val readablePath = remember(tab.path, safTrees) {
                                 buildPathBreadcrumbs(tab.path, safTrees).joinToString(" / ") { it.first }
                             }
-                            Text(if (tab.path.startsWith("saf://")) readablePath else tab.path, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(if (tab.path.startsWith("saf://")) readablePath else safTrees.externalDisplayPath(tab.path) ?: tab.path, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (tabs.size > 1) {
                             CompactActionButton(text = "关闭", danger = true, onClick = { onCloseTab(tab.id) })
@@ -339,7 +352,7 @@ internal fun TabManagerSheet(
                 }
             }
             Spacer(Modifier.height(2.dp))
-            PrimaryPillButton("+ 在当前位置打开新标签页", modifier = Modifier.fillMaxWidth(), onClick = { onOpenNewTab(); onDismiss() })
+            PrimaryPillButton("在当前位置打开新标签页", icon = GaliaisIcons.Add, modifier = Modifier.fillMaxWidth(), onClick = { onOpenNewTab(); onDismiss() })
         }
     }
 }
@@ -365,8 +378,8 @@ private fun QuickTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-            Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            SolIcon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+            Text(label, style = SolTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -383,7 +396,7 @@ private fun SheetActionRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = if (tint == G.ink) G.inkMuted else tint, modifier = Modifier.size(18.dp))
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = tint, modifier = Modifier.weight(1f))
+        SolIcon(icon, contentDescription = null, tint = if (tint == G.ink) G.inkMuted else tint, modifier = Modifier.size(18.dp))
+        Text(label, style = SolTheme.typography.bodyMedium, color = tint, modifier = Modifier.weight(1f))
     }
 }

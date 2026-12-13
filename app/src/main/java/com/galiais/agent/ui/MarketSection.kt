@@ -8,9 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -25,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentPluginEntry
 import com.galiais.agent.engine.MarketMcpListing
@@ -267,7 +263,7 @@ fun MarketSection(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     "在线市场需要本地运行环境，请先启动环境后重试。",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = SolTheme.typography.bodySmall,
                     color = G.inkMuted,
                     modifier = Modifier.weight(1f),
                 )
@@ -279,12 +275,12 @@ fun MarketSection(
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(GaliaisIcons.Plug, contentDescription = null, tint = G.accent, modifier = Modifier.size(18.dp))
+                SolIcon(GaliaisIcons.Plug, contentDescription = null, tint = G.accent, modifier = Modifier.size(18.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("在线市场", style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+                    Text("在线市场", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
                     Text(
                         "技能来自 skills.sh 榜单与 GitHub SKILL.md，MCP 来自官方 Registry，插件通过各 Agent 自己的安装器写入原生配置。",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = SolTheme.typography.bodySmall,
                         color = G.inkMuted,
                     )
                 }
@@ -308,7 +304,7 @@ fun MarketSection(
 
     if (loading) GaliaisProgressBar(thin = true)
     if (warning.isNotBlank()) {
-        Text(warning, style = MaterialTheme.typography.bodySmall, color = G.warning, fontFamily = Mono, fontSize = 11.sp)
+        Text(warning, style = SolTheme.typography.labelSmall, color = G.warning, fontFamily = Mono)
     }
     val visibleInstalled = if (installedAgent == agent) installedPlugins else emptyList()
     val shownSkills = skills.take(visibleCount)
@@ -318,7 +314,7 @@ fun MarketSection(
     if (error.isNotBlank()) {
         CrispCard(background = G.dangerTint, padding = PaddingValues(12.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(error, style = MaterialTheme.typography.bodySmall, color = G.danger)
+                Text(error, style = SolTheme.typography.bodySmall, color = G.danger)
                 CompactActionButton(text = "重试", danger = true, onClick = { reload() })
             }
         }
@@ -327,7 +323,7 @@ fun MarketSection(
     when (kind) {
         "skill" -> {
             SectionHeader("技能市场") {
-                Text("${skills.size} 个结果", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                Text("${skills.size} 个结果", style = SolTheme.typography.labelSmall, color = G.inkMuted)
             }
             if (!loading && skills.isEmpty() && error.isBlank()) {
                 EmptyStateView(
@@ -345,13 +341,13 @@ fun MarketSection(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(listing.name, style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        Text(listing.name, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                         TagPill(listing.source, fg = G.inkMuted, bg = G.surfaceSubtle)
                                     }
                                     if (listing.description.isNotBlank()) {
-                                        Text(listing.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(listing.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
-                                    Text("${listing.repo}/${listing.path}".trimEnd('/'), fontFamily = Mono, fontSize = 11.sp, color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${listing.repo}/${listing.path}".trimEnd('/'), style = SolTheme.typography.labelSmall, fontFamily = Mono, color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 if (installed) {
                                     TagPill("已安装", fg = G.success, bg = G.successTint)
@@ -376,7 +372,7 @@ fun MarketSection(
 
         "mcp" -> {
             SectionHeader("MCP 在线市场") {
-                Text("${mcps.size} 个结果", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                Text("${mcps.size} 个结果", style = SolTheme.typography.labelSmall, color = G.inkMuted)
             }
             if (!loading && mcps.isEmpty() && error.isBlank()) {
                 EmptyStateView(
@@ -394,16 +390,16 @@ fun MarketSection(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(listing.name, style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        Text(listing.name, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                         TagPill(listing.transport.uppercase(), fg = G.inkMuted, bg = G.surfaceSubtle)
                                         if (listing.version.isNotBlank()) TagPill("v${listing.version}", fg = G.inkMuted, bg = G.surfaceSubtle)
                                     }
                                     if (listing.description.isNotBlank()) {
-                                        Text(listing.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(listing.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                     val endpoint = if (listing.transport == "http") listing.url.orEmpty()
                                     else listOfNotNull(listing.command, listing.args.joinToString(" ").takeIf { it.isNotBlank() }).joinToString(" ")
-                                    Text(endpoint, fontFamily = Mono, fontSize = 11.sp, color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(endpoint, style = SolTheme.typography.labelSmall, fontFamily = Mono, color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 if (installed) {
                                     TagPill("已安装", fg = G.success, bg = G.successTint)
@@ -440,11 +436,11 @@ fun MarketSection(
 
         else -> {
             SectionHeader("${marketAgentLabel(agent)} 插件市场") {
-                Text("${plugins.size} 个结果", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                Text("${plugins.size} 个结果", style = SolTheme.typography.labelSmall, color = G.inkMuted)
             }
             Text(
                 "插件通过 ${marketAgentLabel(agent)} 自己的安装器写入原生注册表；运行中的会话可能需要重新启动。",
-                style = MaterialTheme.typography.bodySmall,
+                style = SolTheme.typography.bodySmall,
                 color = G.inkSubtle,
             )
             if (!loading && plugins.isEmpty() && error.isBlank()) {
@@ -463,11 +459,11 @@ fun MarketSection(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(listing.name, style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        Text(listing.name, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                         if (listing.version.isNotBlank()) TagPill("v${listing.version}", fg = G.inkMuted, bg = G.surfaceSubtle)
                                     }
                                     if (listing.description.isNotBlank()) {
-                                        Text(listing.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(listing.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         if (listing.marketplace.isNotBlank()) TagPill(listing.marketplace, fg = G.inkMuted, bg = G.surfaceSubtle)
@@ -503,11 +499,11 @@ fun MarketSection(
             }
 
             SectionHeader("已安装的 ${marketAgentLabel(agent)} 插件") {
-                Text("${visibleInstalled.size} 个", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                Text("${visibleInstalled.size} 个", style = SolTheme.typography.labelSmall, color = G.inkMuted)
             }
             if (visibleInstalled.isEmpty()) {
                 CrispCard {
-                    Text("尚未安装原生插件。安装后会写入该 Agent 自己的插件注册表。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                    Text("尚未安装原生插件。安装后会写入该 Agent 自己的插件注册表。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
             } else {
                 CrispCard(padding = PaddingValues(0.dp)) {
@@ -519,12 +515,12 @@ fun MarketSection(
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(entry.name, style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(entry.name, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     if (entry.version.isNotBlank()) TagPill("v${entry.version}", fg = G.inkMuted, bg = G.surfaceSubtle)
                                     if (!entry.enabled) TagPill("已停用", fg = G.inkMuted, bg = G.surfaceSubtle)
                                 }
                                 if (entry.description.isNotBlank()) {
-                                    Text(entry.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(entry.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                             CompactActionButton(text = "卸载", danger = true, enabled = !busy, onClick = { pendingUninstall = agent to entry })
@@ -576,7 +572,7 @@ fun MarketSection(
         ) {
             Text(
                 "将从 ${marketAgentLabel(targetAgent)} 的原生插件注册表中移除「${entry.name}」。",
-                style = MaterialTheme.typography.bodyMedium,
+                style = SolTheme.typography.bodyMedium,
                 color = G.inkMuted,
             )
         }
@@ -603,7 +599,7 @@ private fun MarketInstallDialog(
         onConfirm = { onConfirm(if (targetAll) listOf("all") else selectedTargets.toList(), scopeValue) },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+            Text(subtitle, style = SolTheme.typography.bodySmall, color = G.inkMuted)
             TargetAgentsPicker(
                 targetAll = targetAll,
                 selectedTargets = selectedTargets,

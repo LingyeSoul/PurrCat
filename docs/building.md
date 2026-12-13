@@ -14,8 +14,8 @@
 获取源码：
 
 ```sh
-git clone https://github.com/LingyeSoul/Solbraid.git
-cd Solbraid
+git clone https://github.com/LingyeSoul/PurrCat.git
+cd PurrCat
 ```
 
 ## 准备运行时组件
@@ -25,13 +25,15 @@ cd Solbraid
 | 目录 | 内容 |
 | --- | --- |
 | `downloads/offline/arm64-v8a/` | `native.arm64-v8a` 中标记为 `source: "offline"` 的文件 |
-| `downloads/runtime/` | `sdk`、`plan` 和 `terminal` 指定的归档 |
+| `downloads/runtime/` | `plan` 和 `terminal` 指定的归档 |
+
+标记为 `download` 的 Agent 和配套 Claude SDK 仅在用户选择安装后下载。打包不需要这些文件。即使本地仍有旧版文件，打包任务也会排除它们。
 
 保留清单中的文件名和归档格式。构建任务会检查文件大小、摘要和打包内容；缺少文件或校验不符会导致构建失败。
 
 ### 使用下载脚本
 
-[组件下载脚本](../.github/scripts/fetch-components.cjs)从上游下载可直接获取的 CLI、Node.js、ripgrep、SDK 和终端组件。项目封装的 Ubuntu 根文件系统、安装工具、npm 和 Plan 归档另行存放。
+[组件下载脚本](../.github/scripts/fetch-components.cjs)从上游下载可直接获取的 Node.js、ripgrep 和终端组件。项目封装的 Ubuntu 根文件系统、安装工具、npm 和 Plan 归档另行存放。
 
 默认情况下，脚本从本仓库的 `ci-components` Release 草稿获取项目归档。使用此方式需要安装并登录 GitHub CLI（`gh`），且账号具有该仓库的写入权限；公开仓库的匿名访问权限不能读取 Release 草稿。脚本还会调用 `curl`、`tar` 和 `unzip`。
 
@@ -47,7 +49,7 @@ node .github/scripts/fetch-components.cjs
 
 将环境变量 `COMPONENTS_URL` 设为镜像根目录，再运行下载脚本。该地址须使用 HTTPS，且不得包含用户名、密码、查询参数或片段。脚本仍从上游获取具有官方来源的组件，并对下载结果进行摘要校验。
 
-## 调试构建
+## 普通构建
 
 准备好运行时组件后，执行对应平台的命令：
 
@@ -64,7 +66,54 @@ app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 
 使用 `:app:testDebugUnitTest` 运行 Android 模块的本地单元测试。
 
+默认 Debug 和 Release 均启用 R8 与资源裁剪。普通包保留业务页面、插件和主题使用的组件与图标。若组件目录、示例、注册表、图鉴或验收代码未被移除，R8 检查会使构建失败。
+
+## 快速构建
+
+在「设置 → 本机构建 APK」选择 Debug，开启「快速构建」。此选项默认关闭，只对本机 Debug 生效。快速包沿用调试签名和应用 ID，保留单元测试设置及 APK 内容校验。它跳过 R8 和资源裁剪，可能包含未使用的开发代码与图标。分发前请关闭快速构建或使用 Release。
+
+已配置本机签名的 Linux 环境可以在仓库根目录运行同一流程。
+
+```sh
+bash runtime/self-build-apk.sh build --repo "$PWD" --abi arm64-v8a --fast
+```
+
+首次编译会生成缓存。反复修改界面时，保持构建参数一致并保留 `.gradle` 和 `app/build`。脚本的 `elapsedSeconds` 从启动构建计至 APK 摘要计算完成。无改动重建、修改源码后的增量构建和首次构建应分别计时。
+
+本机构建复用 Gradle 进程，空闲五分钟后自动退出。需要立即释放进程时，可在本次命令前设置 `SOLBRAID_GRADLE_NO_DAEMON=1`。
+
+## 界面开发与验收
+
+组件源码与图标共用一份。按需选择构建参数，无须搬移文件或维护打包清单。
+
+| 用途 | Debug 构建参数 | 应用 ID |
+| --- | --- | --- |
+| 日常使用 | 无 | `com.galiais.agent` |
+| 查看组件库和图标图鉴 | `-PsolbraidDesignTools=true` | `com.galiais.agent.design` |
+| [设备验收](device-testing.md) | `-PsolbraidDeviceAcceptance=true` | `com.galiais.agent.acceptance` |
+
+开发版和验收版默认关闭裁剪。两者可以和普通版并存。Release 忽略设计工具与验收开关。
+
+```sh
+bash gradlew :app:assembleDebug -PsolbraidAbis=arm64-v8a -PsolbraidDesignTools=true
+```
+
+普通 Debug 默认不可附加调试器。传入 `-PsolbraidDebuggable=true` 可调试。显式关闭 R8 的调试包可能保留未调用的代码与图形，不能用于核对裁剪结果。
+
 ## 正式签名与构建
+
+Debug、自构建和 Release 均使用各自的原证书同时生成 V1、V2、V3 签名。每次打包后，Gradle 校验三种签名且要求只有一个签名者。升级正式包时要比对新旧证书的 SHA-256，不能用调试密钥替换。
+
+官方发布证书的 SHA-256 为 `d3a8007725d49e156ed0e47904aa6c1568bdb847c94dd4a8a6deb9f4edf4f844`。官方仓库的工作流校验此指纹，派生项目可用自己的证书。
+
+可使用 SDK Build Tools 单独复核。校验下限设为 API 23 可检查完整的 JAR 签名链，应用最低系统版本仍为 API 28。
+
+```sh
+apk=app/build/outputs/apk/release/app-arm64-v8a-release.apk
+tools="$ANDROID_HOME/build-tools/36.0.0"
+"$tools/apksigner" verify --min-sdk-version 23 --verbose --print-certs "$apk"
+"$tools/zipalign" -c -P 16 4 "$apk"
+```
 
 Release 构建需要独立的签名密钥库和 Java properties 配置文件。配置须包含以下字段：
 
@@ -84,6 +133,13 @@ Release 构建需要独立的签名密钥库和 Java properties 配置文件。�
 | Linux / macOS | `bash gradlew :app:assembleRelease -PsolbraidAbis=arm64-v8a` |
 | Windows PowerShell | `.\gradlew.bat :app:assembleRelease -PsolbraidAbis=arm64-v8a` |
 
+同时执行单元测试和打包时，使用与发布工作流一致的命令，避免额外编译 Debug。
+
+```sh
+bash gradlew :app:testReleaseUnitTest :app:assembleRelease \
+  -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false -PsolbraidAbis=arm64-v8a --max-workers=2
+```
+
 输出文件：
 
 ```text
@@ -92,10 +148,10 @@ app/build/outputs/apk/release/app-arm64-v8a-release.apk
 
 ## GitHub Actions 发布
 
-[Android 工作流](../.github/workflows/android.yml)在推送以 `v` 开头的 SemVer 标签时运行，例如 `v1.0.0`。工作流执行单元测试和 Release 构建，检查安装包签名与打包内容，并向对应 GitHub Release 上传以下文件：
+[Android 工作流](../.github/workflows/android.yml)在推送以 `v` 开头的 SemVer 标签时运行，例如 `v1.0.0`。单元测试和打包共用 Release 编译结果。跨任务缓存只保存 Gradle 发行包和依赖。工作流校验签名和包内容后，上传两个文件。
 
-- `Solbraid-<tag>-arm64-v8a.apk`
-- `Solbraid-<tag>-arm64-v8a.apk.sha256`
+- `PurrCat-<tag>-arm64-v8a.apk`
+- `PurrCat-<tag>-arm64-v8a.apk.sha256`
 
 `v1.1.0-rc.1` 等预发布标签会生成标记为预发布的 Release。
 
@@ -110,22 +166,26 @@ app/build/outputs/apk/release/app-arm64-v8a-release.apk
 
 组件默认取自 `ci-components` Release 草稿。使用镜像时，在 Actions Variables 中设置 `SOLBRAID_COMPONENTS_URL`；工作流会将其传给下载脚本的 `COMPONENTS_URL` 环境变量。
 
-### 重新构建已发布版本
+### 按标签重新构建
 
-在 Actions 中手动运行 Android 工作流，选择 `main` 分支并填写已发布版本的标签。工作流使用该标签的应用源码和组件清单，以及 `main` 上此次工作流对应的组件下载脚本。构建成功后，同名 Release 中内容不同的 APK 和校验文件会被替换。
+在 Actions 中手动运行 Android 工作流，选择 `main` 分支并填写版本标签。工作流从标签读取应用源码和组件清单，从 `main` 读取组件下载脚本。构建期间标签指向发生变化时，工作流会停止发布。
+
+首次发布失败时，只有已合入 `main` 的提交可以补建。工作流会核对原标签、提交和自动构建失败记录。补建成功后创建 Release，无需重新打标签。草稿版本不支持补建。
+
+对于已发布版本，工作流只替换内容有变化的 APK 和校验文件。更名前的版本沿用 Solbraid 文件名和发布标题。
 
 ### 发布说明
 
 版本说明保存在 `docs/releases/<tag>.md`。写作约定见[贡献指南](../CONTRIBUTING.md#发布说明)，正文同步由[发布说明工作流](../.github/workflows/release-notes.yml)处理。
 
-## 更新内置组件
+## 更新组件清单
 
 组件版本、下载来源和摘要统一维护在[组件清单](../runtime/components.json)中：
 
-- `engines`：Claude Code 与 Antigravity 的参考版本。Codex 不随 APK 打包，由首次启动引导在应用内下载安装。
+- `engines`：三个原生 Agent 首次安装的推荐版本。Codex 与 Code Mode Host 使用同一版本。
 - `buildComponents.arm64-v8a`：上游下载地址、归档成员、组件版本或安装工具的软件包版本。下载地址中的 `{version}` 由脚本替换。
-- `native.arm64-v8a`：最终打包文件的大小和 SHA-256。
-- `sdk`、`plan`、`terminal`：SDK、Plan 和 xterm 组件的归档名称、版本与摘要。
+- `native.arm64-v8a`：各组件的安装方式、文件大小和 SHA-256。
+- `sdk`、`plan`、`terminal`：Claude SDK、Plan 和 xterm 的归档名称、版本与摘要。Claude SDK 与 Claude Code 配套安装。
 
 升级时同步更新下载来源、归档摘要及最终文件信息。对于项目封装的组件，先将匹配清单的文件放入 `downloads/`，再打包：
 

@@ -1,5 +1,8 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolBanner
+import com.galiais.agent.ui.ds.SolTone
+import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -7,12 +10,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -33,125 +35,89 @@ fun CliUpdateControls(
     showVersionLine: Boolean = true,
     onlyWhenActionable: Boolean = false,
 ) {
-    if (agentId !in setOf("codex", "claude", "antigravity")) return
     val updater = app.conversations.cliUpdates
-    val states by updater.states.collectAsState()
+    val states = updater.states.collectAsState()
     val runtime by app.runtime.snapshot.collectAsState()
     val restarting by updater.restarting.collectAsState()
     val reloadingEngine by updater.reloadingEngine.collectAsState()
     val isThisReloading = reloadingEngine == agentId
     val supportsHotReload = agentId in setOf("codex", "claude")
-    val state = states[agentId]
-    val notInstalled = state?.installedVersion.isNullOrBlank() == true
-    val isWorking = state?.working == true
-    val agentLabel = when (agentId) {
-        "codex" -> "Codex"
-        "claude" -> "Claude Code"
-        else -> "Antigravity"
-    }
-    val anyInstall = states.values.any { it.installing }
+    val state = remember(states, agentId) { derivedStateOf { states.value[agentId] } }.value
+    val anyInstall by remember(states) { derivedStateOf { states.value.values.any { it.installing } } }
     val scope = rememberCoroutineScope()
     var confirmInstall by remember { mutableStateOf(false) }
     var confirmRestart by remember { mutableStateOf(false) }
     var changelogText by remember { mutableStateOf<String?>(null) }
     var loadingChangelog by remember { mutableStateOf(false) }
-    LaunchedEffect(runtime.ready, agentId) {
-        if (runtime.ready && state == null) {
+    val navSettled = rememberNavTransitionSettled(key = "cli-upd:$agentId")
+    LaunchedEffect(runtime.ready, agentId, navSettled) {
+        if (runtime.ready && state == null && navSettled) {
             try { updater.refresh() }
             catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) { app.conversations.notify("读取版本状态失败：" + (error.message ?: "请重试")) }
         }
     }
     val hasActionable = state != null && (
-        state.updateAvailable || state.pendingRestart || state.working || state.error != null || notInstalled || isThisReloading
+        state.missing || state.updateAvailable || state.pendingRestart || state.working || state.error != null || isThisReloading
     )
     if (onlyWhenActionable && !hasActionable && !showCheck) return
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         state?.let {
-            if (showVersionLine) {
+            if (showVersionLine && !it.working && !it.pendingRestart && !isThisReloading) {
                 Text(
-                    if (it.installedVersion.isBlank()) "尚未安装"
-                    else "当前版本 ${it.currentVersion}",
-                    style = MaterialTheme.typography.bodySmall,
+                    if (it.missing) "未安装" else "已安装 ${it.installedVersion}",
+                    style = SolTheme.typography.bodySmall,
                     color = G.inkMuted,
                 )
             }
             if (isThisReloading) {
-                Text("正在加载 ${it.installedVersion}…", style = MaterialTheme.typography.bodySmall, color = G.accent)
+                Text("正在加载 ${it.installedVersion}…", style = SolTheme.typography.bodySmall, color = G.accent)
             } else if (it.pendingRestart) {
                 Text(
                     if (supportsHotReload) "已安装 ${it.installedVersion}，重新加载引擎后生效" else "已安装 ${it.installedVersion}，重启后生效",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = SolTheme.typography.bodySmall,
                     color = G.accent,
                 )
-            } else if (it.latestVersion != null && it.error == null) {
-                if (it.updateAvailable || showVersionLine) {
+            } else if (!it.working && it.latestVersion != null && it.error == null) {
+                if (showVersionLine || it.updateAvailable && !it.missing) {
                     Text(
-                        if (it.latestVersion == it.installedVersion) "已是最新版本" else "最新发布 " + it.latestVersion,
-                        style = MaterialTheme.typography.bodySmall,
+                        if (it.missing && it.checkedAt == null) "推荐版本 " + it.latestVersion else if (it.latestVersion == it.installedVersion) "已是最新版本" else "最新发布 " + it.latestVersion,
+                        style = SolTheme.typography.bodySmall,
                         color = if (it.updateAvailable) G.accent else G.inkMuted,
                     )
                 }
             }
             if (it.working) {
-                val dlInfo = if (it.phase == "downloading") {
-                    val doneMb = String.format(Locale.ROOT, "%.1f", it.downloadedBytes / 1048576.0)
-                    val totalPart = it.totalBytes?.takeIf { t -> t > 0L }?.let { total ->
-                        val totalMb = String.format(Locale.ROOT, "%.1f", total / 1048576.0)
-                        val pct = ((it.downloadedBytes * 100L) / total).coerceIn(0L, 100L)
-                        " $doneMb / $totalMb MB ($pct%)"
-                    } ?: " $doneMb MB"
-                    val speedPart = when {
-                        it.speedBytesPerSec >= 1048576L -> " · " + String.format(Locale.ROOT, "%.1f MB/s", it.speedBytesPerSec / 1048576.0)
-                        it.speedBytesPerSec >= 1024L -> " · ${it.speedBytesPerSec / 1024L} KB/s"
-                        else -> ""
-                    }
-                    "$totalPart$speedPart"
-                } else ""
-                Text(
-                    it.label + dlInfo,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = G.accent,
-                )
-                it.detail?.takeIf { d -> d.isNotBlank() }?.let { detailText ->
-                    Text(detailText, style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-                }
-                GaliaisProgressBar(
-                    progress = if (it.phase == "downloading" && (it.totalBytes ?: 0) > 0)
-                        (it.downloadedBytes.toFloat() / it.totalBytes!!.toFloat()).coerceIn(0f, 1f) else null,
-                )
+                CliInstallProgress(it)
             } else if (it.cachedBytes > 0L && it.updateAvailable && it.error == null) {
                 val cachedMb = String.format(Locale.ROOT, "%.1f", it.cachedBytes / 1048576.0)
                 val totalHint = it.totalBytes?.takeIf { t -> t > 0L }?.let { t ->
                     " / " + String.format(Locale.ROOT, "%.1f MB", t / 1048576.0)
                 } ?: " MB"
-                Text("已保留断点缓存 $cachedMb$totalHint，点击继续下载", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text("已保留断点缓存 $cachedMb$totalHint，点击继续下载", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
-            it.error?.let { message -> Text(message, style = MaterialTheme.typography.bodySmall, color = G.danger) }
+            it.error?.takeIf { message -> message.isNotBlank() }?.let { message -> SolBanner(message, tone = SolTone.Danger) }
         }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (showCheck && !notInstalled) CompactActionButton("检查更新", icon = GaliaisIcons.Refresh, enabled = runtime.ready && !isWorking && !isThisReloading, onClick = { updater.check(agentId) })
-            if (state != null && !state.pendingRestart && !state.working && (state.updateAvailable || notInstalled)) {
-                val installBtnText = when {
-                    state.cachedBytes > 0L -> "继续下载"
-                    notInstalled -> "安装"
-                    else -> "安装更新"
-                }
-                CompactActionButton(installBtnText, primary = true, enabled = runtime.ready && !anyInstall && !isThisReloading, onClick = { confirmInstall = true })
+        if (state?.working == true || isThisReloading) {
+            if (state?.installing == true && state.phase != "publishing" && state.phase != "cancelling") {
+                CompactActionButton("取消", danger = true, enabled = runtime.ready, onClick = { updater.cancel(agentId) })
             }
-            if (state?.installing == true && state.phase != "publishing") {
+        } else FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (showCheck || state?.missing == true && !state.updateAvailable) {
                 CompactActionButton(
-                    if (state.phase == "cancelling") "取消中…" else "取消",
-                    danger = true,
-                    enabled = state.phase != "cancelling",
-                    onClick = { updater.cancel(agentId) },
+                    if (state?.missing == true) "查询版本" else "检查更新",
+                    icon = GaliaisIcons.Refresh, enabled = runtime.ready, onClick = { updater.check(agentId) },
                 )
+            }
+            if (state?.updateAvailable == true && !state.pendingRestart) {
+                val installBtnText = if (state.cachedBytes > 0L) "继续下载" else if (state.missing) "安装 ${state.latestVersion.orEmpty()}" else "安装更新"
+                CompactActionButton(installBtnText, primary = true, enabled = runtime.ready && !anyInstall, onClick = { confirmInstall = true })
             }
             if (state?.pendingRestart == true) {
                 if (supportsHotReload) {
                     CompactActionButton(
-                        if (isThisReloading) "正在重新加载…" else "重新加载",
+                        "重新加载",
                         primary = true,
                         enabled = runtime.ready && !anyInstall && !restarting && reloadingEngine == null,
                         onClick = { updater.reloadEngine(agentId) },
@@ -165,7 +131,7 @@ fun CliUpdateControls(
                     )
                 }
             }
-            if (showCheck && agentId == "antigravity" && runtime.ready) {
+            if (showCheck && agentId == "antigravity" && runtime.ready && state?.missing == false) {
                 CompactActionButton(
                     if (loadingChangelog) "读取日志…" else "更新日志",
                     enabled = !loadingChangelog,
@@ -191,28 +157,22 @@ fun CliUpdateControls(
             dismissText = null,
         ) {
             Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                Text(logBody.take(12_000), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, color = G.inkMuted)
+                Text(logBody.take(12_000), style = SolTextRole.Code.style(), lineHeight = 16.sp, color = G.inkMuted)
             }
         }
     }
     if (confirmInstall) {
         val hasCache = (state?.cachedBytes ?: 0L) > 0L
         val cachedMb = String.format(Locale.ROOT, "%.1f", (state?.cachedBytes ?: 0L) / 1048576.0)
-        val latestVersion = state?.latestVersion?.takeIf { it.isNotBlank() }
         GaliaisConfirmDialog(
-            title = if (hasCache) "继续断点下载并安装？" else if (notInstalled || latestVersion == null) "安装 $agentLabel？" else "安装组件更新？",
+            title = if (hasCache) "继续下载？" else "安装 ${com.galiais.agent.engine.AgentCatalog.find(agentId)?.name ?: agentId}？",
             message = if (hasCache) {
-                "将从已缓存的 $cachedMb MB 断点续传并校验 " + latestVersion.orEmpty() + "，安装完成后生效。"
-            } else if (latestVersion != null) {
-                "从官方来源多线程断点下载并校验 $latestVersion，安装完成后生效。"
+                "将从已缓存的 $cachedMb MB 断点续传并校验 " + state?.latestVersion.orEmpty() + "，安装完成后生效。"
             } else {
-                "从官方来源下载并校验最新版本，安装完成后生效。"
+                "从官方来源下载并校验 " + state?.latestVersion.orEmpty() + "，安装完成后生效。"
             },
             confirmText = if (hasCache) "继续下载" else "安装",
-            onConfirm = {
-                confirmInstall = false
-                if (latestVersion != null) updater.install(agentId, latestVersion) else updater.installLatest(agentId)
-            },
+            onConfirm = { confirmInstall = false; state?.latestVersion?.let { updater.install(agentId, it) } },
             onDismiss = { confirmInstall = false },
         )
     }
