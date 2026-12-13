@@ -2152,32 +2152,37 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         }
       } else if (upd.sessionUpdate === "agent_message_chunk") {
         const now = Date.now();
+        const chunk = typeof upd.content?.text === "string" ? upd.content.text : "";
+        // Providers may interleave whitespace-only deltas between reasoning
+        // segments. They are not reply text, so they must not close the thought
+        // or create an empty message that fragments one continuous reasoning block.
+        if (!turn.currentMessage && !chunk.trim()) return;
         turn.serverAccepted = true;
         if (turn.currentThought && !turn.currentThought.completedAtMs) {
           turn.currentThought.completedAtMs = now;
           turn.currentThought = null;
         }
-        if (typeof upd.content?.text === "string" && upd.content.text.length > 0) {
-          if (isSyntheticInterruptMessageText(upd.content.text)) {
+        if (chunk.length > 0) {
+          if (isSyntheticInterruptMessageText(chunk)) {
             turn.currentMessage = null;
             return;
           }
-          if (isSoftAgentErrorReply(upd.content.text)) {
+          if (isSoftAgentErrorReply(chunk)) {
             turn.currentMessage = null;
             turn.softError = {
-              raw: upd.content.text.trim(),
-              message: stripSoftErrorPrefix(upd.content.text) || upd.content.text.trim(),
-              retryable: isSoftNetworkReply(upd.content.text),
-              httpStatus: extractHttpStatusFromSoftError(upd.content.text),
+              raw: chunk.trim(),
+              message: stripSoftErrorPrefix(chunk) || chunk.trim(),
+              retryable: isSoftNetworkReply(chunk),
+              httpStatus: extractHttpStatusFromSoftError(chunk),
             };
             return;
           }
-          if (upd.content.text.trim()) turn.softError = null;
+          if (chunk.trim()) turn.softError = null;
           if (!turn.firstTokenAt) turn.firstTokenAt = now;
           turn.lastTokenAt = now;
           if (!turn.stepFirstTokenAt) turn.stepFirstTokenAt = now;
           turn.stepLastTokenAt = now;
-          turn.stepOutChars = (turn.stepOutChars || 0) + upd.content.text.length;
+          turn.stepOutChars = (turn.stepOutChars || 0) + chunk.length;
           if (!turn.currentMessage) {
             const seq = turn.nextAgentSeq || 0;
             turn.nextAgentSeq = seq + 1;
@@ -2188,8 +2193,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             };
             turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
           }
-          turn.currentMessage.text += upd.content.text;
-          turn.text += upd.content.text;
+          turn.currentMessage.text += chunk;
+          turn.text += chunk;
           activeItemId = turn.currentMessage.id;
         }
       } else if (upd.sessionUpdate === "tool_call" || upd.sessionUpdate === "tool_call_update") {

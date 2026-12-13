@@ -258,6 +258,49 @@ class ChatInteractionSuiteTest {
     }
 
     @Test
+    fun `groupIntoTurnBlocks joins adjacent reasoning fragments split by blank message chunks`() {
+        val items = listOf(
+            TimelineItem.UserMessage("u1", "合并上游改动"),
+            TimelineItem.Reasoning("r1", "Now I work on runtime ", streaming = false,
+                startedAtMs = 1_000L, completedAtMs = 4_000L),
+            TimelineItem.AgentMessage("blank", "\n", streaming = false),
+            TimelineItem.Reasoning("r2", "core and engine Kotlin.", streaming = true,
+                startedAtMs = 4_200L),
+        )
+        val block = groupIntoTurnBlocks(items, emptyMap(), running = true).single()
+        val merged = block.traceItems.single() as TimelineItem.Reasoning
+        assertEquals("r1", merged.id)
+        assertEquals("Now I work on runtime core and engine Kotlin.", merged.summaryText)
+        assertEquals(1_000L, merged.startedAtMs)
+        assertNull(merged.completedAtMs)
+        assertTrue(merged.streaming)
+    }
+
+    @Test
+    fun `groupIntoTurnBlocks keeps reasoning on opposite sides of real work separate`() {
+        val items = listOf(
+            TimelineItem.UserMessage("u1", "检查运行时"),
+            TimelineItem.Reasoning("r1", "先看目录", streaming = false),
+            TimelineItem.ToolCall("tool-1", "read", "{}", "ok", ItemStatus.COMPLETED),
+            TimelineItem.Reasoning("r2", "再改文件", streaming = false),
+        )
+        val block = groupIntoTurnBlocks(items, emptyMap(), running = false).single()
+        assertEquals(listOf("r1", "tool-1", "r2"), block.traceItems.map { it.id })
+    }
+
+    @Test
+    fun `groupIntoTurnBlocks merges indexed reasoning summary parts without losing paragraphs`() {
+        val items = listOf(
+            TimelineItem.UserMessage("u1", "继续"),
+            TimelineItem.Reasoning("r1", "", streaming = false, summaryParts = mapOf(0 to "第一段", 1 to "第二段")),
+            TimelineItem.Reasoning("r2", "", streaming = false, summaryParts = mapOf(0 to "第三段")),
+        )
+        val block = groupIntoTurnBlocks(items, emptyMap(), running = false).single()
+        val merged = block.traceItems.single() as TimelineItem.Reasoning
+        assertEquals("第一段\n\n第二段\n\n第三段", merged.summaryText)
+    }
+
+    @Test
     fun `all built-in agents advertise revert capability for edit-and-resend`() {
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CODEX).revert)
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CLAUDE).revert)

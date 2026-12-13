@@ -2579,6 +2579,8 @@ class AgentHubController(val repo: ConversationRepository) {
             "agent_message_chunk" -> {
                 val text = update.optJSONObject("content")?.optString("text") ?: update.optString("text")
                 if (text.isEmpty()) return
+                // Whitespace-only deltas between reasoning segments are not reply text; they must not close the thought.
+                if (activeStreamMsgId[key] == null && text.isBlank()) return
                 if (activeStreamMsgId[key] == null && (isSoftAgentErrorMessage(text) || isSyntheticInterruptMarkerText(text))) {
                     // 兜底拦截未升级或直连驱动发出的单块软错误/合成中断占位文本，避免在正文区闪现多余气泡。
                     return

@@ -13,6 +13,15 @@
 - Python `RepositoryTest.test_staged_only` `RepositoryTest.test_staged_rename_and_unicode` `RepositoryTest.test_shared_theme` `RepositoryTest.test_registry_does_not_accept_a_helper_or_comment` `RepositoryTest.test_incomplete_suite_cannot_pass` `RepositoryTest.test_skipped_counter_cannot_pass` `RepositoryTest.test_node_needs_completion_and_each_registered_call` `DeviceReportTest.test_stale_packages_mode_and_wrong_target` `DeviceReportTest.test_ignored_failed_truncated_and_duplicate_events`
 - Node `tools/test-cli-watch.mjs` `tools/test-catalog-frames.mjs`
 
+## 思考内容被空白消息切片
+
+2026-12-13 用 OMP 19.4.11 连接本地模拟服务商，在隔离会话复现。ACP 适配层把仅含空白字符的 `agent_message_chunk` 当成正文起点，关闭当前推理并建立空白助手气泡；后续思考获得新的条目编号，界面显示为多段截断的推理摘要。旧用例只覆盖正常文本增量，没有覆盖推理段之间的空白增量，也没有核对同一段思考的条目编号。
+
+只有非空白正文才能结束推理，正文开始前的空白增量直接忽略。历史中已被切开且只隔空白气泡的相邻推理在展示时合并为一块；真实工具、计划或正文仍保持分隔。
+
+- Node `tools/test-acp-thought-continuity.mjs`
+- JVM `ChatInteractionSuiteTest.groupIntoTurnBlocks joins adjacent reasoning fragments split by blank message chunks` `ChatInteractionSuiteTest.groupIntoTurnBlocks keeps reasoning on opposite sides of real work separate` `ChatInteractionSuiteTest.groupIntoTurnBlocks merges indexed reasoning summary parts without losing paragraphs`
+
 ## 外部文件夹挂载后闪退
 
 2026-12-12 复现。系统选择器返回授权后，文件页在创建工具浮层时向本地路径解析器传入 `saf://`，触发 `IllegalStateException`。此前仅验证了授权与绑定，漏过文件页重组。旧实现上有效授权和失效目录均在 `FilesProOverlayHost` 失败。

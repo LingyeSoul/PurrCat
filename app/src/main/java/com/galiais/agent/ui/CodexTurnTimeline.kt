@@ -262,6 +262,91 @@ class TurnBlockIncrementalCache {
     }
 }
 
+/**
+ * Merge reasoning fragments that have no visible timeline entry between them.
+ * Some adapters split one continuous thought around whitespace-only text chunks
+ * or hidden step updates; presenting each fragment as a separate card makes the
+ * thought look truncated mid-sentence.
+ */
+internal fun coalesceReasoningFragments(items: List<TimelineItem>): List<TimelineItem> {
+    if (items.size <= 1) return items
+    var changed = false
+    val out = ArrayList<TimelineItem>(items.size)
+    var pending: TimelineItem.Reasoning? = null
+    for (item in items) {
+        if (item is TimelineItem.Reasoning) {
+            val merged = pending?.let { mergeReasoningFragments(it, item) }
+            if (merged != null) {
+                pending = merged
+                changed = true
+            } else {
+                pending?.let(out::add)
+                pending = item
+            }
+            continue
+        }
+        // Finished blank assistant bubbles render nothing and must stay transparent.
+        val invisible = item is TimelineItem.AgentMessage && !item.streaming &&
+            item.questions.isEmpty() && item.text.isBlank()
+        if (invisible && pending != null) {
+            changed = true
+            continue
+        }
+        pending?.let(out::add)
+        pending = null
+        out += item
+    }
+    pending?.let(out::add)
+    return if (changed) out else items
+}
+
+private fun mergeReasoningFragments(
+    first: TimelineItem.Reasoning,
+    second: TimelineItem.Reasoning,
+): TimelineItem.Reasoning {
+    val parts = mergeReasoningParts(first, second)
+    val text = when {
+        first.text.isEmpty() -> second.text
+        second.text.isEmpty() -> first.text
+        else -> first.text + second.text
+    }
+    return first.copy(
+        text = text,
+        streaming = second.streaming,
+        summaryParts = parts,
+        startedAtMs = earliest(first.startedAtMs, second.startedAtMs),
+        completedAtMs = if (second.streaming) null else latest(first.completedAtMs, second.completedAtMs),
+    )
+}
+
+private fun mergeReasoningParts(
+    first: TimelineItem.Reasoning,
+    second: TimelineItem.Reasoning,
+): Map<Int, String>? {
+    val firstParts = first.summaryParts?.takeIf { parts -> parts.values.any { it.isNotBlank() } }
+    val secondParts = second.summaryParts?.takeIf { parts -> parts.values.any { it.isNotBlank() } }
+    if (firstParts == null && secondParts == null) return null
+    val merged = LinkedHashMap<Int, String>()
+    var index = 0
+    for (parts in listOf(firstParts, secondParts)) {
+        if (parts == null) continue
+        for (value in parts.toSortedMap().values) merged[index++] = value
+    }
+    return merged
+}
+
+private fun earliest(a: Long?, b: Long?): Long? = when {
+    a == null -> b
+    b == null -> a
+    else -> minOf(a, b)
+}
+
+private fun latest(a: Long?, b: Long?): Long? = when {
+    a == null -> b
+    b == null -> a
+    else -> maxOf(a, b)
+}
+
 private fun buildSingleTurnBlock(
     stableId: String,
     user: TimelineItem.UserMessage?,
@@ -269,9 +354,12 @@ private fun buildSingleTurnBlock(
     durMs: Long?,
     inProgress: Boolean,
 ): TurnBlock {
-    // 清理空推理摘要块（GPT/Claude 省略摘要时常产生空占位，不应展示空白折叠行），并兜底将未归类的软错误正文升格为错误卡片
+    // Drop empty reasoning placeholders, join adjacent thoughts split by hidden events,
+    // and promote unclassified soft-error text into an error card.
     val cleaned = normalizeSoftErrorTimelineItems(
-        body.filterNot { it is TimelineItem.Reasoning && it.summaryText.isBlank() && !it.streaming },
+        coalesceReasoningFragments(
+            body.filterNot { it is TimelineItem.Reasoning && it.summaryText.isBlank() && !it.streaming },
+        ),
         allTurns = true,
     )
 
