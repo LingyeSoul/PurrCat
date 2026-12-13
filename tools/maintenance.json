@@ -51,9 +51,11 @@
         "ui/RequestCard*", "ui/*Streaming*", "ui/*ToolImages*", "ui/*Message*", "ui/Command*",
         "engine/*Engine.kt", "engine/*Protocol*", "engine/Conversation*", "engine/Delegation*", "engine/*Plan*",
         "engine/*Streaming*", "engine/Model.kt", "engine/*Message*", "engine/*Question*", "engine/ToolDetails*",
+        "engine/browser/*", "ui/BrowserSheet.kt", "ui/ToolOrchestrationUi.kt",
         "runtime/*history*", "runtime/*claude*", "runtime/*codex*", "runtime/*conversation*",
         "runtime/*session*", "runtime/*delegat*", "runtime/*agent-hub*", "runtime/*plan*",
-        "runtime/*tool-details*", "tools/test-claude-*", "tools/test-audit-batch2-m2-*", "CliRpcConnection.kt",
+        "runtime/*tool-details*", "runtime/skill-*", "runtime/tool-orchestration-*",
+        "tools/test-claude-*", "tools/test-audit-batch2-m2-*", "CliRpcConnection.kt",
         "engine/CodexCollaboration.kt", "engine/DraftAttachmentStore.kt", "engine/TaskResult.kt",
         "runtime/acp-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs"
       ],
@@ -66,7 +68,9 @@
         "MessageImageGalleryMathTest", "PlanProgressTest", "StreamingLifecycleTest", "StreamingOutputTest",
         "SubagentInspectorAllAgentsTest", "TimelineAndCodeReadingTest", "ToolDetailsTest", "ToolImagesTest",
         "UniversalAgentTurnLifecycleTest", "AuditBatch2M1Test", "AuditBatch2M2AndroidTest",
-        "AuditBatch2M2RuntimeTest", "AuditBatch2M3ChatTest", "AuditBatch2M4Test"
+        "AuditBatch2M2RuntimeTest", "AuditBatch2M3ChatTest", "AuditBatch2M4Test",
+        "AcpFileDiffTest", "BrowserScreenshotFrameTest", "BrowserUsePolicyTest",
+        "ToolDetailsMetadataTest", "ToolOrchestrationUiTest"
       ],
       "device": [
         "ActivityRowsAcceptanceTest", "ActivityStatusAcceptanceTest", "AsyncQuestionAcceptanceTest",
@@ -139,10 +143,10 @@
       "paths": [
         "engine/*Provider*", "engine/Network*", "ui/*Provider*", "ui/Usage*", "ui/Account*",
         "runtime/*provider*", "runtime/*usage*", "runtime/*account*", "runtime/*gateway*",
-        "runtime/gemini-signatures.mjs"
+        "runtime/model*", "runtime/web-*-proxy.mjs", "runtime/gemini-signatures.mjs"
       ],
       "jvm": [
-        "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderRequestOptionsTest",
+        "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderModelCapabilityTest", "ProviderRequestOptionsTest",
         "ProviderUiComponentsTest", "NetworkResilienceTest", "SettingsAndProviderUiTest",
         "AccountTierAndModelSyncTest"
       ],
@@ -150,10 +154,10 @@
     },
     "资源库与插件": {
       "paths": [
-        "engine/Extension*", "ui/*Extension*", "ui/*Plugin*", "plugins/*", "runtime/*extension*",
-        "runtime/*plugin*", "runtime/*mcp*"
+        "engine/Extension*", "ui/*Extension*", "ui/*Plugin*", "ui/MarketSection*", "plugins/*",
+        "runtime/*extension*", "runtime/*plugin*", "runtime/*mcp*", "runtime/market-*"
       ],
-      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest"],
+      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest", "ExtensionMarketTest"],
       "device": ["DesignSystemAcceptanceTest"]
     },
     "手机与桌面桥接": {
