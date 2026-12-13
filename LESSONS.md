@@ -146,3 +146,12 @@
 等待按钮期间允许界面暂未挂载，仍须在原时限内找到并点击目标，失败也要撤销测试计划。长任务应保持设备端的测试进程直至正常结束，核对断言、最终状态和退出日志。仅凭 Shell 退出码或前次报告不能判定通过。
 
 - 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+
+## 系统安装器被未知来源权限中止
+
+2026-12-13 用户报告 APK 面板选择「系统安装器」后返回 `INSTALL_FAILED_ABORTED: User rejected permissions`。该文案只由 `PackageInstallerSession.setPermissionsResult(false)` 产生；旧实现直接提交安装会话，没有检查 `canRequestPackageInstalls()`，系统在「安装未知应用」未授权时会先展示权限拦截，返回后把会话记成用户拒绝。
+
+系统安装前检查未知来源权限，未授权时打开当前应用的设置页并停止提交会话。系统回调按权限状态区分授权缺失与用户取消，取消不再显示为安装失败。APK 面板在返回时刷新权限状态。
+
+- JVM `ApkAndSyntaxProTest.classifiesSystemInstallerAbortAndPermissionFailures`
+- 设备：未执行；需在未授权「安装未知应用」的真机上核对设置跳转、返回刷新和授权后安装

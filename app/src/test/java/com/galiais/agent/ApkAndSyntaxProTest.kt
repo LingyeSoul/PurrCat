@@ -1,8 +1,12 @@
 package com.galiais.agent
 
+import android.content.pm.PackageInstaller
+import com.galiais.agent.engine.mobile.ApkInstallCancelled
 import com.galiais.agent.engine.mobile.ApkInstallCheckStatus
+import com.galiais.agent.engine.mobile.ApkInstallPermissionRequired
 import com.galiais.agent.engine.mobile.ApkPackageManager
 import com.galiais.agent.engine.mobile.DevFloatingToolsController
+import com.galiais.agent.engine.mobile.resolveSystemInstallFailure
 import com.galiais.agent.ui.CustomSyntaxLoader
 import org.json.JSONArray
 import org.json.JSONObject
@@ -84,6 +88,20 @@ class ApkAndSyntaxProTest {
         assertEquals(ApkInstallCheckStatus.SDK_INCOMPATIBLE, check(sdk = 36).status)
         assertEquals(ApkInstallCheckStatus.PARSE_ERROR, ApkPackageManager.evaluatePrecheck(null, null, null, 0, 35).status)
         assertEquals(ApkInstallCheckStatus.OK, ApkPackageManager.evaluatePrecheck("dev.sample", 7, "FF", 35, 35).status)
+    }
+
+    @Test fun classifiesSystemInstallerAbortAndPermissionFailures() {
+        val aborted = "INSTALL_FAILED_ABORTED: User rejected permissions"
+        val permission = resolveSystemInstallFailure(PackageInstaller.STATUS_FAILURE_ABORTED, aborted, false)
+        assertTrue(permission is ApkInstallPermissionRequired)
+        assertTrue(permission.message.orEmpty().contains("安装未知应用"))
+
+        val cancelled = resolveSystemInstallFailure(PackageInstaller.STATUS_FAILURE_ABORTED, aborted, true)
+        assertTrue(cancelled is ApkInstallCancelled)
+
+        val failed = resolveSystemInstallFailure(PackageInstaller.STATUS_FAILURE, "INSTALL_FAILED_INVALID_APK", true)
+        assertTrue(failed is IllegalStateException)
+        assertEquals("INSTALL_FAILED_INVALID_APK", failed.message)
     }
 
     @Test fun parsesResumedActivitiesAcrossAndroidVersions() {

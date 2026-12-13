@@ -1,6 +1,7 @@
 package com.galiais.agent.engine.mobile
 
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Process
+import android.provider.Settings
 import com.galiais.agent.GaliaisApplication
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -55,6 +57,17 @@ enum class ApkInstallBackend(val id: String, val label: String) {
     ROOT("root", "Root"), SYSTEM("system", "系统安装器"),
 }
 
+class ApkInstallPermissionRequired(message: String) : Exception(message)
+
+class ApkInstallCancelled(message: String) : Exception(message)
+
+internal fun resolveSystemInstallFailure(status: Int, statusMessage: String?, canRequestPackageInstalls: Boolean): Exception = when {
+    status == PackageInstaller.STATUS_FAILURE_ABORTED && !canRequestPackageInstalls ->
+        ApkInstallPermissionRequired("系统安装被中止：请开启「安装未知应用」权限后重试")
+    status == PackageInstaller.STATUS_FAILURE_ABORTED -> ApkInstallCancelled("已取消系统安装")
+    else -> IllegalStateException(statusMessage ?: "系统安装请求失败")
+}
+
 data class BundleInspection(
     val format: String, val apkEntryNames: List<String>, val obbEntries: List<Pair<String, String>>,
     val packageName: String?, val versionName: String?, val versionCode: Long?, val label: String?,
@@ -66,6 +79,19 @@ object ApkPackageManager {
     private const val SIGNING = PackageManager.GET_SIGNING_CERTIFICATES
     private const val MAX_MANIFEST = 1_048_576L
     private const val MAX_PAYLOAD = 16L * 1024 * 1024 * 1024
+
+    fun canRequestPackageInstalls(context: Context): Boolean = context.packageManager.canRequestPackageInstalls()
+
+    fun openUnknownSourcesSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+            .setData(Uri.parse("package:" + context.packageName))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            throw IllegalStateException("未找到「安装未知应用」权限设置页面", e)
+        }
+    }
 
     @Suppress("DEPRECATION")
     fun listInstalledApps(context: Context, includeSystem: Boolean = false, query: String = ""): List<InstalledAppEntry> {
@@ -353,6 +379,9 @@ object ApkPackageManager {
             val uninstalled = { needsRemoval = false }
             if (backend == ApkInstallBackend.SYSTEM || backend == ApkInstallBackend.DHIZUKU) {
                 if (backend == ApkInstallBackend.DHIZUKU) check(dhizuku.granted) { dhizuku.summary }
+                if (!app.packageManager.canRequestPackageInstalls()) {
+                    throw ApkInstallPermissionRequired("系统安装器需要「安装未知应用」权限，请开启后重试")
+                }
                 systemInstall(app, staged, pkg, needsRemoval)
                 return ApkInstallBackend.SYSTEM.label + if (dhizuku.installed) " · " + dhizuku.summary else ""
             }
@@ -449,8 +478,8 @@ object ApkPackageManager {
                         session.fsync(out)
                     }
                 }
-                if (remove) installerResult(context) { installer.uninstall(pkg, it) }
-                installerResult(context) { session.commit(it) }
+                if (remove) installerResult(context, requiresInstallPermission = false) { installer.uninstall(pkg, it) }
+                installerResult(context, requiresInstallPermission = true) { session.commit(it) }
                 complete = true
             }
         } finally {
@@ -459,19 +488,28 @@ object ApkPackageManager {
     }
 
     @Suppress("DEPRECATION")
-    private suspend fun installerResult(context: Context, submit: (android.content.IntentSender) -> Unit) {
+    private suspend fun installerResult(
+        context: Context,
+        requiresInstallPermission: Boolean,
+        submit: (android.content.IntentSender) -> Unit,
+    ) {
         val result = CompletableDeferred<Unit>()
         val action = context.packageName + ".INSTALL_RESULT." + UUID.randomUUID()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent) {
                 try {
-                    when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+                    val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                    when (status) {
                         PackageInstaller.STATUS_SUCCESS -> result.complete(Unit)
                         PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                             val confirm = checkNotNull(intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)) { "缺少系统确认界面" }
                             ctx.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         }
-                        else -> error(intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "系统安装请求失败")
+                        else -> throw resolveSystemInstallFailure(
+                            status,
+                            intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE),
+                            !requiresInstallPermission || context.packageManager.canRequestPackageInstalls(),
+                        )
                     }
                 } catch (e: Exception) {
                     result.completeExceptionally(e)

@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -37,6 +38,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.fs.ApkInspectInfo
 import com.galiais.agent.engine.fs.ArchiveEngine
@@ -47,7 +51,9 @@ import com.galiais.agent.engine.fs.TextCodec
 import com.galiais.agent.engine.fs.extractArchive
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.engine.mobile.ApkInstallBackend
+import com.galiais.agent.engine.mobile.ApkInstallCancelled
 import com.galiais.agent.engine.mobile.ApkInstallCheckStatus
+import com.galiais.agent.engine.mobile.ApkInstallPermissionRequired
 import com.galiais.agent.engine.mobile.ApkInstallPrecheck
 import com.galiais.agent.engine.mobile.ApkPackageManager
 import com.galiais.agent.engine.mobile.BundleInspection
@@ -296,6 +302,18 @@ internal fun ApkBundleProViewer(app: GaliaisApplication, file: File) {
     var allowDowngrade by remember(file) { mutableStateOf(false) }
     var installing by remember(file) { mutableStateOf(false) }
     var installMsg by remember(file) { mutableStateOf<String?>(null) }
+    var unknownSourcesAllowed by remember(file) { mutableStateOf(ApkPackageManager.canRequestPackageInstalls(context)) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                unknownSourcesAllowed = ApkPackageManager.canRequestPackageInstalls(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(file) {
         withContext(Dispatchers.IO) {
@@ -339,6 +357,21 @@ internal fun ApkBundleProViewer(app: GaliaisApplication, file: File) {
                             SelectableChip(b.label, selected = backend == b, onClick = { backend = b })
                         }
                     }
+                    if (backend == ApkInstallBackend.SYSTEM && !unknownSourcesAllowed) {
+                        Text(
+                            "系统安装器需要「安装未知应用」权限；未开启时系统会中止安装。",
+                            style = SolTheme.typography.labelSmall,
+                            color = G.warning,
+                        )
+                        SecondaryPillButton(
+                            text = "去开启安装权限",
+                            enabled = !installing,
+                            onClick = {
+                                runCatching { ApkPackageManager.openUnknownSourcesSettings(context) }
+                                    .onFailure { app.conversations.notify("打开安装权限设置失败：${it.message}") }
+                            },
+                        )
+                    }
                     dhizuku?.let { dz ->
                         Text("Dhizuku：${dz.summary}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                     }
@@ -363,13 +396,38 @@ internal fun ApkBundleProViewer(app: GaliaisApplication, file: File) {
                                     uninstallFirstOnConflict = uninstallOnConflict,
                                     allowDowngrade = allowDowngrade,
                                 )
-                                installMsg = res.fold({ "✓ $it" }, { "✗ 安装失败：${it.message}" })
-                                app.conversations.notify(installMsg!!)
+                                val message = res.fold(
+                                    { "✓ $it" },
+                                    { error ->
+                                        when (error) {
+                                            is ApkInstallPermissionRequired -> {
+                                                unknownSourcesAllowed = ApkPackageManager.canRequestPackageInstalls(context)
+                                                runCatching { ApkPackageManager.openUnknownSourcesSettings(context) }
+                                                    .onFailure { app.conversations.notify("打开安装权限设置失败：${it.message}") }
+                                                "✗ ${error.message}"
+                                            }
+                                            is ApkInstallCancelled -> "已取消系统安装"
+                                            else -> "✗ 安装失败：${error.message}"
+                                        }
+                                    },
+                                )
+                                installMsg = message
+                                app.conversations.notify(message)
                                 installing = false
                             }
                         },
                     )
-                    installMsg?.let { Text(it, style = SolTheme.typography.bodySmall, color = if (it.startsWith("✓")) G.success else G.danger) }
+                    installMsg?.let {
+                        Text(
+                            it,
+                            style = SolTheme.typography.bodySmall,
+                            color = when {
+                                it.startsWith("✓") -> G.success
+                                it.startsWith("已取消") -> G.inkMuted
+                                else -> G.danger
+                            },
+                        )
+                    }
                 }
             }
         }
