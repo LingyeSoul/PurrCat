@@ -2659,7 +2659,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 val terminalCalls = terminalAcpCalls.getOrPut(key) { mutableSetOf() }
                 if (terminal.isTerminal) terminalCalls.add(callId)
                 val diffBlocks = acpFileDiffs(kindStr, rawInputObj, contentBlocks)
-                val outputText = extractAcpOutputText(rawOutputAny, contentBlocks)
+                val outputText = extractAcpOutputText(rawOutputAny, contentBlocks, rawInputObj)
 
                 // 原生计划 Artifact 文件识别（implementation_plan.md / plan.md / ArtifactMetadata 计划文档 / ACP locations）
                 val locations = update.arr("locations").objects()
@@ -2682,7 +2682,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 // Keep edit calls with no diff as tools so their parameters and errors remain visible.
                 val isFileEdit = existing is TimelineItem.FileEdit || diffBlocks.isNotEmpty()
                 val rawCommand = rawInputObj?.str("command") ?: rawInputObj?.str("cmd") ?: rawInputObj?.str("CommandLine")
-                val hasOrchestrationScript = rawInputObj?.str("code")?.isNotBlank() == true || rawInputObj?.str("script")?.isNotBlank() == true
+                val hasOrchestrationScript = hasToolScriptInput(rawInputObj)
                 val isCommand = existing is TimelineItem.CommandRun || (!isFileEdit && (rawCommand != null || terminal.isTerminal || (kindStr == "execute" && !hasOrchestrationScript)))
 
                 when {
@@ -2913,8 +2913,8 @@ class AgentHubController(val repo: ConversationRepository) {
         return false
     }
 
-    private fun extractAcpOutputText(rawOutput: Any?, contentBlocks: List<JSONObject>): String? =
-        toolOutputText(rawOutput, JSONArray(contentBlocks))
+    private fun extractAcpOutputText(rawOutput: Any?, contentBlocks: List<JSONObject>, rawInput: JSONObject?): String? =
+        toolOutputTextWithoutInputEcho(rawOutput, JSONArray(contentBlocks), rawInput)
 
     /** Antigravity / 外部 Agent 的 `/usage` 本地实时统计与官方云端限额窗口查询。 */
     suspend fun usageReport(key: ConversationKey): EngineUsageReport {

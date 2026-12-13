@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import {fileURLToPath} from "node:url";
-import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolOutputText} from "../runtime/tool-details.mjs";
+import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts, toolOutputTextWithoutInputEcho} from "../runtime/tool-details.mjs";
 import {normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff} from "../runtime/acp-driver.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "../runtime/plan-progress.mjs";
 
@@ -12,7 +12,7 @@ export async function testToolDetails() {
   const start = source.indexOf("function upsertTurnPlan(");
   const end = source.indexOf("\nfunction buildContextBridgedPrompt(", start);
   const record = vm.runInNewContext(source.slice(start, end) + "\nrecordTurnToolUpdate", {
-    path, toolInputObject, toolOutputText, derivedToolDiffBlocks, normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff,
+    path, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts, derivedToolDiffBlocks, normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff,
     normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus, extractHubPlanTitle: () => "Plan",
   });
   const turn = {toolMap: new Map(), timelineOrder: []};
@@ -88,6 +88,50 @@ export async function testToolDetails() {
   record(turn, "omp", {sessionUpdate: "tool_call", title: "grep", kind: "search", status: "in_progress", rawInput: {pattern: "auth"}}, 15);
   record(turn, "omp", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: ompEnvelope, content: ompBlocks}, 16);
   assert.equal(turn.toolMap.get("omp").result, "authheader.go\nbundled.go");
+
+  // OMP's eval ACP adapter sends the script as start content and repeats it
+  // on the completed update. The timeline already renders rawInput.code, so
+  // the echoed block must not become part of the result.
+  const ompEvalCode = "const files = await $`rg -l retry src`.text();\nreturn files;";
+  const ompEvalEnvelope = {
+    content: [{type: "text", text: "src/retry.ts\n"}],
+    details: {cells: [{language: "js", code: ompEvalCode}]},
+  };
+  const ompEvalEcho = {type: "content", content: {type: "text", text: `[js]\n${ompEvalCode}`}};
+  const ompEvalResult = {type: "content", content: {type: "text", text: "src/retry.ts\n"}};
+  assert.equal(toolOutputTextWithoutInputEcho(ompEvalEnvelope, [ompEvalEcho, ompEvalResult], {language: "js", code: ompEvalCode}), "src/retry.ts\n");
+  assert.equal(toolOutputTextWithoutInputEcho(ompEvalEnvelope, [ompEvalEcho, ompEvalResult], JSON.stringify({language: "js", code: ompEvalCode})), "src/retry.ts\n");
+  const titledEcho = {type: "content", content: {type: "text", text: `[js] Find retry\n${ompEvalCode}`}};
+  assert.equal(toolOutputTextWithoutInputEcho(ompEvalEnvelope, [titledEcho, ompEvalResult], {cells: [{language: "js", title: "Find retry", code: ompEvalCode}]}), "src/retry.ts\n");
+  // Multiple eval cells are joined into one start block by OMP.
+  const multiCellEcho = {type: "content", content: {type: "text", text: "[js]\nreturn 1\n[py]\nprint(2)"}};
+  assert.equal(toolOutputTextWithoutInputEcho(
+    {content: [{type: "text", text: "1\n2"}], details: {}},
+    [multiCellEcho, {type: "content", content: {type: "text", text: "1\n2"}}],
+    {cells: [{language: "js", code: "return 1"}, {language: "py", code: "print(2)"}]},
+  ), "1\n2");
+  record(turn, "omp-eval", {sessionUpdate: "tool_call", title: "eval", kind: "execute", status: "in_progress", rawInput: {language: "js", code: ompEvalCode}}, 23);
+  record(turn, "omp-eval", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: ompEvalEnvelope, content: [ompEvalEcho, ompEvalResult]}, 24);
+  assert.equal(turn.toolMap.get("omp-eval").result, "src/retry.ts\n");
+  // Adapters that only send result text keep it untouched.
+  const noEchoResult = {content: [{type: "text", text: "done"}], details: {}};
+  const noEchoBlock = {type: "content", content: {type: "text", text: "done"}};
+  assert.equal(toolOutputTextWithoutInputEcho(noEchoResult, [noEchoBlock], {language: "js", code: "return 1"}), "done");
+  // OMP truncates long start text with an ellipsis; the truncated echo is still dropped.
+  const longEvalCode = "x".repeat(5000);
+  const truncatedEcho = {type: "content", content: {type: "text", text: `${longEvalCode.slice(0, 3999)}…`}};
+  assert.equal(toolOutputTextWithoutInputEcho({content: [{type: "text", text: "ok"}], details: {}}, [truncatedEcho], {language: "js", code: longEvalCode}), "ok");
+  // Runtime input caching truncates input at 12k; long scripts must still drop
+  // the echoed start block through the cached echo text.
+  const archivedCode = "y".repeat(13_000);
+  const archivedEcho = {type: "content", content: {type: "text", text: `${`[js]\n${archivedCode}`.slice(0, 3999)}…`}};
+  record(turn, "omp-eval-long", {sessionUpdate: "tool_call", title: "eval", kind: "execute", status: "in_progress", rawInput: {language: "js", code: archivedCode}}, 25);
+  record(turn, "omp-eval-long", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {content: [{type: "text", text: "ok"}], details: {}}, content: [archivedEcho, {type: "content", content: {type: "text", text: "ok"}}]}, 26);
+  assert.equal(turn.toolMap.get("omp-eval-long").result, "ok");
+  // Multi-cell eval uses the `cells` rawInput shape; the runtime still filters it.
+  record(turn, "omp-eval-cells", {sessionUpdate: "tool_call", title: "eval", kind: "execute", status: "in_progress", rawInput: {cells: [{language: "js", code: "return 1"}, {language: "py", code: "print(2)"}]}}, 27);
+  record(turn, "omp-eval-cells", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {content: [{type: "text", text: "1\n2"}], details: {}}, content: [multiCellEcho, {type: "content", content: {type: "text", text: "1\n2"}}]}, 28);
+  assert.equal(turn.toolMap.get("omp-eval-cells").result, "1\n2");
 
   // Pi native tools attach structuredContent next to content. The envelope must
   // collapse to the model-visible text instead of the raw JSON payload.

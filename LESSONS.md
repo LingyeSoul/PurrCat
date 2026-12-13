@@ -155,3 +155,12 @@
 
 - JVM `ApkAndSyntaxProTest.classifiesSystemInstallerAbortAndPermissionFailures`
 - 设备：未执行；需在未授权「安装未知应用」的真机上核对设置跳转、返回刷新和授权后安装
+
+## OMP Code Mode 结果重复脚本
+
+2026-12-13 在 OMP 19.4.11 的 ACP eval 上复现。OMP 在开始事件的内容块中发送 `[js]\n<script>`，完成更新又把同一块和真实输出合并；旧实现把内容块一起拼进结果，时间线已在「编排脚本」展示脚本，结果区再次出现。`cells` 多单元格形式还会被误判为终端命令，长脚本超过运行时 12k 输入缓存后回显过滤失效。
+
+编排脚本只从 rawInput 读取，结果仅保留真实输出。多单元格 `cells` 识别为脚本输入；完成更新缺少 rawInput 时使用开始事件缓存的回显文本，缓存只保留匹配所需的前缀。OMP、Pi、OpenCode 的 start/result 形态分别加入回归。
+
+- JVM `ToolDetailsTest.ompEvalEchoedScriptIsNotRenderedAsResult` `ToolDetailsTest.multiCellEvalInputCountsAsScript` `ToolOrchestrationUiTest.ompMultiCellEvalIsOrchestration`
+- Node `tools/test-tool-details.mjs`

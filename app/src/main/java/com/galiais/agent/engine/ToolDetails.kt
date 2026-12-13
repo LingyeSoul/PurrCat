@@ -211,6 +211,64 @@ internal fun toolOutputText(raw: Any?, blocks: JSONArray? = null): String? {
     }.joinToString("\n").takeIf { it.isNotBlank() }
 }
 
+private val SCRIPT_INPUT_KEYS = listOf("code", "script", "program", "source")
+
+/** A script-bearing tool input, including OMP's multi-cell eval `cells` form. */
+internal fun hasToolScriptInput(value: Any?): Boolean {
+    val input = toolInputObject(value) ?: return false
+    if (SCRIPT_INPUT_KEYS.any { input.optString(it).isNotBlank() }) return true
+    val cells = input.optJSONArray("cells")?.objects() ?: return false
+    return cells.any { cell -> SCRIPT_INPUT_KEYS.any { key -> cell.optString(key).isNotBlank() } }
+}
+
+// OMP's ACP adapter sends the eval script as start content and repeats that
+// block on the completed update. The timeline renders the script from
+// rawInput, so an echoed block must never become part of the result.
+private fun toolInputEchoTexts(rawInput: Any?): List<String> {
+    val input = toolInputObject(rawInput) ?: return emptyList()
+    val cells = input.optJSONArray("cells")?.objects()?.takeIf { it.isNotEmpty() } ?: listOf(input)
+    val echoes = mutableListOf<String>()
+    val startLines = mutableListOf<String>()
+    for (cell in cells) {
+        val code = SCRIPT_INPUT_KEYS.firstNotNullOfOrNull { key ->
+            cell.optString(key).takeIf { it.isNotBlank() }
+        } ?: continue
+        val language = cell.optString("language").trim().ifBlank { "?" }
+        val title = cell.optString("title").trim()
+        echoes += code
+        echoes += "[$language]\n$code"
+        if (title.isNotBlank()) echoes += "[$language] $title\n$code"
+        startLines += if (title.isNotBlank()) "[$language] $title" else "[$language]"
+        startLines += code
+    }
+    // OMP joins every cell header and body into one start block.
+    if (startLines.size > 1) echoes += startLines.joinToString("\n")
+    return echoes.distinct()
+}
+
+private fun isToolInputEcho(text: String, echoes: List<String>): Boolean {
+    val clean = text.trim()
+    if (clean.isEmpty()) return false
+    return echoes.any { echo ->
+        val target = echo.trim()
+        target.isNotEmpty() && (clean == target ||
+            // OMP truncates long start text to its ACP text limit with an ellipsis.
+            (clean.endsWith("…") && clean.length > 1 && target.length > clean.length && target.startsWith(clean.dropLast(1))))
+    }
+}
+
+/** Same as [toolOutputText], minus content blocks that only repeat the call's script. */
+internal fun toolOutputTextWithoutInputEcho(raw: Any?, blocks: JSONArray?, rawInput: Any?): String? {
+    val echoes = toolInputEchoTexts(rawInput)
+    if (echoes.isEmpty() || blocks == null) return toolOutputText(raw, blocks)
+    val filtered = JSONArray()
+    for (index in 0 until blocks.length()) {
+        val block = blocks.opt(index)
+        if (!isToolInputEcho(toolValueText(block), echoes)) filtered.put(block)
+    }
+    return toolOutputText(raw, filtered)
+}
+
 /** Status-only updates and repeated tool announcements must not erase collected details. */
 internal fun TimelineItem.preserveToolDetails(previous: TimelineItem?, preserveStatus: Boolean = false): TimelineItem {
     fun inputOrPrevious(value: String, old: String) = value.takeUnless { it.isBlank() || it.trim() in setOf("{}", "null") } ?: old

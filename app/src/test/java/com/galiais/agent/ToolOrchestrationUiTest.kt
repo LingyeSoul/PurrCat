@@ -32,6 +32,22 @@ class ToolOrchestrationUiTest {
         assertEquals(ToolCallKind.ORCHESTRATION, meta.kind)
     }
 
+    @Test fun ompMultiCellEvalIsOrchestration() {
+        val script = orchestrationScript(
+            "eval",
+            """{"cells":[{"language":"js","code":"return 1"},{"language":"py","code":"print(2)"}]}""",
+            "execute",
+        )
+        assertNotNull(script)
+        assertEquals("javascript", script!!.language)
+        assertEquals("return 1", script.code)
+        assertEquals(ToolCallKind.ORCHESTRATION, describeToolCall(
+            "eval",
+            """{"cells":[{"language":"js","code":"return 1"}]}""",
+            "execute",
+        ).kind)
+    }
+
     @Test fun piCodemodeScriptIsDetectedByName() {
         val script = orchestrationScript("codemode", """{"code":"return 1 + 1"}""", "other")
         assertNotNull(script)

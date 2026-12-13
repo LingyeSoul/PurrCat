@@ -91,6 +91,57 @@ export function toolOutputText(rawOutput, content = []) {
   return parts.filter((s, i) => !parts.some((other, j) => j !== i && other.includes(s) && (other !== s || j < i))).join("\n");
 }
 
+// OMP's ACP adapter sends the eval script as start content and repeats that
+// block on the completed update. The timeline renders the script from
+// rawInput, so an echoed block must never become part of the result.
+const SCRIPT_INPUT_KEYS = ["code", "script", "program", "source"];
+
+export function toolInputEchoTexts(rawInput) {
+  const input = toolInputObject(rawInput);
+  if (!input) return [];
+  const cells = Array.isArray(input.cells) && input.cells.length > 0 ? input.cells : [input];
+  const echoes = [];
+  const startLines = [];
+  for (const cell of cells) {
+    if (!cell || typeof cell !== "object" || Array.isArray(cell)) continue;
+    const code = SCRIPT_INPUT_KEYS.map(key => cell[key]).find(value => typeof value === "string" && value.trim());
+    if (!code) continue;
+    const language = typeof cell.language === "string" && cell.language.trim() ? cell.language.trim() : "?";
+    const title = typeof cell.title === "string" ? cell.title.trim() : "";
+    echoes.push(code, `[${language}]\n${code}`);
+    if (title) echoes.push(`[${language}] ${title}\n${code}`);
+    startLines.push(title ? `[${language}] ${title}` : `[${language}]`, code);
+  }
+  // OMP joins every cell header and body into one start block.
+  if (startLines.length > 1) echoes.push(startLines.join("\n"));
+  return [...new Set(echoes)];
+}
+
+function isToolInputEcho(text, echoes) {
+  const clean = String(text || "").trim();
+  if (!clean) return false;
+  return echoes.some(echo => {
+    const target = echo.trim();
+    if (!target) return false;
+    return clean === target ||
+      // OMP truncates long start text to its ACP text limit with an ellipsis.
+      (clean.endsWith("…") && clean.length > 1 && target.length > clean.length && target.startsWith(clean.slice(0, -1)));
+  });
+}
+
+/** Same as toolOutputText, minus content blocks that only repeat a start-content echo. */
+export function toolOutputTextWithoutEchoTexts(rawOutput, content, echoes) {
+  const filtered = Array.isArray(content) && Array.isArray(echoes) && echoes.length > 0
+    ? content.filter(block => !isToolInputEcho(toolValueText(block), echoes))
+    : content;
+  return toolOutputText(rawOutput, filtered);
+}
+
+/** Same as toolOutputText, minus content blocks that only repeat the call's script. */
+export function toolOutputTextWithoutInputEcho(rawOutput, content, rawInput) {
+  return toolOutputTextWithoutEchoTexts(rawOutput, content, toolInputEchoTexts(rawInput));
+}
+
 /**
  * ACP clients render file edits from `content` diff blocks. Pi and some OMP
  * edit modes expose the patch only in `rawOutput.details`; synthesize the

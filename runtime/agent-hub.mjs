@@ -9,7 +9,7 @@ import {createInterface} from "node:readline";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "./plan-progress.mjs";
 import {agyModelOptions} from "./agent-model-options.mjs";
-import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolOutputText} from "./tool-details.mjs";
+import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts} from "./tool-details.mjs";
 import {
   unifiedGatewayModelSpecs,
   openCodeLegacyModelEntry,
@@ -5495,6 +5495,13 @@ function attachDerivedToolDiffs(upd, turn, tid) {
   if (derived.length) upd.content = [...content, ...derived];
 }
 
+// OMP truncates start content at 4k; keep just enough to match it.
+const TOOL_ECHO_CACHE_CHARS = 4096;
+
+function cachedToolInputEchoes(rawInput) {
+  return toolInputEchoTexts(rawInput).map(echo => echo.slice(0, TOOL_ECHO_CACHE_CHARS));
+}
+
 function recordTurnToolUpdate(turn, tid, upd, now) {
   attachDerivedToolDiffs(upd, turn, tid);
   if (!turn.metaToolNames) turn.metaToolNames = new Map();
@@ -5566,7 +5573,14 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       });
     }
   }
-  const outputText = toolOutputText(upd.rawOutput, contentBlocks);
+  const inputEchoes = rawInput ? cachedToolInputEchoes(rawInput) : [];
+  const cachedEchoes = Array.isArray(existing?.inputEchoes) ? existing.inputEchoes : [];
+  const outputEchoes = cachedEchoes.length > 0
+    ? cachedEchoes
+    : inputEchoes.length > 0
+      ? inputEchoes
+      : cachedToolInputEchoes(toolInputObject(existing?.input));
+  const outputText = toolOutputTextWithoutEchoTexts(upd.rawOutput, contentBlocks, outputEchoes);
   const inputText = upd.rawInput == null ? "" : typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput);
   // Legacy pi-acp sessions carry the shell command in `title` and put bash output/exit code in `_meta`.
   // A later update without rawInput must never overwrite a command the stream already carried.
@@ -5602,6 +5616,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       command: command ? String(command).slice(0, 4000) : undefined,
       cwd: cwd ? String(cwd) : undefined,
       input: inputText.slice(0, 12_000),
+      ...(inputEchoes.length ? {inputEchoes} : {}),
       result: initialResult,
       diffs,
       status,

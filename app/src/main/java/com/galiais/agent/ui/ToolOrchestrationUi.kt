@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.engine.objects
 import org.json.JSONObject
 
 /** Script payload extracted from a codemode / eval / execute orchestration tool call. */
@@ -49,7 +50,11 @@ internal fun orchestrationScript(rawName: String, input: String, kindHint: Strin
     val kind = kindHint?.trim()?.lowercase().orEmpty()
     val trimmed = input.trim()
     val obj = runCatching { JSONObject(trimmed) }.getOrNull()
-    val hasScriptField = obj != null && SCRIPT_KEYS.any { key -> obj.optString(key).isNotBlank() }
+    val cellObj = obj?.optJSONArray("cells")?.objects()?.firstOrNull { cell ->
+        SCRIPT_KEYS.any { key -> cell.optString(key).isNotBlank() }
+    }
+    val scriptObj = cellObj ?: obj
+    val hasScriptField = scriptObj != null && SCRIPT_KEYS.any { key -> scriptObj.optString(key).isNotBlank() }
     val isOrchestration = name in ORCHESTRATION_TOOL_NAMES ||
         kind == "codemode" ||
         kind == "code" ||
@@ -66,11 +71,12 @@ internal fun orchestrationScript(rawName: String, input: String, kindHint: Strin
         if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.isBlank()) return null
         return OrchestrationScript("javascript", input)
     }
+    val source = scriptObj ?: return null
     val code = SCRIPT_KEYS.firstNotNullOfOrNull { key ->
-        obj.optString(key).takeIf { it.isNotBlank() }
+        source.optString(key).takeIf { it.isNotBlank() }
     } ?: return null
     if (obj.has("command")) return null
-    val language = normalizedLanguage(obj.optString("language").ifBlank { obj.optString("lang") }, name)
+    val language = normalizedLanguage(source.optString("language").ifBlank { source.optString("lang") }, name)
     return OrchestrationScript(language, code)
 }
 
