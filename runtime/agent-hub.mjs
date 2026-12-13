@@ -6159,10 +6159,13 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const protocol = m.protocol === "pi-rpc" ? "pi-rpc" : "acp";
           const base = {...m, protocol, builtIn: m.builtIn === true, preinstalled: m.preinstalled === true};
           if (isAgyManifest(m)) {
+            // An uninstalled Antigravity has no binary yet; keep the manifest so the
+            // app can offer installation, but never derive a command from null.
+            const binary = antigravityInstallation.binary;
             manifests.set(m.id, {...base, preinstalled: false,
-              install: {...m.install, strategy: "builtin", binaryPath: antigravityInstallation.binary},
-              launch: {...m.launch, command: antigravityInstallation.binary, args: Array.isArray(m.launch?.args) && m.launch.args.length ? m.launch.args : ["acp"],
-                authLoginCommand: "'" + antigravityInstallation.binary.replace(/'/g, "'\\''") + "' acp --login"}});
+              install: {...m.install, strategy: "builtin", binaryPath: binary},
+              launch: {...m.launch, command: binary, args: Array.isArray(m.launch?.args) && m.launch.args.length ? m.launch.args : ["acp"],
+                authLoginCommand: binary ? "'" + binary.replace(/'/g, "'\\''") + "' acp --login" : ""}});
           } else if (isPiEngine(m)) {
             manifests.set(m.id, {
               ...base,

@@ -40,6 +40,14 @@
 - JVM `AgentFeedbackTest.onlyOneProgressOwnerPerAgent` `AgentFeedbackTest.byteCountsAndProgressAreOnlyForActiveTransfers` `AgentFeedbackTest.notificationDismissalAndCancellationDoNotRetainOldActions`
 - 设备 `AgentChooserTest.freshInstallOffersAllAgents` `OnDemandRuntimeTest.isolatedRuntime` `AgentFeedbackDeviceTest.agentsHaveOneProgressIndicatorAndDismissibleNotices`
 
+## 未安装 Agent 的外部配置抛出空指针
+
+2026-12-13 在真实运行环境复现。Antigravity 未安装时，Android 冷启动仍把它的清单发给 `hub/configure`，运行端构造登录命令时直接对为 null 的 `binary` 调用 `replace`，管理页每次启动都提示「外部 Agent 配置失败：Cannot read properties of null (reading 'replace')」。旧用例只发送已安装或非 Antigravity 的清单，没有覆盖未安装入口。
+
+未安装的 Agent 仍需保留清单供应用内安装，但二进制路径和登录命令必须按实际安装状态生成，状态探测报告未安装而不是抛错。已安装时继续使用解析出的绝对路径。
+
+- Node `tools/test-agent-hub-configure.mjs`
+
 ## 工具图片与活动状态
 
 图片折叠时不加载原图，展开显示缩略图，点击后按像素预算打开大图，加载失败可重试。已有活跃命令时应显示动作，不能被旧摘要、已完成事件或笼统的等待提示覆盖。只展示官方可见事件和摘要。
