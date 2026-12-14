@@ -173,3 +173,11 @@
 
 - JVM `ToolDetailsTest.ompEvalEchoedScriptIsNotRenderedAsResult` `ToolDetailsTest.multiCellEvalInputCountsAsScript` `ToolOrchestrationUiTest.ompMultiCellEvalIsOrchestration`
 - Node `tools/test-tool-details.mjs`
+
+## 清理环境的子进程找不到 curl 和 libatomic
+
+2026-12-14 复核历史会话与本机环境。内置 Node 26 动态依赖 `libatomic.so.1`，下载链路直接执行 `curl`，最小 rootfs 两个包都没有（`dpkg -l` 为空，归档里只有 `libcurl3t64-gnutls`）。安装器把二者放在 `/opt/galiais-codex/usr/lib/chatgpt/resources` 和 `/opt/galiais-install-tools/current/node-libs`，只靠启动脚本注入的 `PATH` 与 `LD_LIBRARY_PATH` 生效。白名单环境的子进程（`tools/test-super-agent-clis.mjs`、`tools/test-toolchain-install.mjs`、`env -i`）会丢掉这两条路径，报 `缺少下载工具 curl，请修复本地运行环境` 与 `libatomic.so.1: cannot open shared object file`，验收被误判成环境损坏。
+
+装配时把 `curl` 和 `libatomic.so.1` 补到 guest 的默认查找路径（`/usr/bin/curl`、`/usr/lib/<triplet>/libatomic.so.1`），已存在时保持原样。默认路径生效后不再依赖每个调用方自行转交环境变量。
+
+- Node `tools/self-test.mjs`

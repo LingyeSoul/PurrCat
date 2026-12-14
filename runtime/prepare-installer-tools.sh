@@ -33,3 +33,11 @@ for name in curl bzip2 xz unzip; do
     chmod 755 "$resources/$name.next"
     mv "$resources/$name.next" "$resources/$name"
 done
+# Child processes that start with a clean environment get neither the resources PATH nor the launcher LD path.
+mkdir -p "$root/usr/bin" "$root/usr/lib/$triplet"
+if [ ! -e "$root/usr/bin/curl" ]; then
+    ln -sfn /opt/galiais-codex/usr/lib/chatgpt/resources/curl "$root/usr/bin/curl"
+fi
+if [ ! -e "$root/usr/lib/$triplet/libatomic.so.1" ]; then
+    ln -sfn /opt/galiais-install-tools/current/node-libs/libatomic.so.1 "$root/usr/lib/$triplet/libatomic.so.1"
+fi

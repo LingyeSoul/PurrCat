@@ -2825,6 +2825,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
 
   const instToolsSh = fs.readFileSync(path.join(rootDir, "runtime", "prepare-installer-tools.sh"), "utf8");
   assert.ok(instToolsSh.includes("if ! (cd \"$target\" && sha256sum -c files.sha256"), "prepare-installer-tools.sh must skip host tar when PRoot non-root unpack already verified");
+  assert.ok(instToolsSh.includes("ln -sfn /opt/galiais-codex/usr/lib/chatgpt/resources/curl \"$root/usr/bin/curl\""), "prepare-installer-tools.sh must expose curl on the default PATH for clean-environment children");
+  assert.ok(instToolsSh.includes("ln -sfn /opt/galiais-install-tools/current/node-libs/libatomic.so.1 \"$root/usr/lib/$triplet/libatomic.so.1\""), "prepare-installer-tools.sh must expose libatomic on the default loader path");
 
   // 3. provider-gateway 实测：Claude 请求携带 [1m] 上下文后缀转发到 openai_responses 上游时必须剥离为裸模型名
   let seenUpstreamModel = null;
