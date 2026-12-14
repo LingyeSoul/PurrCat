@@ -4,6 +4,14 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## OMP 与 OpenCode 原生配置入口报未知 Agent
+
+2026-12-14 对照运行端路径与 Hub 实测复现。Agent 管理详情里的原生配置入口对所有引擎开放，但 `agent-config.mjs` 的规格表只有 Codex、Claude Code、Antigravity 和 Pi，OMP 与 OpenCode（含遗留 `opencode` 别名）点击后返回「未知 Agent」，配置变更检查也因相同校验失败被静默忽略。旧测试只遍历前四种引擎，没有覆盖新增 ACP 引擎及其配置文件树。Hub 的重载入口还把 OMP/OpenCode 排除在释放实例白名单之外，配置页的「重启 Agent」无法生效。
+
+为 OMP 与 OpenCode 补齐全局/项目原生配置、指令、规则与代理目录，兼容 `opencode` 别名并允许 `.jsonc` 文本配置；配置检查与重载入口使用同一套引擎标识。重载白名单加入 OMP/OpenCode，Android 按 Hub 释放流程等待下次发送。测试先验证旧实现抛出「未知 Agent」和重载被拒绝，再验证读写、备份、修订号与 Hub 列表/重载。
+
+- Node `tools/self-test.mjs` `tools/test-agent-hub-configure.mjs`
+
 ## 浏览器面板打开即创建空白会话
 
 2026-12-14 对照代码路径复现。人工点击聊天页或设置页的浏览器按钮后，`showBrowser` 立即创建会话并补 `about:blank` 标签页；切换器只列会话没有关闭入口，关闭最后一个标签又会补回空白页，空会话持续占用并发上限且无法移除。原测试只覆盖 URL 策略与截图采样，没有覆盖面板打开和会话关闭。

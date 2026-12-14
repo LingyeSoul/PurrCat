@@ -6120,9 +6120,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "agentConfig/write": return await agentConfigStore.write(params);
     case "agentConfig/restore": return await agentConfigStore.write(params, true);
     case "agentConfig/reload": {
-      const targetId = String(params.agentId || "").trim();
+      const requestedId = String(params.agentId || "").trim();
+      const targetId = requestedId === "opencode" ? "opencode2" : requestedId;
       const baseId = resolveControlBaseEngine(targetId);
-      if (baseId !== "antigravity" && baseId !== "pi") throw new Error("请使用原生引擎重载入口");
+      if (!["antigravity", "pi", "omp", "opencode2"].includes(baseId)) throw new Error("请使用原生引擎重载入口");
       validateAgentId(targetId);
       if ([...activeTurns.keys(), ...busySessions.keys()].some(key => key.startsWith(`${targetId}:`))) {
         return {ok: false, busy: true};

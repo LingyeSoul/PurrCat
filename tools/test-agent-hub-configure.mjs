@@ -101,13 +101,28 @@ async function installedConfiguration(home) {
   });
 }
 
+async function configurationEndpoints(home) {
+  await withHub(home, async rpc => {
+    for (const agentId of ["omp", "opencode2", "opencode"]) {
+      const listed = await rpc("agentConfig/list", {agentId, scope: "global", cwd: home});
+      assert.ok(listed.files.length > 0, `${agentId} native config files must be listed`);
+      assert.equal(listed.scope, "global");
+      const released = await rpc("agentConfig/reload", {agentId});
+      assert.equal(released.ok, true, `${agentId} must release its driver for reload`);
+    }
+  });
+}
+
 const first = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 const second = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
+const third = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 try {
   await uninstalledConfiguration(first);
   await installedConfiguration(second);
+  await configurationEndpoints(third);
   console.log("AGENT_HUB_CONFIGURE_TESTS_PASSED");
 } finally {
   await fs.rm(first, {recursive: true, force: true});
   await fs.rm(second, {recursive: true, force: true});
+  await fs.rm(third, {recursive: true, force: true});
 }
