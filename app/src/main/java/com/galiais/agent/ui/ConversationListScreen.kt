@@ -139,6 +139,7 @@ fun ConversationListScreen(
     onOpenDirectory: (String) -> Unit = {},
     onOpenSuperAgentSettings: (() -> Unit)? = null,
     onOpenAgents: () -> Unit = {},
+    onOpenBots: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val environment by app.runtime.environment.collectAsState()
@@ -287,8 +288,16 @@ fun ConversationListScreen(
         }
     }
     val pendingKeys = remember(requests) { requests.mapNotNull { it.conversation }.toSet() }
-    val scopedSummaries = remember(summaries, settings.activeWorkspaceScope, settings.agentProfiles, settings.linuxEnvs) {
-        filterSummariesByWorkspaceScope(summaries, settings.activeWorkspaceScope, settings, app.settings)
+    val botState by app.conversations.bots.state.collectAsState()
+    val botSessions = remember(botState.space?.rounds) {
+        botState.space?.rounds.orEmpty().asSequence().flatMap { it.steps }.mapNotNull { it.key }.toSet()
+    }
+    // Keep the regular inbox compact. Requests, explicit searches and filters still expose raw sessions.
+    val scopedSummaries = remember(summaries, settings.activeWorkspaceScope, settings.agentProfiles, settings.linuxEnvs,
+        botSessions, activeFilterOrSearch, pendingKeys) {
+        val all = filterSummariesByWorkspaceScope(summaries, settings.activeWorkspaceScope, settings, app.settings)
+        if (activeFilterOrSearch || botSessions.isEmpty() || onOpenBots == null) all
+        else all.filterNot { it.key in botSessions && it.key !in pendingKeys }
     }
     val filterChips = remember(scopedSummaries, pendingKeys, selectedFilter) {
         ensureSelectedFilterChip(buildConversationFilterChips(scopedSummaries, pendingKeys, selectedFilter), selectedFilter)
@@ -386,7 +395,7 @@ fun ConversationListScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Image(
-                        painter = painterResource(R.drawable.ic_solbraid_brand),
+                        painter = painterResource(R.drawable.ic_galiais_brand),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.size(24.dp).clip(D.shape(6.dp)).border(0.75.dp, G.border, D.shape(6.dp)),
@@ -429,6 +438,9 @@ fun ConversationListScreen(
                     }
                 }
                 ConversationOverflowMenu("更多", showHomeMenu, { showHomeMenu = it }) {
+                    onOpenBots?.let { openBots ->
+                        GaliaisMenuRow("Bot 中心", icon = GaliaisIcons.Bot, onClick = { showHomeMenu = false; openBots() })
+                    }
                     if (runtime.ready) {
                         GaliaisMenuRow("Super-Agent 编排看板", icon = GaliaisIcons.GitBranch, onClick = { showHomeMenu = false; superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true })
                         GaliaisMenuRow("已归档会话", icon = GaliaisIcons.Archive, onClick = { showHomeMenu = false; showArchived = true })
@@ -1353,7 +1365,7 @@ private fun ConversationRow(
                     }
                 }
                 val isClonedAgent = remember(summary.key.engine.id) { AgentCatalog.isClonedProfile(summary.key.engine.id) }
-                val convLinuxEnvId = remember(summary.key.route) { app.settings.conversationLinuxEnvId(summary.key.route) }
+                val convLinuxEnvId = app.settings.conversationLinuxEnvId(summary.key.route)
                 val nonDefaultEnvName = remember(convLinuxEnvId, linuxEnvs) {
                     if (convLinuxEnvId == com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID) null
                     else linuxEnvs.firstOrNull { it.id == convLinuxEnvId }?.name ?: convLinuxEnvId
@@ -1603,9 +1615,8 @@ private fun NewConversationSheet(
                                         val nextProvider = settings.defaultProviderIdFor(item)
                                         providerId = nextProvider
                                         model = settings.defaultModelFor(item) ?: settings.provider(nextProvider)?.models?.firstOrNull() ?: ""
-                                        settings.agentProfiles.firstOrNull { it.id == item.id }?.let { prof ->
-                                            selectedLinuxEnvId = prof.defaultLinuxEnvId
-                                        }
+                                        selectedLinuxEnvId = settings.agentProfile(item.id)?.defaultLinuxEnvId
+                                            ?: settings.defaultLinuxEnv().id
                                     },
                                 )
                             }
@@ -1698,7 +1709,7 @@ private fun NewConversationSheet(
                 Text("默认 Linux 环境 · 原文件 · $external", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             } else if (settings.linuxEnvs.size > 1) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("运行 Linux 环境", style = SolTheme.typography.labelMedium, color = G.inkMuted)
+                    Text("会话分组与终端环境", style = SolTheme.typography.labelMedium, color = G.inkMuted)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         settings.linuxEnvs.forEach { env ->
                             SelectableChip(

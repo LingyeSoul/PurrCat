@@ -15,7 +15,7 @@ export async function testRuntimeDeployment() {
     "runtime files must not end in .gz: Android's asset step renames them");
   assert.ok(manifest.runtimeFiles.includes("models-dev.bin"), "models.dev snapshot must ship with the runtime");
   assert.ok(fs.existsSync(path.join(runtime, "models-dev.bin")), "models-dev.bin must exist");
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-deploy-test-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-deploy-test-"));
   try {
     const source = path.join(home, "source");
     fs.mkdirSync(source);

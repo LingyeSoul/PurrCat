@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.galiais.agent.BuildConfig.APP_NAME
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.AgentManifest
@@ -147,9 +148,9 @@ fun AgentSetupScreen(app: GaliaisApplication) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (installing) {
-                    Text("安装进行中，完成后即可进入 Solbraid。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                    Text("安装进行中，完成后即可进入 $APP_NAME。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                 }
-                PrimaryPillButton("完成，进入 Solbraid", onClick = ::finish, enabled = !installing, modifier = Modifier.fillMaxWidth())
+                PrimaryPillButton("完成，进入 $APP_NAME", onClick = ::finish, enabled = !installing, modifier = Modifier.fillMaxWidth())
                 SecondaryPillButton("稍后设置", onClick = ::finish, enabled = !installing, modifier = Modifier.fillMaxWidth())
             }
         }

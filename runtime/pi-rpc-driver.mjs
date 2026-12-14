@@ -259,7 +259,7 @@ function buildPiConfigOptions({currentModel, availableModels, thinkingLevel, ava
 /**
  * 为自定义网关服务商生成隔离的 PI_CODING_AGENT_DIR 覆盖层：
  * - 复用用户基础目录的 settings/auth/extensions/skills/prompts/mcp/AGENTS.md（软链）
- * - 生成仅含 $SOLBRAID_GATEWAY_TOKEN 占位引用的 models.json（绝不将密钥写入磁盘）
+ * - 生成仅含 $GALIAIS_GATEWAY_TOKEN 占位引用的 models.json（绝不将密钥写入磁盘）
  */
 export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, providerInfo, gatewayConfig, sessionId, modelId, agentId = "pi"}) {
   fs.mkdirSync(overlayDir, {recursive: true, mode: 0o700});
@@ -310,10 +310,10 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
   }
   const modelsJson = {
     providers: {
-      solbraid: {
+      galiais: {
         name: providerInfo?.name || "PurrCat Gateway",
         baseUrl,
-        apiKey: "$SOLBRAID_GATEWAY_TOKEN",
+        apiKey: "$GALIAIS_GATEWAY_TOKEN",
         api,
         authHeader,
         models: specs.map(spec => {
@@ -328,7 +328,7 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
     },
   };
   fs.writeFileSync(path.join(overlayDir, "models.json"), JSON.stringify(modelsJson, null, 2) + "\n", {mode: 0o600});
-  return {overlayDir, providerKey: "solbraid", defaultModelId: specs[0]?.id || modelId || "default"};
+  return {overlayDir, providerKey: "galiais", defaultModelId: specs[0]?.id || modelId || "default"};
 }
 
 /**
@@ -447,7 +447,7 @@ export class PiRpcDriver {
     if (this.providerInfo?.id && this.gatewayConfig?.port > 0 && this.gatewayConfig?.token) {
       const baseAgentDir = spawnEnv.PI_CODING_AGENT_DIR || path.join(spawnEnv.HOME || process.env.HOME || "/home/agent", ".pi", "agent");
       const safeSid = String(this._sessionId || randomUUID()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-      const overlayDir = path.join(baseAgentDir, ".solbraid-sessions", safeSid);
+      const overlayDir = path.join(baseAgentDir, ".galiais-sessions", safeSid);
       const prepared = await preparePiGatewayAgentDir({
         agentId: this.agentId,
         baseAgentDir,
@@ -460,7 +460,7 @@ export class PiRpcDriver {
       this.gatewayOverlayDir = prepared.overlayDir;
       this.gatewayProviderKey = prepared.providerKey;
       spawnEnv.PI_CODING_AGENT_DIR = prepared.overlayDir;
-      spawnEnv.SOLBRAID_GATEWAY_TOKEN = this.gatewayConfig.token;
+      spawnEnv.GALIAIS_GATEWAY_TOKEN = this.gatewayConfig.token;
       if (!args.includes("--provider")) args.push("--provider", prepared.providerKey);
       if (prepared.defaultModelId && !args.includes("--model")) args.push("--model", prepared.defaultModelId);
     }

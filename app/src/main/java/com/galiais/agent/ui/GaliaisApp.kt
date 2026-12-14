@@ -213,8 +213,8 @@ fun GaliaisApp(app: GaliaisApplication) {
         terminalRequest = TerminalLaunchRequest(cwd, sshHost, sessionId, onClosed = onClosed)
         safeNavigate("terminal")
     }
-    val openEnvTerminal: (String) -> Unit = { envId ->
-        val env = app.linuxEnvs.getEnv(envId)
+    val openEnvTerminal: (String) -> Unit = open@{ envId ->
+        val env = app.settings.state.value.linuxEnv(envId) ?: return@open app.conversations.notify("环境已删除或不存在")
         val envCwd = "/home/${env.tuning.defaultUser}/workspace"
         terminalRequest = TerminalLaunchRequest(cwd = envCwd, linuxEnvId = envId)
         safeNavigate("terminal")
@@ -294,6 +294,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 app = app,
                                                 modifier = modifier,
                                                 open = openConversation,
+                                                onOpenBots = { safeNavigate("settings/bots") },
                                                 pendingCreate = pendingCreate,
                                                 onConsumePendingCreate = { pendingCreate = null },
                                                 pendingAddProject = pendingAddProject,
@@ -424,6 +425,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             app = app,
                                             modifier = modifier,
                                             open = openConversation,
+                                            onOpenBots = { safeNavigate("settings/bots") },
                                             pendingCreate = pendingCreate,
                                             onConsumePendingCreate = { pendingCreate = null },
                                             pendingAddProject = pendingAddProject,
@@ -586,6 +588,15 @@ fun GaliaisApp(app: GaliaisApplication) {
                 )
             }
             composable("settings/extensions") { ExtensionsScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/bots") {
+                BotCenterScreen(app, snackbar, onBack = ::safePopBack, room = { safeNavigate("settings/bots/$it") })
+            }
+            composable("settings/bots/{room}?task={task}", arguments = listOf(
+                navArgument("task") { type = NavType.StringType; nullable = true; defaultValue = null },
+            )) { entry ->
+                BotRoomScreen(app, snackbar, entry.arguments?.getString("room").orEmpty(), ::safePopBack, openConversation,
+                    target = entry.arguments?.getString("task"), openRoom = { safeNavigate("settings/bots/$it") })
+            }
             composable("settings/superagent") {
                 SuperAgentSettingsScreen(
                     app = app,
@@ -735,6 +746,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                             tab = 2
                             navigation.popBackStack("home", inclusive = false)
                         },
+                        onOpenEnvTerminal = openEnvTerminal,
                         onOpenNativeTui = { tuiCwd, onClosed ->
                             terminalRequest = TerminalLaunchRequest(
                                 cwd = tuiCwd,
@@ -902,7 +914,7 @@ fun GaliaisBottomBar(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val allTabs = remember(extraTabLabels) {
         if (extraTabLabels.isEmpty()) tabs
         else tabs + extraTabLabels.map { Tab(it, GaliaisIcons.Sparkles) }
@@ -1195,7 +1207,7 @@ private fun FloatingDockTrack(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val colorDur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val dockShape = d.floatingNavShape
     val innerShape = d.floatingNavInnerShape

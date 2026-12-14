@@ -47,7 +47,7 @@ class ChatAgentsDrawerModelTest {
     )
 
     @Test
-    fun extractsNativeSubagentsAcrossClaudeCodexAndAntigravityAndExcludesSolbraidDelegates() {
+    fun extractsNativeSubagentsAcrossClaudeCodexAndAntigravityAndExcludesGaliaisDelegates() {
         val claudeTool = TimelineItem.ToolCall(
             id = "t1",
             name = "Agent",
@@ -69,7 +69,7 @@ class ChatAgentsDrawerModelTest {
             result = """{"conversationId":"conv_999"}""",
             status = ItemStatus.COMPLETED,
         )
-        val solbraidDelegate = TimelineItem.ToolCall(
+        val galiaisDelegate = TimelineItem.ToolCall(
             id = "t4",
             name = "mcp_galiais_delegate_to_agent",
             input = """{"task":"已由 Delegation 卡片展示"}""",
@@ -126,8 +126,8 @@ class ChatAgentsDrawerModelTest {
         assertEquals("ses_testchild00000000000000", openCode.agentHintId)
         assertEquals("Audit OpenCode child", openCode.title)
 
-        assertFalse(isNativeSubagentToolCall(solbraidDelegate))
-        assertNull(extractNativeSubagent(solbraidDelegate))
+        assertFalse(isNativeSubagentToolCall(galiaisDelegate))
+        assertNull(extractNativeSubagent(galiaisDelegate))
         assertFalse(isNativeSubagentToolCall(manageSubagent))
     }
 

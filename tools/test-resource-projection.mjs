@@ -6,7 +6,7 @@ import {fileURLToPath} from "node:url";
 
 const ENV_KEYS = [
   "HOME",
-  "SOLBRAID_BUILTIN_MCP_MODE",
+  "GALIAIS_BUILTIN_MCP_MODE",
   "PI_CODING_AGENT_DIR",
   "PI_CONFIG_DIR",
   "OMP_PROFILE",
@@ -22,7 +22,7 @@ fs.mkdirSync(skillDir, {recursive: true});
 fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: review\ndescription: 资源投影测试\n---\n\n# Review\n", "utf8");
 
 process.env.HOME = home;
-process.env.SOLBRAID_BUILTIN_MCP_MODE = "native";
+process.env.GALIAIS_BUILTIN_MCP_MODE = "native";
 delete process.env.PI_CODING_AGENT_DIR;
 delete process.env.PI_CONFIG_DIR;
 delete process.env.OMP_PROFILE;
@@ -121,7 +121,7 @@ includes(path.join(project, "GEMINI.md"), "PROJECT_SHARED_RULE");
 includes(path.join(project, ".omp", "AGENTS.md"), "PROJECT_SHARED_RULE");
 excludes(path.join(project, ".omp", "AGENTS.md"), "PROJECT_PI_RULE");
 
-const openCodeAgent = path.join(home, ".config", "opencode", "agents", "solbraid-reviewer-global.md");
+const openCodeAgent = path.join(home, ".config", "opencode", "agents", "galiais-reviewer-global.md");
 const openCodeAgentMd = read(openCodeAgent);
 assert.match(openCodeAgentMd, /mode: subagent/);
 assert.match(openCodeAgentMd, /steps: 12/);
@@ -131,14 +131,14 @@ assert.match(openCodeAgentMd, /action: edit/);
 assert.match(openCodeAgentMd, /action: shell/);
 assert.match(openCodeAgentMd, /effect: deny/);
 
-const ompAgent = path.join(home, ".omp", "agent", "agents", "solbraid-reviewer-global.md");
+const ompAgent = path.join(home, ".omp", "agent", "agents", "galiais-reviewer-global.md");
 const ompAgentMd = read(ompAgent);
 assert.match(ompAgentMd, /name: reviewer-global/);
 assert.match(ompAgentMd, /tools: Read, Grep/);
 assert.ok(!ompAgentMd.includes("disallowedTools"), "OMP has no disallowedTools frontmatter");
 
-assert.ok(fs.existsSync(path.join(project, ".opencode", "agents", "solbraid-reviewer-project.md")), "project OpenCode subagent must be projected");
-assert.ok(fs.existsSync(path.join(project, ".omp", "agents", "solbraid-reviewer-project.md")), "project OMP subagent must be projected");
+assert.ok(fs.existsSync(path.join(project, ".opencode", "agents", "galiais-reviewer-project.md")), "project OpenCode subagent must be projected");
+assert.ok(fs.existsSync(path.join(project, ".omp", "agents", "galiais-reviewer-project.md")), "project OMP subagent must be projected");
 
 const claudeHooks = JSON.parse(read(path.join(home, ".claude", "settings.json")));
 assert.equal(claudeHooks.hooks.PreToolUse[0].hooks[0].command, "echo managed");
@@ -148,11 +148,11 @@ assert.ok(fs.existsSync(path.join(home, ".gemini", "config", "hooks.json")));
 assert.ok(!fs.existsSync(path.join(home, ".pi", "agent", "hooks")), "Pi must not receive Claude-style shell hooks");
 assert.ok(!fs.existsSync(path.join(home, ".omp", "agent", "hooks")), "OMP must not receive Claude-style shell hooks");
 
-const sharedSkill = path.join(home, ".agents", "skills", "solbraid-review");
+const sharedSkill = path.join(home, ".agents", "skills", "galiais-review");
 assert.equal(fs.lstatSync(sharedSkill).isSymbolicLink(), true, "shared skill must be a symlink");
 assert.equal(fs.realpathSync(sharedSkill), fs.realpathSync(skillDir));
-assert.ok(!fs.existsSync(path.join(home, ".claude", "skills", "solbraid-review")), "Pi/OMP/OpenCode-targeted skill must not leak into Claude");
-assert.ok(!fs.existsSync(path.join(home, ".gemini", "config", "skills", "solbraid-review")), "Pi/OMP/OpenCode-targeted skill must not leak into Antigravity");
+assert.ok(!fs.existsSync(path.join(home, ".claude", "skills", "galiais-review")), "Pi/OMP/OpenCode-targeted skill must not leak into Claude");
+assert.ok(!fs.existsSync(path.join(home, ".gemini", "config", "skills", "galiais-review")), "Pi/OMP/OpenCode-targeted skill must not leak into Antigravity");
 
 // Relocated directories must follow the native environment contracts.
 const customPi = path.join(home, "custom-pi");

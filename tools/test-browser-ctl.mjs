@@ -6,11 +6,11 @@ import {execFile} from "node:child_process";
 import {fileURLToPath} from "node:url";
 import {promisify} from "node:util";
 import {PluginKernel, startPluginControlServer} from "../runtime/plugin-kernel.mjs";
-import {callHostControl} from "../runtime/solbraid-ctl-client.mjs";
+import {callHostControl} from "../runtime/galiais-ctl-client.mjs";
 
 const execFileAsync = promisify(execFile);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const cliPath = path.join(here, "..", "runtime", "solbraid-cli.mjs");
+const cliPath = path.join(here, "..", "runtime", "galiais-cli.mjs");
 const tinyPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "browser-ctl-"));
 const runDir = path.join(root, ".galiais", "run");
@@ -34,12 +34,12 @@ const srv = await startPluginControlServer(kernel, {
 const baseEnv = {
   ...process.env,
   HOME: root,
-  SOLBRAID_PLUGIN_CTL_SOCKET: sockPath,
-  SOLBRAID_PLUGIN_CTL_TOKEN_FILE: tokenFile,
+  GALIAIS_PLUGIN_CTL_SOCKET: sockPath,
+  GALIAIS_PLUGIN_CTL_TOKEN_FILE: tokenFile,
 };
-delete baseEnv.SOLBRAID_REMOTE_SESSION;
-delete baseEnv.SOLBRAID_SESSION_ID;
-delete baseEnv.SOLBRAID_DELEGATE_DISABLED;
+delete baseEnv.GALIAIS_REMOTE_SESSION;
+delete baseEnv.GALIAIS_SESSION_ID;
+delete baseEnv.GALIAIS_DELEGATE_DISABLED;
 try {
   const status = await callHostControl("browserStatus", {}, {env: baseEnv});
   assert.equal(status.ok, true);
@@ -50,9 +50,9 @@ try {
   assert.equal(seen.at(-1).action, "open");
   assert.equal(seen.at(-1).params.sessionId, "session-frame", "top-level sessionId must merge into params");
 
-  const viaEnv = await callHostControl("browserSnapshot", {}, {env: {...baseEnv, SOLBRAID_SESSION_ID: "session-env"}});
+  const viaEnv = await callHostControl("browserSnapshot", {}, {env: {...baseEnv, GALIAIS_SESSION_ID: "session-env"}});
   assert.equal(viaEnv.ok, true);
-  assert.equal(seen.at(-1).params.sessionId, "session-env", "env SOLBRAID_SESSION_ID must be sent in socket frame");
+  assert.equal(seen.at(-1).params.sessionId, "session-env", "env GALIAIS_SESSION_ID must be sent in socket frame");
 
   await callHostControl("browserRead", {sessionId: "nested"}, {env: baseEnv, sessionId: "top-level"});
   assert.equal(seen.at(-1).params.sessionId, "nested", "explicit params sessionId must win");
@@ -81,7 +81,7 @@ try {
   assert.equal(seen.at(-1).params.sessionId, "cli-session");
 
   const cliEnvSession = await execFileAsync(process.execPath, [cliPath, "browser", "logs"], {
-    env: {...baseEnv, SOLBRAID_SESSION_ID: "cli-env-session"},
+    env: {...baseEnv, GALIAIS_SESSION_ID: "cli-env-session"},
   });
   assert.equal(JSON.parse(cliEnvSession.stdout).ok, true);
   assert.equal(seen.at(-1).action, "logs");
@@ -93,7 +93,7 @@ try {
   const bare = await startPluginControlServer(kernel, {socketPath: bareSock, tokenFile: bareToken});
   try {
     const missing = await callHostControl("browserStatus", {}, {
-      env: {...baseEnv, SOLBRAID_PLUGIN_CTL_SOCKET: bareSock, SOLBRAID_PLUGIN_CTL_TOKEN_FILE: bareToken},
+      env: {...baseEnv, GALIAIS_PLUGIN_CTL_SOCKET: bareSock, GALIAIS_PLUGIN_CTL_TOKEN_FILE: bareToken},
     });
     assert.equal(missing.ok, false);
     assert.ok(String(missing.error).includes("Browser Use"), "missing onBrowserUse must throw a clear error");

@@ -8,14 +8,14 @@ import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {Readable} from "node:stream";
 import zlib from "node:zlib";
-import {randomBytes, timingSafeEqual} from "node:crypto";
+import {createHash, randomBytes, timingSafeEqual} from "node:crypto";
 import {
   responsesToChatRequest, responsesToAnthropicRequest, responsesToGeminiRequest,
   anthropicToChatRequest, anthropicToResponsesRequest, anthropicToGeminiRequest,
   pipeChatToResponses, pipeAnthropicToResponses, pipeGeminiToResponses,
   pipeChatToAnthropic, pipeResponsesToAnthropic, pipeGeminiToAnthropic,
   chatToResponsesRequest, geminiToResponsesRequest, CompatibleResponseWriter, pipeResponsesToCompatible,
-  ResponsesSseWriter, extractResponsesTools, collectAnthropicSeenToolIds, estimateRequestTokens,
+  ResponsesSseWriter, materializeResponsesTools, downgradeResponsesCustomTools, collectAnthropicSeenToolIds, estimateRequestTokens,
   repairNativeAnthropicBody, normalizeNativeGeminiBody,
 } from "./provider-translators.mjs";
 import {recordUsageEvent as writeUsageEvent, redactUsageError} from "./usage-ledger.mjs";
@@ -28,11 +28,11 @@ import {prepareProviderRequest, validateRequestOptions} from "./provider-request
 import {keepProviderConnectionAlive, canRetryProviderResponse, startProviderStream, createStreamIdleHeartbeat, providerErrorMessage} from "./provider-connection.mjs";
 import {matchResponseTransport} from "./provider-response-format.mjs";
 import {restoreGeminiRequestSignatures, protectGeminiResponse} from "./gemini-signatures.mjs";
-import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {callHostControl} from "./galiais-ctl-client.mjs";
 import {
   interpolateHeaders, isBothAuthRefused, unwrapBusinessErrorResponse,
   zhipuCodingFallbackUrl, pairedRegionAlternateUrl, maybeFixUnsupportedParamBody,
-  isCustomToolRefusal, isAnthropicBetaRefusal, isHealableUpstreamError,
+  isAdditionalToolsRefusal, isCustomToolRefusal, isAnthropicBetaRefusal, isHealableUpstreamError,
 } from "./provider-quirks.mjs";
 import {queryProviderBalance, isSameExactOrigin, keyMatchesProtocol} from "./provider-balance.mjs";
 import {normalizeInputTypes} from "./model-input-types.mjs";
@@ -350,7 +350,7 @@ function writeSynthesizedAnthropicSse(res, model, translated) {
   return parsed;
 }
 const AUTH_MODES = new Set(["bearer", "x-api-key", "x-goog-api-key", "api-key", "none"]);
-const AUTH_HEADER_KEYS = new Set(["authorization", "x-api-key", "x-goog-api-key", "api-key", "x-solbraid-client"]);
+const AUTH_HEADER_KEYS = new Set(["authorization", "x-api-key", "x-goog-api-key", "api-key", "x-galiais-client"]);
 
 let cachedNetConfig = null;
 let cachedNetConfigAt = 0;
@@ -1354,7 +1354,7 @@ function transportOptsFor(provider, keyMeta = null) {
 export function upstreamSearchParams(params) {
   const clean = new URLSearchParams();
   for (const [key, value] of params) {
-    if (key.toLowerCase() !== "key" && !key.toLowerCase().startsWith("solbraid_")) clean.append(key, value);
+    if (key.toLowerCase() !== "key" && !key.toLowerCase().startsWith("galiais_")) clean.append(key, value);
   }
   return clean;
 }
@@ -2325,29 +2325,39 @@ async function handleCompatibleResponsesCompact(provider, target, body, res, sig
   res.end(JSON.stringify(compactPayload));
 }
 
-function downgradeResponsesCustomTools(body) {
-  const {tools, namespaceMap, customSet} = extractResponsesTools(body.tools);
-  if (customSet.size === 0 && namespaceMap.size === 0) return null;
-  const flatTools = tools.map(t => ({type: "function", name: t.name, description: t.description, parameters: t.parameters}));
-  const input = Array.isArray(body.input) ? body.input.map(item => {
-    if (!item || typeof item !== "object") return item;
-    if (item.type === "custom_tool_call") {
-      return {
-        type: "function_call",
-        call_id: item.call_id,
-        name: item.namespace ? `${item.namespace}__${item.name}` : item.name,
-        arguments: JSON.stringify({input: item.input ?? ""}),
-      };
-    }
-    if (item.type === "custom_tool_call_output") {
-      return {type: "function_call_output", call_id: item.call_id, output: item.output};
-    }
-    if (item.type === "function_call" && item.namespace) {
-      return {...item, namespace: undefined, name: `${item.namespace}__${item.name}`};
-    }
-    return item;
-  }) : body.input;
-  return {req: {...body, tools: flatTools, input}, namespaceMap, customSet};
+// Only remember successful compatibility retries. Never store a conversation's tools.
+const responsesToolModes = new Map();
+async function fetchCodexResponses(provider, target, path, body, headers, signal, sessionVars) {
+  const url = joinUrl(target.baseUrl, path, provider.queryParams);
+  const hasDeltas = Array.isArray(body.input) && body.input.some(item => item?.type === "additional_tools");
+  const key = hasDeltas && provider.id + ":" + createHash("sha256").update(JSON.stringify([url, body.model])).digest("hex");
+  const known = key && responsesToolModes.get(key);
+  const cached = known?.until > Date.now() ? known : null;
+  let payload = cached ? materializeResponsesTools(body) : body;
+  let flat = cached?.flat && payload !== body ? downgradeResponsesCustomTools(payload) : null;
+  let upstream, error;
+  async function send() {
+    signal?.throwIfAborted();
+    const extra = {...headers};
+    if (payload !== body) delete extra["x-openai-internal-codex-responses-lite"];
+    upstream = await fetchWithKeyPool(provider, url, flat?.req ?? payload, extra, signal, sessionVars);
+    error = upstream.ok ? null : await readErrorText(upstream, provider);
+  }
+  await send();
+  if (hasDeltas && payload === body && isAdditionalToolsRefusal(upstream.status, error)) {
+    payload = materializeResponsesTools(body);
+    if (payload !== body) await send();
+  }
+  if (!flat && isCustomToolRefusal(upstream.status, error)) {
+    payload = materializeResponsesTools(payload);
+    flat = downgradeResponsesCustomTools(payload);
+    if (flat) await send();
+  }
+  if (key && payload !== body && upstream.ok && (!cached || (flat && !cached.flat))) {
+    if (responsesToolModes.size >= 256) responsesToolModes.delete(responsesToolModes.keys().next().value);
+    responsesToolModes.set(key, {until: Date.now() + 30 * 60_000, flat: Boolean(flat)});
+  }
+  return {upstream, error, flat};
 }
 
 async function handleCodexIngress(provider, subPath, body, req, res, signal, reqMetaExtra = {}) {
@@ -2360,26 +2370,24 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
   const sessionVars = {protocol: target.protocol, sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", subagentId: String(req.headers["x-openai-subagent"] || ""), model: body.model || ""};
   if (cleanSubPath === "/responses/compact") {
     if (target.protocol === "openai_responses") {
-      const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses/compact", provider.queryParams), body, {}, signal, sessionVars);
+      const {upstream, error} = await fetchCodexResponses(provider, target, cleanSubPath, body, {}, signal, sessionVars);
       if (upstream.ok) {
         await passthroughWithUsage(upstream, res, meta, allowFailover);
         return;
       }
       // 许多第三方 Responses 中转不支持 /responses/compact（返回 404/405/501），自动降级为网关兼容摘要压缩。
       if (![404, 405, 501].includes(upstream.status)) {
-        const err = await readErrorText(upstream, provider);
-        failOrSend(res, "openai", upstream.status, err, meta, startedAt, allowFailover);
+        failOrSend(res, "openai", upstream.status, error, meta, startedAt, allowFailover);
         return;
       }
-      upstream.body?.cancel?.().catch(() => {});
     }
-    await handleCompatibleResponsesCompact(provider, target, body, res, signal, meta, startedAt, allowFailover, reqMetaExtra.trustedSessionId);
+    await handleCompatibleResponsesCompact(provider, target, materializeResponsesTools(body), res, signal, meta, startedAt, allowFailover, reqMetaExtra.trustedSessionId);
     return;
   }
   if (cleanSubPath !== "/responses") { sendError(res, "openai", 404, "Unknown Codex endpoint"); return; }
 
   if (PLUGIN_PROTOCOL_RE.test(String(target.protocol || ""))) {
-    const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(provider, target, body, "openai-responses", signal);
+    const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(provider, target, materializeResponsesTools(body), "openai-responses", signal);
     if (!plugUp.ok) { const err = await readErrorText(plugUp, provider); failOrSend(res, "openai", plugUp.status, err, meta, startedAt, allowFailover); return; }
     const rawText = await plugUp.text();
     let parsedUp = rawText;
@@ -2425,21 +2433,15 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
     ]) {
       if (req.headers[h]) extra[h] = String(req.headers[h]);
     }
-    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), {...body, stream: wantStream}, extra, signal, sessionVars);
+    const {upstream, error, flat} = await fetchCodexResponses(provider, target, cleanSubPath, {...body, stream: wantStream}, extra, signal, sessionVars);
     if (!upstream.ok) {
-      const err = await readErrorText(upstream, provider);
-      if (isCustomToolRefusal(upstream.status, err)) {
-        const downgraded = downgradeResponsesCustomTools({...body, stream: wantStream});
-        if (downgraded) {
-          const retryUp = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), downgraded.req, extra, signal, sessionVars);
-          if (!retryUp.ok) { const err2 = await readErrorText(retryUp, provider); failOrSend(res, "openai", retryUp.status, err2, meta, startedAt, allowFailover); return; }
-          const {wrapped, usage} = wrapUpstreamForUsage(retryUp, startedAt);
-          const writer = new ResponsesSseWriter(res, body.model, downgraded.namespaceMap, downgraded.customSet, wantStream);
-          await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeResponsesToCompatible(wrapped, writer));
-          return;
-        }
-      }
-      failOrSend(res, "openai", upstream.status, err, meta, startedAt, allowFailover);
+      failOrSend(res, "openai", upstream.status, error, meta, startedAt, allowFailover);
+      return;
+    }
+    if (flat) {
+      const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
+      const writer = new ResponsesSseWriter(res, body.model, flat.namespaceMap, flat.customSet, wantStream);
+      await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeResponsesToCompatible(wrapped, writer));
       return;
     }
     await passthroughWithUsage(upstream, res, meta, allowFailover);
@@ -2703,7 +2705,7 @@ async function handleHttp(req, res) {
   if (!match || (req.method !== "POST" && req.method !== "GET" && match[1] !== "gemini")) { sendError(res, ingress, 404, "Not found"); return; }
   const route = match[1];
   let targetId = match[2];
-  const urlSessionId = match[3] ? decodeURIComponent(match[3]) : (url.searchParams.get("solbraid_sid") || "");
+  const urlSessionId = match[3] ? decodeURIComponent(match[3]) : (url.searchParams.get("galiais_sid") || "");
   const upstreamQuery = upstreamSearchParams(url.searchParams);
   const profilePath = /^\/profile\/([a-z0-9][a-z0-9_-]{1,63})(\/.*)$/.exec(match[4] || "");
   const routePath = profilePath ? profilePath[2] : (match[4] || "");
@@ -2763,7 +2765,7 @@ async function handleHttp(req, res) {
   const geminiPathModel = route === "gemini" && /^\/(?:(?:v1|v1beta|v1alpha)\/)?models\/(.+):(?:generateContent|streamGenerateContent|countTokens)$/.exec(subPath)?.[1];
   const initialRequestedModel = switchedModel || body.model || (geminiPathModel ? decodeURIComponent(geminiPathModel) : "");
   const trustedSessionId = (route === "openai-responses" && nativeThread) || urlSessionId
-    || String(req.headers["x-solbraid-session-id"] || req.headers["session_id"] || req.headers["session-id"] || "");
+    || String(req.headers["x-galiais-session-id"] || req.headers["session_id"] || req.headers["session-id"] || "");
   const inferredSessionId = trustedSessionId || (typeof body?.prompt_cache_key === "string" ? body.prompt_cache_key : "");
   const candidates = resolveRouteCandidates(targetId, initialRequestedModel, inferredSessionId);
   if (!candidates.length) { sendError(res, ingress, 404, "该服务商或路由组已删除、已停用或未同步，请在服务商设置中检查"); return; }
@@ -2788,7 +2790,8 @@ async function handleHttp(req, res) {
           effectiveBody.service_tier = codexRouteServiceTier;
         }
         // 自定义服务商下，网关路由上的推理强度为权威值（允许绕过 Codex CLI 对非内置自定义强度档位的限制）。
-        if (codexRouteEffort) {
+        // Persistent is local to Codex. Preserve the effort resolved by the CLI for this model.
+        if (codexRouteEffort && codexRouteEffort !== "persistent") {
           effectiveBody.reasoning = {...(effectiveBody.reasoning || {}), effort: codexRouteEffort};
         }
       }
@@ -3542,9 +3545,11 @@ async function dispatch(method, params) {
     if (pid) {
       learnedAnthropicAuth.delete(pid);
       learnedZhipuCoding.delete(pid);
+      for (const key of responsesToolModes.keys()) if (key.startsWith(pid + ":")) responsesToolModes.delete(key);
     } else {
       learnedAnthropicAuth.clear();
       learnedZhipuCoding.clear();
+      responsesToolModes.clear();
     }
     saveLearnedState();
     return {ok: true, cleared};

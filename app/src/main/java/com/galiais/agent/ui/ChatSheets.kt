@@ -196,6 +196,7 @@ fun SessionInfoSheet(
     onExportCopy: () -> Unit,
     onExportSave: () -> Unit,
     onOpenDirectory: (() -> Unit)?,
+    onOpenEnvTerminal: ((String) -> Unit)? = null,
     onDelete: () -> Unit,
     onViewDiffs: (() -> Unit)? = null,
     diffsSubtitle: String? = null,
@@ -215,12 +216,17 @@ fun SessionInfoSheet(
     var claudeMcp by remember(key) { mutableStateOf<List<McpServerSummary>>(emptyList()) }
     val sheetScope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
-    LaunchedEffect(key) {
-        if (key.engine.isClaudeFamily) {
-            val claude = app.conversations.claudeFor(key.engine)
-            claude.refreshContextUsage(key)
-            claudeMcp = try { claude.mcpServers(key) } catch (_: Exception) { emptyList() }
-        }
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads[key.engine.id]
+    LaunchedEffect(key, reload?.phase) {
+        if (!key.engine.isClaudeFamily || reload?.pending == true) return@LaunchedEffect
+        val claude = app.conversations.claudeFor(key.engine)
+        claudeMcp = if (!claude.isConnected(key)) emptyList() else try { claude.mcpServers(key) }
+        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (_: Exception) { emptyList() }
+        try { claude.refreshContextUsage(key) }
+        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (_: Exception) { /* Retain the latest known usage. */ }
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
@@ -246,6 +252,7 @@ fun SessionInfoSheet(
             }
 
             CrispCard(padding = PaddingValues(0.dp)) {
+                ChatAgentReloadActions(app, key, state?.summary?.cwd)
                 SheetActionRow(
                     GaliaisIcons.Link,
                     "复制会话链接",
@@ -427,6 +434,17 @@ fun SessionInfoSheet(
                     Hairline(Modifier.padding(start = 48.dp))
                     SheetActionRow(GaliaisIcons.FilePlus, "导出 Markdown 到工作区", "保存为当前目录下的 .md 文件", onClick = { onDismiss(); onExportSave() })
                 }
+                if (onOpenEnvTerminal != null && settings.linuxEnvs.size > 1) {
+                    val envId = app.settings.conversationLinuxEnvId(key)
+                    val env = settings.linuxEnv(envId)
+                    if (env != null) {
+                        Hairline(Modifier.padding(start = 48.dp))
+                        SheetActionRow(GaliaisIcons.Terminal, "打开环境终端", env.name, onClick = {
+                            onDismiss()
+                            onOpenEnvTerminal(env.id)
+                        })
+                    }
+                }
                 if (onOpenDirectory != null) {
                     Hairline(Modifier.padding(start = 48.dp))
                     SheetActionRow(GaliaisIcons.Folder, "打开工作目录", "浏览、编辑或查看 Git 改动", onClick = { onDismiss(); onOpenDirectory() })
@@ -504,6 +522,7 @@ fun effortLabel(value: String?): String = when (value) {
     "xhigh" -> "极高"
     "max" -> "Max"
     "ultra" -> "Ultra"
+    "persistent" -> "持续推理"
     else -> value
 }
 
@@ -679,10 +698,11 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
         acpEfforts.isNotEmpty() -> acpEfforts
         else -> emptyList()
     }
+    val stalePersistent = key.engine.isCodexFamily && state?.effort == "persistent" && "persistent" !in baseEfforts
     val explicitEffort = normalizeEffortValue(state?.effort)
     val currentEffort = if (explicitEffort.equals("off", ignoreCase = true) &&
         customProvider != null && !isAgy && thoughtOpt != null && acpMaterialEfforts.isEmpty()) null else explicitEffort
-    val efforts = if (currentEffort != null && currentEffort !in baseEfforts && customProvider == null) baseEfforts + currentEffort else baseEfforts
+    val efforts = if (!stalePersistent && currentEffort != null && currentEffort !in baseEfforts && customProvider == null) baseEfforts + currentEffort else baseEfforts
     val selectedEffort = currentEffort?.takeIf { it in efforts }
         ?: normalizeEffortValue(thoughtOpt?.currentValue)?.takeIf { it in efforts }
     val baseTiers = if (key.engine.isCodexFamily) {
@@ -705,7 +725,7 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
             it.category !in setOf("model", "mode", "thought_level") && it.options.isNotEmpty()
     }
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
-        if (efforts.isNotEmpty() || (customProvider != null && currentEffort != null)) {
+        if (efforts.isNotEmpty() || stalePersistent || (customProvider != null && currentEffort != null)) {
             val effortOptions = if ((isAgy || key.engine.isPiFamily) && customProvider == null) efforts.map { it to effortLabel(it) }
             else listOf(null to "默认") + efforts.map { it to effortLabel(it) }
             AgentOptionChips(
@@ -720,6 +740,10 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 if ((!isAgy && !key.engine.isPiFamily) || effort != null || customProvider != null) {
                     repo.setEffort(key, effort)
                 }
+            }
+            if (stalePersistent) Text("未获取到持续推理支持，请刷新模型或切换档位", style = SolTheme.typography.bodySmall, color = G.warning)
+            else if (key.engine.isCodexFamily && "persistent" in efforts) {
+                Text("持续推理使用 Codex Persistent，跨轮执行请设置任务目标。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
         }
         if (key.engine.isCodexFamily && tiers.isNotEmpty()) {
@@ -948,7 +972,7 @@ private fun MetaRow(label: String, value: String) {
 }
 
 @Composable
-private fun SheetActionRow(
+internal fun SheetActionRow(
     icon: ImageVector,
     title: String,
     subtitle: String? = null,
@@ -1116,9 +1140,10 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     // 仅保留各 Agent 真正独占的原生能力
     if (engine.isCodexFamily) {
         add(SlashCommand("tasks", "管理后台终端进程", localAction = "tasks"))
-        add(SlashCommand("memory", "管理长期记忆与任务目标", localAction = "memory"))
+        add(SlashCommand("memory", "管理长期记忆", localAction = "memory"))
+        add(SlashCommand("reload-tools", "重载 MCP 与技能", localAction = "reload-tools"))
         add(SlashCommand("fast", "切换快速推理服务档位", localAction = "fast"))
-        add(SlashCommand("goal", "管理长期目标与里程碑", localAction = "memory"))
+        add(SlashCommand("goal", "持续模式 · 设置目标与预算", localAction = "goal"))
     }
     if (engine.isClaudeFamily) {
         add(SlashCommand("tasks", "管理后台任务与转入后台", localAction = "tasks"))
@@ -1147,9 +1172,10 @@ fun slashCommandIcon(cmd: SlashCommand): ImageVector = when {
     cmd.localAction == "compact" -> GaliaisIcons.Compress
     cmd.localAction == "fork" -> GaliaisIcons.GitBranch
     cmd.localAction == "queue" || cmd.localAction == "tasks" -> GaliaisIcons.Terminal
+    cmd.localAction == "goal" -> GaliaisIcons.Refresh
     cmd.localAction == "memory" -> GaliaisIcons.Sparkles
     cmd.localAction == "agents" -> GaliaisIcons.Layers
-    cmd.localAction == "reload" -> GaliaisIcons.Refresh
+    cmd.localAction == "reload" || cmd.localAction == "reload-tools" -> GaliaisIcons.Refresh
     cmd.localAction == "add-dir" -> GaliaisIcons.Folder
     cmd.localAction == "doctor" -> GaliaisIcons.ShieldCheck
     cmd.localAction == "tui" -> GaliaisIcons.Terminal
@@ -1248,7 +1274,8 @@ fun ModelPickerSheet(
     providers: List<CustomProvider>,
     activeProvider: CustomProvider?,
     currentProviderId: String? = activeProvider?.id,
-    switchingProvider: Boolean = false,
+    providerSwitchBlocked: String? = null,
+    providerSwitchError: String? = null,
     models: List<ModelOption>,
     currentModel: String?,
     supportsAutoMode: Boolean,
@@ -1265,9 +1292,8 @@ fun ModelPickerSheet(
     onSelectCodexApproval: (policy: String, reviewer: String) -> Unit = { _, _ -> },
     onDismiss: () -> Unit,
 ) {
-    var filter by remember { mutableStateOf("") }
-    var targetProvider by remember(currentProviderId) { mutableStateOf<CustomProvider?>(null) }
-    var targetModel by remember(targetProvider) { mutableStateOf("") }
+    var filter by remember(currentProviderId) { mutableStateOf("") }
+    var targetId by remember(currentProviderId, providerSwitchBlocked) { mutableStateOf<String?>(null) }
     val uniqueModels = remember(models) { deduplicateModelOptions(models) }
     val filtered = remember(uniqueModels, filter) {
         val q = filter.trim().lowercase()
@@ -1325,15 +1351,19 @@ fun ModelPickerSheet(
                             title = "服务商", icon = GaliaisIcons.Server,
                             options = listOf(null to engine.defaultProviderLabel()) +
                                 providers.map { it.id to (it.name + " · " + it.displayTypeBadge()) },
-                            selected = currentProviderId, enabled = !switchingProvider,
+                            selected = currentProviderId, enabled = providerSwitchBlocked == null,
                         ) { id ->
-                            if (!switchingProvider && id != currentProviderId) {
+                            if (providerSwitchBlocked == null && id != currentProviderId) {
                                 if (id == null) onSelectProvider(null, null)
                                 else providers.firstOrNull { it.id == id }?.let { provider ->
-                                    val only = provider.models.singleOrNull()
-                                    if (only == null) targetProvider = provider else onSelectProvider(provider.id, only)
+                                    val only = provider.models.singleOrNull()?.takeIf(String::isNotBlank)
+                                    if (only == null) targetId = provider.id else onSelectProvider(provider.id, only)
                                 }
                             }
+                        }
+                        (providerSwitchBlocked ?: providerSwitchError)?.let { message ->
+                            Text(message, style = SolTheme.typography.bodySmall,
+                                color = if (providerSwitchBlocked != null) G.inkMuted else G.danger)
                         }
                     } else if (canSwitchProvider) {
                         Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.surfaceSubtle, border = BorderStroke(D.borderWidth, G.border)) {
@@ -1502,32 +1532,36 @@ fun ModelPickerSheet(
                 }
             }
         }
-    }
-    targetProvider?.let { target ->
-        val validModel = targetModel.isNotBlank()
-        GaliaisAlertDialog(title = "切换到${target.name}", confirmText = "切换", confirmEnabled = validModel,
-            onDismissRequest = { targetProvider = null }, onConfirm = {
-                onSelectProvider(target.id, targetModel.trim())
-                targetProvider = null
-            }) {
-            GaliaisTextField(
-                value = targetModel,
-                onValueChange = { targetModel = it },
-                label = { Text("模型 ID") },
-                singleLine = true,
-                shape = D.fieldShape,
-                colors = galiaisTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            val matches = remember(target, targetModel) {
-                target.models.filter { it.contains(targetModel.trim(), ignoreCase = true) }
+        // The sheet owns a separate Android window. A sibling dialog would sit behind it.
+        providers.firstOrNull { it.id == targetId }?.let { target ->
+            ProviderModelDialog(target, onDismiss = { targetId = null }) { model ->
+                targetId = null
+                onSelectProvider(target.id, model)
             }
-            if (matches.isNotEmpty()) {
-                androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
-                    items(matches.size, key = { matches[it] }, contentType = { "model" }) { index ->
-                        val id = matches[index]
-                        ModelOptionRow(id, "", id == targetModel, null) { targetModel = id }
-                    }
+        }
+    }
+}
+
+@Composable
+private fun ProviderModelDialog(target: CustomProvider, onDismiss: () -> Unit, onSelect: (String) -> Unit) {
+    var model by remember(target.id) { mutableStateOf("") }
+    val query = model.trim()
+    GaliaisAlertDialog(
+        title = "切换到${target.name}", confirmText = "切换", confirmEnabled = query.isNotEmpty(),
+        onDismissRequest = onDismiss, onConfirm = { onSelect(query) },
+    ) {
+        GaliaisTextField(
+            value = model, onValueChange = { model = it }, label = { Text("模型 ID") },
+            singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        val matches = remember(target.models, query) {
+            target.models.filter { it.isNotBlank() && it.contains(query, ignoreCase = true) }.distinct()
+        }
+        if (matches.isNotEmpty()) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
+                items(matches, key = { it }, contentType = { "model" }) { id ->
+                    ModelOptionRow(id, "", id == query, null) { model = id }
                 }
             }
         }

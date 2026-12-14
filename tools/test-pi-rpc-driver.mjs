@@ -159,7 +159,7 @@ process.stdin.on("data", chunk => {
 `;
 
 async function runTests() {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-pi-test-"));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-pi-test-"));
   const mockScript = path.join(tmpDir, "mock-pi.mjs");
   await fs.writeFile(mockScript, MOCK_CHILD_SOURCE, "utf8");
 
@@ -179,7 +179,7 @@ async function runTests() {
   });
   const modelsJsonRaw = await fs.readFile(path.join(prepared.overlayDir, "models.json"), "utf8");
   assert.ok(!modelsJsonRaw.includes(secretToken), "models.json must never contain raw gateway token");
-  assert.ok(modelsJsonRaw.includes("SOLBRAID_GATEWAY_TOKEN"), "models.json must reference SOLBRAID_GATEWAY_TOKEN env");
+  assert.ok(modelsJsonRaw.includes("GALIAIS_GATEWAY_TOKEN"), "models.json must reference GALIAIS_GATEWAY_TOKEN env");
   const linkedSettings = await fs.readFile(path.join(prepared.overlayDir, "settings.json"), "utf8");
   assert.equal(linkedSettings, '{"theme":"dark"}');
 
@@ -344,7 +344,10 @@ async function runTests() {
   await fs.writeFile(path.join(fakeHome, ".pi", "agent", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Pi demo skill\n---\nHello\n", "utf8");
   await fs.writeFile(path.join(fakeHome, ".pi", "agent", "prompts", "review.md"), "---\ndescription: Review changes\n---\nReview\n", "utf8");
 
-  const cfgStore = createAgentConfigStore(fakeHome);
+  const profilesRoot = path.join(fakeHome, "profiles");
+  await fs.mkdir(path.join(profilesRoot, "pi_work", "pi"), {recursive: true});
+  await fs.writeFile(path.join(profilesRoot, "pi_work", "pi", "mcp.json"), JSON.stringify({mcpServers: {}}, null, 2) + "\n", "utf8");
+  const cfgStore = createAgentConfigStore(fakeHome, {profilesRoot});
   const piCfgList = await cfgStore.list({agentId: "pi", scope: "global"});
   assert.ok(piCfgList.files.some(f => f.file === ".pi/agent/settings.json" && f.exists));
   assert.ok(piCfgList.files.some(f => f.file === ".pi/agent/extensions/my-ext.ts" && f.exists));

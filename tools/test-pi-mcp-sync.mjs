@@ -5,7 +5,7 @@ import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {syncPiMcpConfig} from "../runtime/extension-sync.mjs";
 
-process.env.SOLBRAID_BUILTIN_MCP_MODE = "native";
+process.env.GALIAIS_BUILTIN_MCP_MODE = "native";
 const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-agent-"));
 const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-project-"));
 const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-other-"));
@@ -41,6 +41,9 @@ const first = await syncPiMcpConfig({
   secrets,
   cwd: projectDir,
   agentDir,
+  previousRegistry: {
+    mcpServers: [{id: "stale", name: "Stale", transport: "stdio", command: "node", args: ["stale.mjs"], scope: "global", targets: ["pi"], enabled: true}],
+  },
   webSearchEnabled: true,
   webSearchConfig: {api: "tavily", url: "https://api.tavily.com/search", key: "search-key"},
 });
@@ -51,21 +54,21 @@ let saved = JSON.parse(fs.readFileSync(file, "utf8"));
 assert.equal(saved.autoEnableCodemode, false, "unrelated top-level Pi settings must survive");
 assert.deepEqual(saved.mcpServers.user_server, {command: "node", args: ["user.mjs"]}, "user MCP servers must survive");
 assert.equal(saved.mcpServers.solbraid_stale, undefined, "stale Solbraid entries must be pruned");
-assert.equal(saved.mcpServers.solbraid_stdio_demo.command, "node");
-assert.deepEqual(saved.mcpServers.solbraid_stdio_demo.args, ["-e", "process.exit(0)"]);
-assert.equal(saved.mcpServers.solbraid_stdio_demo.env.A, "1");
-assert.equal(saved.mcpServers.solbraid_stdio_demo.env.TOKEN, "s3cr3t", "secret env values must reach Pi's MCP process");
-assert.equal(saved.mcpServers.solbraid_http_demo.url, "https://example.com/mcp");
-assert.equal(saved.mcpServers.solbraid_http_demo.headers.X, "y");
-assert.ok(saved.mcpServers.solbraid_project_demo, "MCP scoped to the session cwd must be projected");
-assert.equal(saved.mcpServers.solbraid_elsewhere_demo, undefined, "MCP scoped to another project must not leak");
-assert.equal(saved.mcpServers.solbraid_disabled_demo, undefined);
-assert.equal(saved.mcpServers.solbraid_other_agent, undefined, "servers not targeting Pi must not be projected");
+assert.equal(saved.mcpServers.galiais_stdio_demo.command, "node");
+assert.deepEqual(saved.mcpServers.galiais_stdio_demo.args, ["-e", "process.exit(0)"]);
+assert.equal(saved.mcpServers.galiais_stdio_demo.env.A, "1");
+assert.equal(saved.mcpServers.galiais_stdio_demo.env.TOKEN, "s3cr3t", "secret env values must reach Pi's MCP process");
+assert.equal(saved.mcpServers.galiais_http_demo.url, "https://example.com/mcp");
+assert.equal(saved.mcpServers.galiais_http_demo.headers.X, "y");
+assert.ok(saved.mcpServers.galiais_project_demo, "MCP scoped to the session cwd must be projected");
+assert.equal(saved.mcpServers.galiais_elsewhere_demo, undefined, "MCP scoped to another project must not leak");
+assert.equal(saved.mcpServers.galiais_disabled_demo, undefined);
+assert.equal(saved.mcpServers.galiais_other_agent, undefined, "servers not targeting Pi must not be projected");
 
-const web = saved.mcpServers.solbraid_web;
+const web = saved.mcpServers.galiais_web;
 assert.ok(web, "web tools must be exposed to Pi when search is configured");
 assert.equal(web.exposure, "direct", "Pi defaults MCP tools to codemode; web tools must be declared directly");
-assert.equal(web.solbraidManaged, "web-tools", "the web entry needs a marker so it can be removed without touching user MCP");
+assert.equal(web.galiaisManaged, "web-tools", "the web entry needs a marker so it can be removed without touching user MCP");
 assert.deepEqual(web.args, [fileURLToPath(new URL("../runtime/web-tools-mcp.mjs", import.meta.url))]);
 assert.deepEqual(JSON.parse(web.env.SOLBRAID_WEB_SEARCH_CONFIG), {api: "tavily", url: "https://api.tavily.com/search", key: "search-key"});
 
@@ -84,25 +87,25 @@ fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({defaultTo
 const codemodeOn = await syncPiMcpConfig({registry, secrets, cwd: projectDir, agentDir, webSearchEnabled: true, webSearchConfig: {api: "tavily", url: "https://api.tavily.com/search", key: "search-key"}});
 assert.equal(codemodeOn.changed, true);
 saved = JSON.parse(fs.readFileSync(file, "utf8"));
-assert.equal(saved.mcpServers.solbraid_stdio_demo.exposure, "codemode", "codemode exposure must reach managed MCP servers");
-assert.equal(saved.mcpServers.solbraid_web.exposure, "direct", "web tools must stay directly visible");
+assert.equal(saved.mcpServers.galiais_stdio_demo.exposure, "codemode", "codemode exposure must reach managed MCP servers");
+assert.equal(saved.mcpServers.galiais_web.exposure, "direct", "web tools must stay directly visible");
 fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({defaultTools: ["+bash"]}, null, 2) + "\n");
 const codemodeOff = await syncPiMcpConfig({registry, secrets, cwd: projectDir, agentDir, webSearchEnabled: true, webSearchConfig: {api: "tavily", url: "https://api.tavily.com/search", key: "search-key"}});
 assert.equal(codemodeOff.changed, true);
 saved = JSON.parse(fs.readFileSync(file, "utf8"));
-assert.equal(saved.mcpServers.solbraid_stdio_demo.exposure, "direct", "disabling codemode restores direct exposure");
+assert.equal(saved.mcpServers.galiais_stdio_demo.exposure, "direct", "disabling codemode restores direct exposure");
 
 const disabled = await syncPiMcpConfig({registry, secrets, cwd: projectDir, agentDir, webSearchEnabled: false});
 assert.equal(disabled.changed, true);
 saved = JSON.parse(fs.readFileSync(file, "utf8"));
-assert.equal(saved.mcpServers.solbraid_web, undefined, "turning web search off must remove the web tools");
-assert.ok(saved.mcpServers.solbraid_stdio_demo, "registry servers stay while web tools are off");
+assert.equal(saved.mcpServers.galiais_web, undefined, "turning web search off must remove the web tools");
+assert.ok(saved.mcpServers.galiais_stdio_demo, "registry servers stay while web tools are off");
 
 const apiOff = await syncPiMcpConfig({registry, secrets, cwd: projectDir, agentDir, webSearchEnabled: true, webSearchConfig: null});
 assert.equal(apiOff.changed, false, "already absent web tools stay absent");
-assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers.solbraid_web, undefined);
+assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers.galiais_web, undefined);
 
-// 用户自己注册了一个 id 为 web 的 MCP 时，托管网页工具让位到 solbraid_web_2，不能覆盖用户配置。
+// 用户自己注册了一个 id 为 web 的 MCP 时，托管网页工具让位到 galiais_web_2，不能覆盖用户配置。
 const collisionDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-collision-"));
 const collisionRegistry = {
   mcpServers: [{id: "web", name: "User Web", transport: "stdio", command: "node", args: ["user-web.mjs"], scope: "global", targets: ["all"], enabled: true}],
@@ -117,13 +120,13 @@ await syncPiMcpConfig({
 });
 const collisionFile = path.join(collisionDir, "mcp.json");
 let collision = JSON.parse(fs.readFileSync(collisionFile, "utf8"));
-assert.equal(collision.mcpServers.solbraid_web.command, "node", "a user MCP named web must not be overwritten");
-assert.deepEqual(collision.mcpServers.solbraid_web.args, ["user-web.mjs"]);
-assert.equal(collision.mcpServers.solbraid_web_2.solbraidManaged, "web-tools", "the web tools move to the next free name");
+assert.equal(collision.mcpServers.galiais_web.command, "node", "a user MCP named web must not be overwritten");
+assert.deepEqual(collision.mcpServers.galiais_web.args, ["user-web.mjs"]);
+assert.equal(collision.mcpServers.galiais_web_2.galiaisManaged, "web-tools", "the web tools move to the next free name");
 await syncPiMcpConfig({registry: collisionRegistry, secrets: {}, agentDir: collisionDir, webSearchEnabled: false});
 collision = JSON.parse(fs.readFileSync(collisionFile, "utf8"));
-assert.equal(collision.mcpServers.solbraid_web.command, "node", "disabling web tools must leave the user MCP alone");
-assert.equal(collision.mcpServers.solbraid_web_2, undefined, "disabling web tools must remove the managed entry");
+assert.equal(collision.mcpServers.galiais_web.command, "node", "disabling web tools must leave the user MCP alone");
+assert.equal(collision.mcpServers.galiais_web_2, undefined, "disabling web tools must remove the managed entry");
 
 fs.rmSync(agentDir, {recursive: true, force: true});
 fs.rmSync(projectDir, {recursive: true, force: true});
