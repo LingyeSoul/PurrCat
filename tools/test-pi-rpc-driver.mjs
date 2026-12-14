@@ -251,11 +251,21 @@ async function runTests() {
   assert.equal(res1.contextUsage?.used, 1234);
   assert.ok(events.some(e => e.update?.sessionUpdate === "agent_thought_chunk" && e.update.content?.text === "plan-step"));
   assert.ok(events.some(e => e.update?.sessionUpdate === "tool_call_update" && e.update.content?.[0]?.type === "diff" && e.update.content?.[0]?.path === "src/app.js"));
-  // 轮内每条模型响应结束都要实时上报上下文占用（整轮结束时再以 get_session_stats 的权威值收敛）
-  assert.ok(
-    events.some(e => e.update?.sessionUpdate === "usage_update" && e.update.used === 170 && e.update.contextOnly === true && e.update.size === 200000),
-    "message_end reports live context usage before the turn settles",
-  );
+  // 轮内每条模型响应结束都要实时上报上下文占用与 token 明细（整轮结束时再以 get_session_stats 的权威值收敛）
+  const liveUsageUpdate = events.find(e => e.update?.sessionUpdate === "usage_update" && e.update.contextOnly === true);
+  assert.ok(liveUsageUpdate, "message_end reports live context usage before the turn settles");
+  assert.equal(liveUsageUpdate.update.used, 170);
+  assert.equal(liveUsageUpdate.update.size, 200000);
+  assert.equal(liveUsageUpdate.update.inputTokens, 120, "Pi live inputTokens must include uncached input and cache read/write");
+  assert.equal(liveUsageUpdate.update.cachedReadTokens, 20);
+  assert.equal(liveUsageUpdate.update.cachedWriteTokens, 0);
+  assert.equal(liveUsageUpdate.update.outputTokens, 50);
+  assert.equal(liveUsageUpdate.update.thoughtTokens, 0);
+  const finalUsageUpdate = [...events].reverse().find(e => e.update?.sessionUpdate === "usage_update");
+  assert.equal(finalUsageUpdate.update.used, 1234);
+  assert.equal(finalUsageUpdate.update.inputTokens, 120, "turn-end context refresh keeps the step token breakdown");
+  assert.equal(finalUsageUpdate.update.cachedReadTokens, 20);
+  assert.equal(finalUsageUpdate.update.outputTokens, 50);
 
   // 5. 验证运行时原生 steer（中途引导）
   const p2 = driver.prompt("sol-pi-1", "wait-for-steer");

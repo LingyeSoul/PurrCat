@@ -118,3 +118,42 @@ data class BrowserSessionSummary(
     val tabCount: Int,
     val userHasControl: Boolean,
 )
+
+internal fun normalizeBrowserSessionId(raw: String): String = raw.trim().ifBlank { "default" }
+
+internal sealed interface BrowserPanelOpenTarget {
+    val sessionId: String
+
+    data class Existing(override val sessionId: String) : BrowserPanelOpenTarget
+    data class Draft(override val sessionId: String) : BrowserPanelOpenTarget
+}
+
+internal fun planBrowserPanelOpen(
+    requestedSessionId: String,
+    existingSessionIds: Set<String>,
+): BrowserPanelOpenTarget {
+    val key = normalizeBrowserSessionId(requestedSessionId)
+    return if (key in existingSessionIds) {
+        BrowserPanelOpenTarget.Existing(key)
+    } else {
+        BrowserPanelOpenTarget.Draft(key)
+    }
+}
+
+internal fun draftBrowserPanelState(sessionId: String): BrowserUiState = BrowserUiState(
+    visible = true,
+    sessionId = normalizeBrowserSessionId(sessionId),
+)
+
+internal data class BrowserPanelClosePlan(val nextSessionId: String?, val visible: Boolean)
+
+internal fun planBrowserPanelAfterClose(
+    remainingSessionIds: List<String>,
+    closedSessionId: String,
+    currentSessionId: String,
+    visible: Boolean,
+): BrowserPanelClosePlan {
+    if (currentSessionId != closedSessionId) return BrowserPanelClosePlan(currentSessionId, visible)
+    val next = remainingSessionIds.firstOrNull()
+    return BrowserPanelClosePlan(next, next != null && visible)
+}

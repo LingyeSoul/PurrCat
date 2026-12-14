@@ -52,6 +52,35 @@ internal fun isAcpMetaToolTitle(title: String): Boolean =
 
 internal data class HubTurnOutcome(val turnId: String?, val stopReason: String, val text: String)
 
+/** Merge one ACP `usage_update` while preserving prior fields when a context-only update omits them. */
+internal fun applyLiveUsageUpdate(prev: TokenUsage?, update: JSONObject, fallbackWindow: Long?): TokenUsage? {
+    val used = update.optLong("used", -1L)
+    val size = update.optLong("size", -1L).takeIf { it > 0L }
+    val hasBreakdown = update.has("inputTokens") || update.has("outputTokens") ||
+        update.has("cachedReadTokens") || update.has("cachedWriteTokens") || update.has("thoughtTokens")
+    if (used < 0L && size == null && !hasBreakdown) return prev
+    val rawIn = update.optLong("inputTokens", 0L).coerceAtLeast(0L)
+    val cacheRead = update.optLong("cachedReadTokens", 0L).coerceAtLeast(0L)
+    val cacheWrite = update.optLong("cachedWriteTokens", 0L).coerceAtLeast(0L)
+    val outTok = update.optLong("outputTokens", 0L).coerceAtLeast(0L)
+    val thoughtTok = update.optLong("thoughtTokens", 0L).coerceAtLeast(0L)
+    val cacheSum = cacheRead + cacheWrite
+    val normalizedIn = if (rawIn > 0L && rawIn < cacheSum) rawIn + cacheSum else rawIn.coerceAtLeast(cacheSum)
+    val resolvedIn = if (hasBreakdown) normalizedIn else (prev?.inputTokens ?: if (used >= 0L) used else 0L)
+    val resolvedCacheRead = if (hasBreakdown) cacheRead.coerceAtMost(resolvedIn) else (prev?.cachedInputTokens ?: 0L)
+    val resolvedCacheWrite = if (hasBreakdown) cacheWrite.coerceAtMost((resolvedIn - resolvedCacheRead).coerceAtLeast(0L)) else (prev?.cacheWriteTokens ?: 0L)
+    return TokenUsage(
+        totalTokens = if (used >= 0L) used else (prev?.totalTokens ?: 0L),
+        inputTokens = resolvedIn,
+        cachedInputTokens = resolvedCacheRead,
+        cacheWriteTokens = resolvedCacheWrite,
+        outputTokens = if (hasBreakdown) outTok else (prev?.outputTokens ?: 0L),
+        reasoningTokens = if (hasBreakdown) thoughtTok else (prev?.reasoningTokens ?: 0L),
+        contextWindow = size ?: prev?.contextWindow ?: fallbackWindow,
+        sessionTotalTokens = prev?.sessionTotalTokens,
+    )
+}
+
 /** Custom providers with explicit effort settings are authoritative; drop agent-reported tiers they never enabled. */
 private fun clampEffort(settings: AppSettings, providerId: String?, model: String?, effort: String?): String? {
     val provider = settings.state.value.provider(providerId) ?: return effort
@@ -2782,25 +2811,13 @@ class AgentHubController(val repo: ConversationRepository) {
                 }
             }
             "usage_update" -> {
-                val used = update.optLong("used", -1L)
-                val size = update.optLong("size", -1L).takeIf { it > 0L }
-                if (used >= 0L || size != null) {
-                    repo.update(key) { state ->
-                        val prev = state.tokenUsage
-                        state.copy(
-                            tokenUsage = TokenUsage(
-                                totalTokens = if (used >= 0L) used else (prev?.totalTokens ?: 0L),
-                                inputTokens = prev?.inputTokens ?: if (used >= 0L) used else 0L,
-                                cachedInputTokens = prev?.cachedInputTokens ?: 0L,
-                                cacheWriteTokens = prev?.cacheWriteTokens ?: 0L,
-                                outputTokens = prev?.outputTokens ?: 0L,
-                                reasoningTokens = prev?.reasoningTokens ?: 0L,
-                                contextWindow = size ?: prev?.contextWindow
-                                    ?: contextWindowFor(state.providerId, state.model) ?: inferModelContextWindow(state.model),
-                                sessionTotalTokens = prev?.sessionTotalTokens,
-                            ),
-                        )
-                    }
+                repo.update(key) { state ->
+                    val next = applyLiveUsageUpdate(
+                        state.tokenUsage,
+                        update,
+                        contextWindowFor(state.providerId, state.model) ?: inferModelContextWindow(state.model),
+                    )
+                    if (next == null || next == state.tokenUsage) state else state.copy(tokenUsage = next)
                 }
             }
             "available_models_update" -> {

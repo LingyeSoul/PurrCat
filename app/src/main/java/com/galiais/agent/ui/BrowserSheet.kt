@@ -75,10 +75,7 @@ fun BrowserSheet(
     }
 
     LaunchedEffect(sessionId, uiState.activeTabId, uiState.viewGeneration) {
-        val activeView = app.browserUse.webViewFor(sessionId)
-        if (activeView != null && activeView !== webViewHolder) {
-            webViewHolder = activeView
-        }
+        webViewHolder = app.browserUse.webViewFor(sessionId)
     }
 
     fun runAction(action: String, params: JSONObject) {
@@ -140,7 +137,7 @@ fun BrowserSheet(
                             BrowserNavButton(
                                 icon = GaliaisIcons.Refresh,
                                 label = "刷新",
-                                enabled = true,
+                                enabled = uiState.tabs.isNotEmpty(),
                                 onClick = { runAction("reload", JSONObject().put("sessionId", sessionId)) },
                             )
                             BrowserNavButton(
@@ -233,6 +230,7 @@ fun BrowserSheet(
                             onClose = { app.browserUse.closeTab(sessionId, it) },
                             onNew = { app.browserUse.newTab(sessionId) },
                             onSelectSession = { app.browserUse.showBrowser(it) },
+                            onCloseSession = { app.browserUse.closeSession(it) },
                         )
                         HeaderProgressSlot(uiState.loading)
                     }
@@ -259,16 +257,20 @@ fun BrowserSheet(
                     val webView = webViewHolder
                     if (webView == null) {
                         Column(
-                            modifier = Modifier.align(Alignment.Center),
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .testTag("browser-empty-state"),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text(
-                                if (uiState.loading) "正在加载网页…" else "浏览器引擎准备中…",
+                                if (uiState.loading) "正在加载网页…" else "输入网址开始浏览",
                                 style = SolTheme.typography.bodyMedium,
                                 color = G.inkMuted,
                             )
-                            GaliaisProgressBar(modifier = Modifier.width(150.dp), thin = false)
+                            if (uiState.loading) {
+                                GaliaisProgressBar(modifier = Modifier.width(150.dp), thin = false)
+                            }
                         }
                     } else {
                         key(webView) {
@@ -428,6 +430,7 @@ private fun BrowserTabStrip(
     onClose: (String) -> Unit,
     onNew: () -> Unit,
     onSelectSession: (String) -> Unit,
+    onCloseSession: (String) -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -436,11 +439,12 @@ private fun BrowserTabStrip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (sessions.size > 1) {
+        if (sessions.isNotEmpty()) {
             BrowserSessionSwitcher(
                 sessions = sessions,
                 currentSessionId = currentSessionId,
                 onSelect = onSelectSession,
+                onCloseSession = onCloseSession,
             )
         }
         Row(
@@ -477,12 +481,13 @@ private fun BrowserTabStrip(
     }
 }
 
-/** Session switcher shown only when the agent and the conversation opened separate sessions. */
+/** Session switcher with an explicit close action for every session, including a blank last session. */
 @Composable
 private fun BrowserSessionSwitcher(
     sessions: List<BrowserSessionSummary>,
     currentSessionId: String,
     onSelect: (String) -> Unit,
+    onCloseSession: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val index = sessions.indexOfFirst { it.sessionId == currentSessionId }
@@ -501,13 +506,32 @@ private fun BrowserSessionSwitcher(
             maxWidth = 280.dp,
         ) {
             sessions.forEach { item ->
+                val label = browserPageLabel(item.title, item.url)
                 GaliaisMenuRow(
-                    title = item.title.ifBlank { browserHostLabel(item.url) },
+                    title = label,
                     subtitle = "标签 ${item.tabCount}" + if (item.userHasControl) " · 你正在控制" else "",
                     selected = item.sessionId == currentSessionId,
                     onClick = {
                         expanded = false
                         onSelect(item.sessionId)
+                    },
+                    trailing = {
+                        IconButton(
+                            onClick = {
+                                expanded = false
+                                onCloseSession(item.sessionId)
+                            },
+                            modifier = Modifier
+                                .size(30.dp)
+                                .testTag("browser-session-close-${item.sessionId}"),
+                        ) {
+                            SolIcon(
+                                GaliaisIcons.Close,
+                                contentDescription = "关闭会话 $label",
+                                tint = G.inkMuted,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
                     },
                 )
             }
@@ -558,12 +582,14 @@ private fun BrowserTabChip(
     }
 }
 
-private fun browserTabLabel(tab: BrowserTabInfo): String {
-    val title = tab.title.trim()
-    if (title.isNotEmpty()) return title
-    val url = tab.url.trim()
-    if (url.isEmpty() || url == "about:blank") return "新标签页"
-    return browserHostLabel(url)
+private fun browserTabLabel(tab: BrowserTabInfo): String = browserPageLabel(tab.title, tab.url)
+
+private fun browserPageLabel(title: String, url: String): String {
+    val cleanTitle = title.trim()
+    if (cleanTitle.isNotEmpty()) return cleanTitle
+    val cleanUrl = url.trim()
+    if (cleanUrl.isEmpty() || cleanUrl == "about:blank") return "新标签页"
+    return browserHostLabel(cleanUrl)
 }
 
 private fun browserHostLabel(url: String): String {

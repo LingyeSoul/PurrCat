@@ -33,6 +33,7 @@ NODE = {
     "tools/test-agent-hub-configure.mjs": "AGENT_HUB_CONFIGURE_TESTS_PASSED",
     "tools/test-tool-details.mjs": "TOOL_DETAILS_TESTS_PASSED",
     "tools/test-acp-thought-continuity.mjs": "ACP_THOUGHT_CONTINUITY_TESTS_PASSED",
+    "tools/test-live-context-usage.mjs": "LIVE_CONTEXT_USAGE_TESTS_PASSED",
 }
 SELF_TESTS = {"tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",

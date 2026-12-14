@@ -127,6 +127,18 @@ function piContextTokens(rawUsage) {
   return Math.max(0, total);
 }
 
+/** Normalize one Pi step's usage into the live `usage_update` breakdown fields. */
+function piLiveUsageFields(usage) {
+  if (!usage || typeof usage !== "object") return {};
+  return {
+    inputTokens: usage.input + usage.cacheRead + usage.cacheWrite,
+    cachedReadTokens: usage.cacheRead,
+    cachedWriteTokens: usage.cacheWrite,
+    outputTokens: usage.output,
+    thoughtTokens: usage.reasoning,
+  };
+}
+
 /** Flatten a Pi tool result/partial payload into display text. */
 function extractPiToolContentText(payload) {
   if (payload == null) return "";
@@ -841,13 +853,24 @@ export class PiRpcDriver {
   handleMessageEnd(event, run) {
     const message = event.message && typeof event.message === "object" ? event.message : null;
     if (!message || message.role !== "assistant" || !run) return;
-    addUsage(run.usage, normalizePiUsage(message.usage) || run.providerUsage);
+    const stepUsage = normalizePiUsage(message.usage) || normalizePiUsage(run.providerUsage);
+    if (stepUsage) {
+      addUsage(run.usage, stepUsage);
+      run.lastStepUsage = stepUsage;
+    }
     run.providerUsage = null;
-    // Every model response inside the turn already knows the context footprint, so report it
-    // immediately; the authoritative value still comes from get_session_stats at turn end.
-    const liveUsed = piContextTokens(message.usage);
+    // Every model response inside the turn already knows the context footprint and token
+    // breakdown, so report both immediately; the authoritative context size still comes from
+    // get_session_stats at turn end.
+    const liveUsed = piContextTokens(stepUsage);
     if (liveUsed > 0 && message.stopReason !== "error" && message.stopReason !== "aborted") {
-      this.emit({sessionUpdate: "usage_update", used: liveUsed, size: this.liveContextWindow() || undefined, contextOnly: true});
+      this.emit({
+        sessionUpdate: "usage_update",
+        used: liveUsed,
+        size: this.liveContextWindow() || undefined,
+        contextOnly: true,
+        ...piLiveUsageFields(stepUsage),
+      });
     }
     if (message.stopReason === "error") {
       run.lastError = String(message.errorMessage || "模型调用失败");
@@ -985,6 +1008,7 @@ export class PiRpcDriver {
       text: "",
       lastError: null,
       lastTurnUsage: null,
+      lastStepUsage: null,
       usage: emptyUsage(),
       providerUsage: null,
       activeTools: new Set(),
@@ -1058,7 +1082,12 @@ export class PiRpcDriver {
           used: context.tokens,
           size: typeof context.contextWindow === "number" ? context.contextWindow : undefined,
         };
-        this.emit({sessionUpdate: "usage_update", used: contextUsage.used, size: contextUsage.size});
+        this.emit({
+          sessionUpdate: "usage_update",
+          used: contextUsage.used,
+          size: contextUsage.size,
+          ...piLiveUsageFields(run.lastStepUsage),
+        });
       }
       if (run.lastError && piErrorReplyDominates(run.text, run.lastError)) {
         run.reject(new Error(run.lastError));

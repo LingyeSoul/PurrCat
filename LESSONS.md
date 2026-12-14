@@ -4,6 +4,21 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 浏览器面板打开即创建空白会话
+
+2026-12-14 对照代码路径复现。人工点击聊天页或设置页的浏览器按钮后，`showBrowser` 立即创建会话并补 `about:blank` 标签页；切换器只列会话没有关闭入口，关闭最后一个标签又会补回空白页，空会话持续占用并发上限且无法移除。原测试只覆盖 URL 策略与截图采样，没有覆盖面板打开和会话关闭。
+
+打开面板只绑定已有会话，缺失时显示草稿空态；输入网址、新建标签页或 Agent 执行动作时才创建会话。会话切换器始终提供关闭入口，关闭当前会话切换到下一个，关闭最后一个后隐藏面板；关闭不存在的会话不再顺带创建或淘汰其他会话。回归先在旧规划上断言草稿失败，再覆盖已有会话绑定与关闭后的选择。
+
+- JVM `BrowserUsePolicyTest.panelOpenWithoutSessionStaysDraftWithoutCreatingBlankTab` `BrowserUsePolicyTest.panelOpenTargetsExistingSessionWithoutReplacement` `BrowserUsePolicyTest.closingSessionSelectsNextOrHidesPanel`
+
+## Pi、OMP 与 OpenCode 实时上下文缺少本轮明细
+
+2026-12-14 在隔离会话复现。Pi 轮内 `usage_update`、OMP 会话转录读取和 OpenCode SQLite 消息读取只返回上下文总量 `used/size`，丢弃本轮输入、未缓存输入、缓存读写、输出与推理；Android 的 `usage_update` 处理也只更新总占用并沿用旧明细。轮内多步、缓存命中较高的请求因此长期显示上一轮或零值。Pi 消息结束与会话统计刷新、OMP/OpenCode 原生存储解析统一输出归一化明细，Hub 实时探针将明细透传到应用，应用在上下文更新时合并完整字段并保留纯总量更新的旧行为。覆盖轮内追加步骤、子代理编排扣除、流式未落 token 回退与结束刷新。
+
+- Node `tools/test-live-context-usage.mjs` `tools/self-test.mjs`
+- JVM `PiAndUniversalParityTest.liveUsageUpdatePreservesContextAndTokenBreakdown`
+
 ## 不同 Bot 显示相同头像
 
 2026-12-14 在 Android 16 独立验收包中排列 20 位同引擎成员。编号 `Aa` 与 `BB` 的头像逐像素相同。线团猫主题只按编号哈希选取五种颜色和三种花纹，其他主题直接复用引擎图标。原有测试检查了消息和名称，未比较头像。

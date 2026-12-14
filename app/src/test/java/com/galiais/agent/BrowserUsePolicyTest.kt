@@ -5,7 +5,11 @@ import com.galiais.agent.engine.browser.BROWSER_SCREENSHOT_MODE_BACKGROUND
 import com.galiais.agent.engine.browser.BrowserActionPolicy
 import com.galiais.agent.engine.browser.BrowserFormFacts
 import com.galiais.agent.engine.browser.BrowserUrlPolicy
+import com.galiais.agent.engine.browser.BrowserPanelOpenTarget
 import com.galiais.agent.engine.browser.BrowserUseConfig
+import com.galiais.agent.engine.browser.draftBrowserPanelState
+import com.galiais.agent.engine.browser.planBrowserPanelAfterClose
+import com.galiais.agent.engine.browser.planBrowserPanelOpen
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -82,6 +86,34 @@ class BrowserUsePolicyTest {
         assertTrue(BrowserUrlPolicy.isLoopbackHost("127.0.0.1"))
         assertTrue(BrowserUrlPolicy.isPublicAddress(InetAddress.getByName("8.8.8.8")))
         assertTrue(BrowserUrlPolicy.isPublicAddress(InetAddress.getByName("2001:4860:4860::8888")))
+    }
+
+    @Test fun panelOpenWithoutSessionStaysDraftWithoutCreatingBlankTab() {
+        val target = planBrowserPanelOpen("  ", emptySet())
+        assertTrue(target is BrowserPanelOpenTarget.Draft)
+        assertEquals("default", target.sessionId)
+        val state = draftBrowserPanelState(target.sessionId)
+        assertTrue(state.visible)
+        assertTrue(state.tabs.isEmpty())
+        assertEquals(0, state.tabCount)
+        assertEquals("", state.activeTabId)
+    }
+
+    @Test fun panelOpenTargetsExistingSessionWithoutReplacement() {
+        val target = planBrowserPanelOpen(" conversation-a ", setOf("conversation-a"))
+        assertEquals(BrowserPanelOpenTarget.Existing("conversation-a"), target)
+    }
+
+    @Test fun closingSessionSelectsNextOrHidesPanel() {
+        val next = planBrowserPanelAfterClose(listOf("b", "c"), "a", "a", true)
+        assertEquals("b", next.nextSessionId)
+        assertTrue(next.visible)
+        val hidden = planBrowserPanelAfterClose(emptyList(), "a", "a", true)
+        assertEquals(null, hidden.nextSessionId)
+        assertFalse(hidden.visible)
+        val untouched = planBrowserPanelAfterClose(listOf("a"), "b", "a", true)
+        assertEquals("a", untouched.nextSessionId)
+        assertTrue(untouched.visible)
     }
 
     @Test fun configRoundTripsAndClampsInvalidValues() {

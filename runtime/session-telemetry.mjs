@@ -870,6 +870,33 @@ function ompContextTokens(usage) {
   return Math.max(0, total - orchestrated);
 }
 
+/** Normalize one OMP assistant usage payload, excluding orchestrated subagent tokens. */
+function ompUsageBreakdown(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const used = ompContextTokens(usage);
+  if (used <= 0) return null;
+  const orchestration = usage.orchestration && typeof usage.orchestration === "object" ? usage.orchestration : null;
+  const rawInput = Math.max(0, Number(usage.input) || 0);
+  const rawCacheRead = Math.max(0, Number(usage.cacheRead) || 0);
+  const rawCacheWrite = Math.max(0, Number(usage.cacheWrite) || 0);
+  const rawOutput = Math.max(0, Number(usage.output) || 0);
+  const rawReasoning = Math.max(0, Number(usage.reasoningTokens ?? usage.reasoning ?? 0) || 0);
+  const input = Math.max(0, rawInput - (orchestration ? Math.max(0, Number(orchestration.input) || 0) : 0));
+  const cacheRead = Math.max(0, rawCacheRead - (orchestration ? Math.max(0, Number(orchestration.cacheRead) || 0) : 0));
+  const cacheWrite = Math.max(0, rawCacheWrite - (orchestration ? Math.max(0, Number(orchestration.cacheWrite) || 0) : 0));
+  const output = Math.max(0, rawOutput - (orchestration ? Math.max(0, Number(orchestration.output) || 0) : 0));
+  const inputTokens = input + cacheRead + cacheWrite;
+  if (inputTokens <= 0 && output <= 0) return {used};
+  return {
+    used,
+    inputTokens,
+    cachedInputTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    reasoningTokens: Math.min(output, rawReasoning),
+  };
+}
+
 /** Scan a transcript tail backwards for the newest assistant context footprint. */
 function latestOmpTranscriptUsage(text) {
   const assistantRoleRe = /"role"\s*:\s*"assistant"/;
@@ -880,18 +907,20 @@ function latestOmpTranscriptUsage(text) {
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
     if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
-    const used = ompContextTokens(entry.message.usage);
-    if (used > 0) return used;
+    if (entry.message.stopReason === "aborted" || entry.message.stopReason === "error") continue;
+    const usage = ompUsageBreakdown(entry.message.usage);
+    if (usage && usage.used > 0) return usage;
   }
-  return 0;
+  return null;
 }
 
 async function resolveOmpTranscriptPath(sessionsDir, remoteSessionId) {
-  const cached = ompTranscriptPathCache.get(remoteSessionId);
+  const cacheKey = `${sessionsDir}\0${remoteSessionId}`;
+  const cached = ompTranscriptPathCache.get(cacheKey);
   if (cached && fs.existsSync(cached)) return cached;
   const found = await findFileContainingName(sessionsDir, remoteSessionId, 3);
   if (!found) return null;
-  ompTranscriptPathCache.set(remoteSessionId, found);
+  ompTranscriptPathCache.set(cacheKey, found);
   return found;
 }
 
@@ -917,21 +946,44 @@ export async function readOmpSessionContextUsage(opts) {
   } finally {
     await handle.close();
   }
-  const used = latestOmpTranscriptUsage(buffer.toString("utf8"));
-  if (used <= 0) return null;
-  return {used, size: fallbackContextWindow};
+  const usage = latestOmpTranscriptUsage(buffer.toString("utf8"));
+  if (!usage || usage.used <= 0) return null;
+  return {
+    used: usage.used,
+    size: fallbackContextWindow,
+    ...(usage.inputTokens !== undefined ? {
+      inputTokens: usage.inputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      outputTokens: usage.outputTokens,
+      reasoningTokens: usage.reasoningTokens,
+    } : {}),
+  };
 }
 
-const openCodeUsageCache = new Map(); // sessionId -> {stamp, usage}
+const openCodeUsageCache = new Map(); // databaseFile + sessionId -> {stamp, usage}
 const OPENCODE_USAGE_CACHE_MAX = 32;
 
 /** OpenCode's own context estimate: newest response usage incl. reasoning and cache tokens. */
-function openCodeContextTokens(tokens) {
-  if (!tokens || typeof tokens !== "object") return 0;
+function openCodeUsageBreakdown(tokens) {
+  if (!tokens || typeof tokens !== "object") return null;
   const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : null;
-  const total = (Number(tokens.input) || 0) + (Number(tokens.output) || 0) + (Number(tokens.reasoning) || 0)
-    + (cache ? (Number(cache.read) || 0) + (Number(cache.write) || 0) : 0);
-  return Math.max(0, total);
+  const input = Math.max(0, Number(tokens.input) || 0);
+  const output = Math.max(0, Number(tokens.output) || 0);
+  const reasoning = Math.max(0, Number(tokens.reasoning) || 0);
+  const cacheRead = cache ? Math.max(0, Number(cache.read) || 0) : 0;
+  const cacheWrite = cache ? Math.max(0, Number(cache.write) || 0) : 0;
+  const inputTokens = input + cacheRead + cacheWrite;
+  const used = inputTokens + output + reasoning;
+  if (used <= 0) return null;
+  return {
+    used,
+    inputTokens,
+    cachedInputTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    reasoningTokens: reasoning,
+  };
 }
 
 /**
@@ -944,14 +996,15 @@ export async function readOpenCodeSessionContextUsage(opts) {
   const sessionId = String(opts.sessionId || "").trim();
   const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
   if (!databaseFile || !sessionId) return null;
+  const cacheKey = `${databaseFile}\0${sessionId}`;
   const stamp = `${readSqliteChangeStamp(databaseFile)}|${readSqliteChangeStamp(`${databaseFile}-wal`)}`;
-  const cached = openCodeUsageCache.get(sessionId);
+  const cached = openCodeUsageCache.get(cacheKey);
   if (cached && cached.stamp === stamp) return cached.usage;
   const DatabaseSync = await getNodeSqliteDatabaseSync();
   if (!DatabaseSync) return null;
   const remember = usage => {
-    openCodeUsageCache.delete(sessionId);
-    openCodeUsageCache.set(sessionId, {stamp, usage});
+    openCodeUsageCache.delete(cacheKey);
+    openCodeUsageCache.set(cacheKey, {stamp, usage});
     while (openCodeUsageCache.size > OPENCODE_USAGE_CACHE_MAX) {
       openCodeUsageCache.delete(openCodeUsageCache.keys().next().value);
     }
@@ -969,8 +1022,8 @@ export async function readOpenCodeSessionContextUsage(opts) {
       } catch (error) {
         throw new Error(`OpenCode 会话消息解析失败（${databaseFile}）：${error.message}`);
       }
-      const used = openCodeContextTokens(message.tokens);
-      if (used > 0) return remember({used, size: fallbackContextWindow});
+      const usage = openCodeUsageBreakdown(message.tokens);
+      if (usage) return remember({...usage, size: fallbackContextWindow});
     }
     return remember(null);
   } finally {

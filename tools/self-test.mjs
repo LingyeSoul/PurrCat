@@ -5034,25 +5034,35 @@ async function testAccountPoolHiddenRouterAndSessionTelemetry() {
       ompToolResult,
     ].join("\n") + "\n", "utf8");
     const ompFirst = await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: ompSid, fallbackContextWindow: 1000000});
-    assert.deepEqual(ompFirst, {used: 14200, size: 1000000});
+    assert.deepEqual(ompFirst, {
+      used: 14200, size: 1000000,
+      inputTokens: 14018, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 182, reasoningTokens: 0,
+    });
     // 同一轮内新写入的响应必须立即可见（OMP 自身只在整轮结束时下发 usage_update）
     fs.appendFileSync(ompTranscript, [
       ompAssistant({input: 24641, output: 210, cacheRead: 0, cacheWrite: 0, totalTokens: 24851}, "step-2"),
       ompToolResult,
     ].join("\n") + "\n", "utf8");
     const ompSecond = await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: ompSid, fallbackContextWindow: 1000000});
-    assert.deepEqual(ompSecond, {used: 24851, size: 1000000});
+    assert.deepEqual(ompSecond, {
+      used: 24851, size: 1000000,
+      inputTokens: 24641, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 210, reasoningTokens: 0,
+    });
     // 子代理编排 token 不计入主上下文（与 OMP 自身 calculateContextTokens 一致）
     fs.appendFileSync(ompTranscript, [ompAssistant({
       input: 30000,
-      output: 400,
-      cacheRead: 0,
+      output: 1000,
+      cacheRead: 2000,
       cacheWrite: 0,
-      totalTokens: 30400,
-      orchestration: {input: 4000, output: 900, cacheRead: 0},
+      totalTokens: 33000,
+      reasoningTokens: 500,
+      orchestration: {input: 4000, output: 300, cacheRead: 200},
     }, "step-3"), ompToolResult].join("\n") + "\n", "utf8");
     const ompThird = await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: ompSid, fallbackContextWindow: 1000000});
-    assert.equal(ompThird.used, 25500);
+    assert.deepEqual(ompThird, {
+      used: 28500, size: 1000000,
+      inputTokens: 27800, cachedInputTokens: 1800, cacheWriteTokens: 0, outputTokens: 700, reasoningTokens: 500,
+    });
     assert.equal(await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: "", fallbackContextWindow: 0}), null);
 
     // OpenCode 2 live context usage: newest completed assistant message carries the step usage
@@ -5070,12 +5080,18 @@ async function testAccountPoolHiddenRouterAndSessionTelemetry() {
     ocInsert(ocDb, "msg-2", 2, {time: {created: Date.now()}});
     ocDb.close();
     const ocFirst = await readOpenCodeSessionContextUsage({databaseFile: openCodeDb, sessionId: ocSid, fallbackContextWindow: 200000});
-    assert.deepEqual(ocFirst, {used: 1250, size: 200000});
+    assert.deepEqual(ocFirst, {
+      used: 1250, size: 200000,
+      inputTokens: 1200, cachedInputTokens: 300, cacheWriteTokens: 0, outputTokens: 40, reasoningTokens: 10,
+    });
     const ocDb2 = new DatabaseSync(openCodeDb);
     ocInsert(ocDb2, "msg-3", 3, {time: {created: Date.now()}, tokens: {input: 2000, output: 100, reasoning: 20, cache: {read: 2400, write: 0}}});
     ocDb2.close();
     const ocSecond = await readOpenCodeSessionContextUsage({databaseFile: openCodeDb, sessionId: ocSid, fallbackContextWindow: 200000});
-    assert.deepEqual(ocSecond, {used: 4520, size: 200000});
+    assert.deepEqual(ocSecond, {
+      used: 4520, size: 200000,
+      inputTokens: 4400, cachedInputTokens: 2400, cacheWriteTokens: 0, outputTokens: 100, reasoningTokens: 20,
+    });
     assert.equal(await readOpenCodeSessionContextUsage({databaseFile: openCodeDb, sessionId: "", fallbackContextWindow: 0}), null);
   } finally {
     fs.rmSync(tmpHome, {recursive: true, force: true});

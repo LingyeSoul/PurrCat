@@ -113,14 +113,14 @@ class BrowserUseEngine(
                 clearAllDataInternal()
                 return@withContext JSONObject().put("ok", true)
             }
-            val sessionId = params.optString("sessionId").trim().ifBlank { "default" }
+            val sessionId = normalizeBrowserSessionId(params.optString("sessionId"))
+            if (act == "close") {
+                sessions[sessionId]?.let(::destroySession)
+                return@withContext JSONObject().put("ok", true)
+            }
             val session = session(sessionId, cfg)
             session.busy = true
             try {
-                if (act == "close") {
-                    destroySession(session)
-                    return@withContext JSONObject().put("ok", true)
-                }
                 if (cfg.openMode == BROWSER_OPEN_MODE_AUTO) showSessionInternal(session)
                 session.lock.withLock {
                     if (session.userHasControl && act != "askuser") {
@@ -133,12 +133,13 @@ class BrowserUseEngine(
             }
         }
 
-    /** Compose host calls this on the main thread and attaches the returned view. */
+    /** Compose host calls this on the main thread and attaches the returned view without creating a session. */
     fun webViewFor(sessionId: String): WebView? {
         if (Looper.myLooper() != Looper.getMainLooper()) return null
         return runCatching {
-            val session = session(sessionId, config)
-            val tab = ensureTab(session, config)
+            val session = sessions[normalizeBrowserSessionId(sessionId)] ?: return@runCatching null
+            val current = session.tabs[session.activeTabId] ?: return@runCatching null
+            val tab = if (current.crashed) ensureTab(session, config) else current
             (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
             tab.webView
         }.getOrNull()
@@ -154,8 +155,12 @@ class BrowserUseEngine(
 
     fun showBrowser(sessionId: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) return
-        runCatching { showSessionInternal(session(sessionId, config)) }
-            .onFailure { onNotify(it.message ?: "无法打开浏览器面板") }
+        runCatching {
+            when (val target = planBrowserPanelOpen(sessionId, sessions.keys)) {
+                is BrowserPanelOpenTarget.Existing -> showSessionInternal(sessions.getValue(target.sessionId))
+                is BrowserPanelOpenTarget.Draft -> _uiState.value = draftBrowserPanelState(target.sessionId)
+            }
+        }.onFailure { onNotify(it.message ?: "无法打开浏览器面板") }
     }
 
     fun hideBrowser() {
@@ -189,7 +194,7 @@ class BrowserUseEngine(
 
     fun closeSession(sessionId: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) return
-        sessions[sessionId]?.let(::destroySession)
+        sessions[normalizeBrowserSessionId(sessionId)]?.let(::destroySession)
     }
 
     /** UI action: open a blank tab without the agent user-control guard. */
@@ -237,13 +242,12 @@ class BrowserUseEngine(
     }
 
     private fun showSessionInternal(session: BrowserSession) {
-        ensureTab(session, config)
         _uiState.update { it.copy(visible = true, sessionId = session.id) }
         updateUi(session)
     }
 
     private fun session(id: String, cfg: BrowserUseConfig): BrowserSession {
-        val key = id.trim().ifBlank { "default" }
+        val key = normalizeBrowserSessionId(id)
         sessions[key]?.let {
             it.lastUsed = System.currentTimeMillis()
             return it
@@ -868,6 +872,7 @@ class BrowserUseEngine(
         if (session.userHasControl) {
             return JSONObject().put("ok", true).put("userTookOver", true).put("already", true)
         }
+        ensureTab(session, config)
         showSessionInternal(session)
         val deferred = CompletableDeferred<Unit>()
         session.userControlDeferred = deferred
@@ -893,7 +898,7 @@ class BrowserUseEngine(
     private suspend fun requestApproval(session: BrowserSession, action: String, label: String, reason: String): Boolean =
         approvalLock.withLock {
             ensureTab(session, config)
-            _uiState.update { it.copy(visible = true, sessionId = session.id) }
+            showSessionInternal(session)
             val id = UUID.randomUUID().toString()
             val deferred = CompletableDeferred<Boolean>()
             approvalWaiters[id] = deferred
@@ -1224,23 +1229,20 @@ class BrowserUseEngine(
             tunnels.keys.toSet().forEach { conversations.hub.portForwarder.closeTunnel(it) }
             tunnels.clear()
         }
-        if (_uiState.value.sessionId == session.id) {
-            val next = sessions.values.firstOrNull()
-            _uiState.update {
-                it.copy(
-                    visible = next != null && it.visible,
-                    sessionId = next?.id ?: "default",
-                    activeTabId = next?.activeTabId.orEmpty(),
-                    viewGeneration = next?.viewGeneration ?: 0,
-                    title = "",
-                    url = "",
-                    canGoBack = false,
-                    canGoForward = false,
-                    tabCount = 0,
-                    userHasControl = false,
-                    loading = false,
-                    error = null,
-                )
+        val current = _uiState.value
+        if (current.sessionId == session.id) {
+            val plan = planBrowserPanelAfterClose(
+                remainingSessionIds = sessions.keys.toList(),
+                closedSessionId = session.id,
+                currentSessionId = current.sessionId,
+                visible = current.visible,
+            )
+            val next = plan.nextSessionId?.let(sessions::get)
+            if (next != null) {
+                _uiState.value = BrowserUiState(visible = plan.visible, sessionId = next.id)
+                updateUi(next)
+            } else {
+                _uiState.value = BrowserUiState()
             }
         }
         updateSummaries()

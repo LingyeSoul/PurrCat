@@ -1847,35 +1847,47 @@ async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
 const LIVE_CONTEXT_SAMPLE_MS = 900;
 
 /** Read the newest model-step context footprint from each CLI's own on-disk session store. */
-function readLiveContextUsage({agentId, remoteSessionId, fallbackContextWindow}) {
-  if (agentId === "omp") {
+function readLiveContextUsage({backend, agentId, remoteSessionId, fallbackContextWindow}) {
+  if (backend === "omp") {
     return readOmpSessionContextUsage({
-      sessionsDir: path.join(ompAgentDirectory(), "sessions"),
+      sessionsDir: path.join(ompAgentDirectoryForAgent(agentId), "sessions"),
       remoteSessionId,
       fallbackContextWindow,
     });
   }
-  if (agentId === "opencode2") {
-    const databaseFile = openCodeDatabaseFile();
+  if (backend === "opencode2") {
+    const databaseFile = openCodeDatabaseForAgent(agentId);
     if (!databaseFile) return Promise.resolve(null);
     return readOpenCodeSessionContextUsage({databaseFile, sessionId: remoteSessionId, fallbackContextWindow});
   }
   return Promise.resolve(null);
 }
 
+/** Map telemetry usage fields onto the wire `usage_update` breakdown fields. */
+function liveContextUsageFields(usage) {
+  if (!usage || typeof usage.inputTokens !== "number") return {};
+  return {
+    inputTokens: usage.inputTokens,
+    cachedReadTokens: usage.cachedInputTokens,
+    cachedWriteTokens: usage.cacheWriteTokens,
+    outputTokens: usage.outputTokens,
+    thoughtTokens: usage.reasoningTokens,
+  };
+}
+
 /**
  * OMP and OpenCode report context usage only once per ACP turn (`usage_update` when the turn
  * finishes), so a long multi-step turn leaves the chat header on the previous turn's numbers.
- * Sample their own session stores instead and stream each model step's context footprint.
+ * Sample their own session stores instead and stream each model step's context footprint and
+ * token breakdown.
  */
-function createLiveContextProbe({agentId, sessionId, sessionKey}) {
+function createLiveContextProbe({agentId, backend, sessionId, sessionKey}) {
   let lastSampleAt = 0;
   let sampling = false;
-  let lastUsed = -1;
-  let lastSize = 0;
+  let lastSignature = "";
   let warned = false;
   return turn => {
-    if (!turn || turn.cancelled || sampling) return;
+    if (!backend || !turn || turn.cancelled || turn.finished || sampling) return;
     const now = Date.now();
     if (now - lastSampleAt < LIVE_CONTEXT_SAMPLE_MS) return;
     const record = sessions.get(sessionKey);
@@ -1884,14 +1896,23 @@ function createLiveContextProbe({agentId, sessionId, sessionKey}) {
     lastSampleAt = now;
     sampling = true;
     readLiveContextUsage({
+      backend,
       agentId,
       remoteSessionId,
       fallbackContextWindow: turn.contextWindow || record?.lastContextWindow || 0,
     }).then(usage => {
-      if (!usage || turn.cancelled) return;
-      if (usage.used === lastUsed && usage.size === lastSize) return;
-      lastUsed = usage.used;
-      lastSize = usage.size;
+      if (!usage || turn.cancelled || turn.finished) return;
+      const signature = [
+        usage.used,
+        usage.size,
+        usage.inputTokens,
+        usage.cachedInputTokens,
+        usage.cacheWriteTokens,
+        usage.outputTokens,
+        usage.reasoningTokens,
+      ].join("|");
+      if (signature === lastSignature) return;
+      lastSignature = signature;
       turn.usageEnd = usage.used;
       if (usage.size > 0) turn.contextWindow = usage.size;
       notify("agent/event", {
@@ -1903,6 +1924,7 @@ function createLiveContextProbe({agentId, sessionId, sessionKey}) {
           sessionUpdate: "usage_update",
           used: usage.used,
           ...(usage.size > 0 ? {size: usage.size} : {}),
+          ...liveContextUsageFields(usage),
           contextOnly: true,
         },
       });
@@ -2082,7 +2104,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   }
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const driverGeneration = ++nextDriverGeneration;
-  const probeLiveContextUsage = createLiveContextProbe({agentId: id, sessionId, sessionKey: key});
+  const liveContextBackend = isOmpAgent ? "omp" : (isOpenCodeAgent ? "opencode2" : "");
+  const probeLiveContextUsage = createLiveContextProbe({agentId: id, backend: liveContextBackend, sessionId, sessionKey: key});
   const onEvent = (turn, evt) => {
     // 恢复历史会话期间抑制 ACP 历史重放，防止前端重复拼接整段聊天记录
     if (replayingSessions.has(key)) return;
@@ -2308,7 +2331,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.awaitingNextStepStart = true;
         }
       }
-      if (id === "omp" || id === "opencode2") probeLiveContextUsage(turn);
+      if (isOmpAgent || isOpenCodeAgent) probeLiveContextUsage(turn);
     }
     // Keep the persisted session metadata in sync so reopening a session still
     // exposes skill slash aliases without waiting for a fresh agent notification.
@@ -6869,6 +6892,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         stepThoughtChars: 0,
         awaitingNextStepStart: false,
         cancelled: false,
+        finished: false,
         abortRetry: null,
         serverAccepted: false,
         liveDbRecorded: false,
@@ -7504,6 +7528,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               }
             }
           }
+          turn.finished = true;
           if (turn.currentThought && !turn.currentThought.completedAtMs) {
             turn.currentThought.completedAtMs = Date.now();
             turn.currentThought = null;
@@ -7864,6 +7889,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           terminalEvent = ["sessions/failed", {agentId: m.id, sessionId: record.id, turnId, messageId: userMsgId, message: failureMessage}];
           if (!isAsync) throw error;
         } finally {
+          turn.finished = true;
           if (activeTurns.get(key) === turn) {
             drivers.get(key)?.bindTurn(null);
             activeTurns.delete(key);
