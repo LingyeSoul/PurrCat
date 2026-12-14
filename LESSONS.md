@@ -64,6 +64,47 @@
 - JVM `ToolImagesTest.imageToolsAndFileReads` `ToolImagesTest.fullScreenshotsKeepTheirResolutionWithinPixelBudget` `ActivityStatusTest.aFinishedTrailingItemAndOldFocusDoNotHideAnActiveCommand`
 - 设备 `ToolImagePreviewTest.expandAndPreviewOnDevice` `ActivityStatusAcceptanceTest.codexWireSummaryCommandAndExitStatus` `ActivityStatusAcceptanceTest.claudeWireTaskProgressAndFile`
 
+## 折叠区与换行按钮贴边
+
+2026-12-13 在 Android 16 真机的独立显示上复现。Super Agent 的外层抽屉有间距，折叠区内部的项目按钮与工作区卡片却相隔 0 dp。外部目录、批量重命名和聊天操作换行后也相隔 0 dp。插件容器内的按钮、预览失败提示与重试按钮同样贴边。288 dp 宽度下手动派发的最后一个模板被截断。
+
+让直接排列子项的容器设置间距。卡片按需启用内部行距，保留分组列表的分隔线。用实际边界验证单项目、多项目换行、动态隐藏、紧凑和舒展布局，同时点击末行按钮检查结果。
+
+- 设备 `SectionSpacingTest.projectChipsClearTheWorkspaceCardEvenWhenWrapped` `SectionSpacingTest.dispatchTemplatesStayReadableAndSelectable` `SectionSpacingTest.wrappedExternalDirectoryActionsHaveRowSpacing` `SectionSpacingTest.batchRenameOptionsClearTheNextLine` `SectionSpacingTest.narrowQueueDockSeparatesActions` `SectionSpacingTest.pluginContainerSeparatesButtons` `SectionSpacingTest.previewRetryClearsTheFailureMessage` `SectionSpacingTest.cardSpacingOnlySeparatesVisibleChildren`
+
+## 应用角色模型后推理强度丢失
+
+2026-12-13 在 Android 16 真机复现。总控规划选择 Antigravity 的 Gemini 4 Neon，选中「极高」再点「应用」，重新读取设置时 `xhigh` 变成 `null`。手动应用和列表选择各自清空了强度。只验证选择后的高亮会漏掉第二次写入。
+
+两种入口共用模型更新逻辑。重复应用同一模型保留强度。新模型支持该档位或能力未知时也保留，明确不支持时回到自动并告知原因。官方服务商与跟随默认分开解析。检查落盘值、其他角色和各角色实际传给编排宿主的档位。
+
+- JVM `RoleRouteModelTest.reapplyingSameModelNeverResetsEffort` `RoleRouteModelTest.compatibleAliasesUnknownModelsAndDefaultPreserveExplicitEffort` `RoleRouteModelTest.onlyKnownIncompatibilityClearsEffortWhenChangingModels` `SuperAgentCoordinatorTest.allThreeEnginesCompleteUsingTheirOwnRoutingAndFreshResults` `SuperAgentCoordinatorTest.orchestratorPlanDependencyOrderAndAutoReviewReviseLoopWorkEndToEnd`
+- 设备 `RoleRouteAndDeletionTest.applyingTheOrchestratorModelPreservesExplicitEffort` `RoleRouteAndDeletionTest.explicitOfficialCatalogKeepsCompatibleEffortWhenDefaultIsThirdParty`
+
+## 删除确认时整页闪烁
+
+2026-12-13 在 Android 16 真机复现。确认删除时业务层立即移除了弹窗，遮罩亮度在白底上从 107 直接跳到 255，三次采样为 107 → 255 → 255。原先只有部分取消路径播放退场动画。同一帧连续激活还会提交两次。
+
+确认操作立即执行，窗口在业务层关闭弹窗时一同淡出卡片和遮罩。退场期间移除交互和副作用。真机用受控时钟分别采样遮罩和卡片，再通过会话、服务商和文件页面验证删除目标、失败恢复及相邻条目。另验收减少动态效果、抽屉返回和重复激活。
+
+- 设备 `RoleRouteAndDeletionTest.confirmingDeletionFadesTheScrimInsteadOfFlashingThePage` `RoleRouteAndDeletionTest.dismissalOnlyFollowsActualRemovalAndAllowsRetry` `RoleRouteAndDeletionTest.repeatedActivationBeforeTheNextFrameDeletesOnlyOnce` `RoleRouteAndDeletionTest.sheetBackDismissesOnlyTheTopConfirmation` `RoleRouteAndDeletionTest.reducedMotionClosesWithoutLeavingAScrim` `RoleRouteAndDeletionTest.conversationDeletionSendsOnceAndRestoresOnFailure` `RoleRouteAndDeletionTest.deletingAProviderLeavesOtherSettingsIntact` `RoleRouteAndDeletionTest.deletingAFileKeepsItsSiblingAndCurrentDirectory`
+
+## 从会话列表和指定轮次新建会话
+
+2026-12-13 在独立测试包中复现。列表复制未打开的 Codex 会话时先恢复了原线程，且复制任务会随原列表项移出屏幕而取消。回复下方缺少按轮新建入口。Agent Hub 按用户消息标识截断会遗漏当轮回答。Antigravity 原生会话只同步索引时还会复制出空记录。旧版还会把复制来源当作父会话。
+
+复制任务跟随页面，只打开独立的新标识。按轮复制在下一条真实提问前截止，失效节点不能改为复制整段。原生记录按完整标识查找，不能用短前缀猜测。保留委派、原生子代理与 Git 分支。Claude SDK 会重新分配消息标识，按轮次和附件内容核对后再复制本地附件索引。
+
+- JVM `DelegationConfigurationTest.independentConversationTitlesRemoveOnlyGeneratedMarkersWithinTheEngineLimit` `DelegationConfigurationTest.savedForkOptionsRestoreAsIndependentWhileDelegationRemainsLinked` `DelegationConfigurationTest.copyNeverUsesOriginalIdOrTurnsAnAgentIntoAnIndependentConversation` `AuditBatch2M2AndroidTest.targetedForkChecksEarlierPagesAndRejectsMissingNode` `AuditBatch2M2AndroidTest.forkedAttachmentsSurviveRemovingSourceWithoutCopyingLaterMessages`
+- 设备 `ConversationForkTest.listCopiesUnopenedConversationWithoutResumingIt` `ConversationForkTest.replyActionUsesSelectedTurnEvenWhenPromptsRepeat` `ConversationForkTest.completedTurnStillCopiesWhileNextTurnIsInProgress` `ConversationForkTest.claudeUsesCompleteTurnAndIndependentProviderSettings` `ConversationForkTest.hubUsesCompleteTurnAndIndependentProviderSettings` `ConversationForkTest.invalidCopyDoesNotOpenOrModifySourceAndCanRetry`
+- Node `tools/test-claude-turn-lifecycle.mjs` `tools/test-audit-batch2-m2-android.mjs` `tools/test-native-ctl.mjs`
+
+## 滚动到边缘时出现黑条
+
+2026-12-13 确认公共主题仍启用系统过度滚动效果。由主题统一关闭边缘拉伸和发光，聊天记录的下拉加载保留自己的手势处理。验收时用浅色列表分别在顶部和底部保持拖动，采样边缘像素，并检查正常滚动。
+
+- 设备 `ConversationForkTest.scrollingPastBothEndsKeepsScrollingWithoutSystemEdgeEffects`
+
 ## 状态栏下方重复显示背景图
 
 2026-12-13 在 Android 16 真机的独立显示上复现。主导航已铺满整屏，SSH、文件、设置和插件页又按扣除系统栏后的高度裁剪同一张图。状态栏下方重复显示图片顶部，切换标签时背景也会错位。之前只验收了图片导入和缩放。

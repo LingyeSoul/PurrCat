@@ -74,7 +74,7 @@
       ],
       "device": [
         "ActivityRowsAcceptanceTest", "ActivityStatusAcceptanceTest", "AsyncQuestionAcceptanceTest",
-        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest",
+        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "ConversationForkTest",
         "DelegationAcceptanceTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
         "ToolImagePreviewTest"
       ]
@@ -97,8 +97,8 @@
         "engine/SuperAgent*", "engine/Ticket*", "engine/Execution*", "ui/SuperAgent*", "ui/Ticket*",
         "runtime/worktree-*", "runtime/*delegat*", "tools/*super-agent*", "docs/super-agent-*"
       ],
-      "jvm": ["SuperAgentCoordinatorTest", "DelegationLaunchGuardsTest"],
-      "device": ["SuperAgentDeliveryTest"]
+      "jvm": ["SuperAgentCoordinatorTest", "RoleRouteModelTest", "DelegationLaunchGuardsTest"],
+      "device": ["SuperAgentDeliveryTest", "RoleRouteAndDeletionTest"]
     },
     "主题与导航": {
       "paths": [
@@ -118,7 +118,7 @@
       "device": [
         "AdaptiveAppearanceAcceptanceTest", "AtomicComponentsAcceptanceTest", "BackdropImportAcceptanceTest",
         "DesignSystemAcceptanceTest", "DesignV3AcceptanceTest", "GalleryFramesAcceptanceTest",
-        "MotionAcceptanceTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
+        "MotionAcceptanceTest", "SectionSpacingTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
       ]
     },
     "环境与终端": {
@@ -212,7 +212,7 @@
         "CoreAuditFixesTest", "DebugToolboxTest", "AuditBatch3M6DebugTest", "AuditBatch4M1Test",
         "AuditBatch4M2Test", "AuditBatch4M3Test", "AuditBatch4M4Test", "AuditBatch4M5Test", "AuditBatch4M6Test"
       ],
-      "device": ["ChatTopEdgeTest", "ArchiveSignatureTest"]
+      "device": ["ChatTopEdgeTest", "ArchiveSignatureTest", "RoleRouteAndDeletionTest", "SectionSpacingTest"]
     }
   }
 }
