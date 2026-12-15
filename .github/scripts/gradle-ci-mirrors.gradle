@@ -1,0 +1,27 @@
+// Route Maven Central through Google's mirror on shared CI runners to avoid HTTP 429 responses.
+def mavenCentralUrls = [
+    "https://repo.maven.apache.org/maven2",
+    "https://repo1.maven.org/maven2",
+]
+def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2"
+
+def rewrite = { repos ->
+    repos.all { repo ->
+        if (repo instanceof MavenArtifactRepository) {
+            def url = repo.url.toString().replaceAll('/+$', '')
+            if (mavenCentralUrls.contains(url)) {
+                repo.url = mirrorUrl
+            }
+        }
+    }
+}
+
+settingsEvaluated { settings ->
+    rewrite(settings.pluginManagement.repositories)
+    rewrite(settings.dependencyResolutionManagement.repositories)
+}
+
+allprojects {
+    rewrite(buildscript.repositories)
+    rewrite(repositories)
+}

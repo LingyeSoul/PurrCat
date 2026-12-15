@@ -103,6 +103,14 @@ jobs:
           key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'build.gradle.kts', 'app/build.gradle.kts', 'settings.gradle.kts') }}
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-
+      - name: Configure Gradle Maven Central mirror
+        run: |
+          script=.github/scripts/gradle-ci-mirrors.gradle
+          if [[ ! -f "$script" ]]; then
+            script=.ci-tools/.github/scripts/gradle-ci-mirrors.gradle
+          fi
+          mkdir -p "$HOME/.gradle/init.d"
+          cp "$script" "$HOME/.gradle/init.d/"
       - name: 安装 Android SDK
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
