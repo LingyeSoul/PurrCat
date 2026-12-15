@@ -6,13 +6,13 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import {execFile} from "node:child_process";
+import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {randomBytes, randomUUID, timingSafeEqual} from "node:crypto";
 import {pathToFileURL, fileURLToPath} from "node:url";
 import {scanStaticSecurity} from "./ai-reviewer.mjs";
 import {spawnIsolatedPluginWorker} from "./plugin-worker-host.mjs";
-import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
+import {readDownloadNetwork, downloadEnvironment, redactNetworkText} from "./download-network.mjs";
 import {
   safeReadTextFile,
   safeEditFile,
@@ -24,6 +24,140 @@ import {
 } from "./safe-file-io.mjs";
 
 const execFileAsync = promisify(execFile);
+const SELF_BUILD_TIMEOUT_MS = 30 * 60 * 1000;
+const SELF_BUILD_PROGRESS_INTERVAL_MS = 500;
+const SELF_BUILD_OUTPUT_TAIL_CHARS = 2400;
+
+function killSelfBuildProcess(child, signal) {
+  if (!child?.pid) return;
+  try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch {} }
+}
+
+/** Run the local APK build with bounded output and throttled progress snapshots. */
+export function runSelfBuildScript({scriptPath, args, env, timeoutMs, onProgress}) {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+    const child = spawn("bash", [scriptPath, ...args], {
+      env,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    let pendingLine = "";
+    let lastLine = "";
+    let lastEmittedAt = 0;
+    let progressTimer = null;
+    let timeoutTimer = null;
+    let forceKillTimer = null;
+    let settled = false;
+    let timedOut = false;
+    let spawnError = null;
+
+    const tailText = () => redactNetworkText(output).replace(/\r/g, "").trim().slice(-SELF_BUILD_OUTPUT_TAIL_CHARS);
+    const report = (payload) => {
+      if (typeof onProgress !== "function") return;
+      try { onProgress(payload); }
+      catch (error) { console.error("本机构建进度通知失败：", error?.message || error); }
+    };
+    const emitRunning = () => {
+      progressTimer = null;
+      lastEmittedAt = Date.now();
+      report({
+        phase: "building",
+        elapsedMs: Math.max(0, lastEmittedAt - startedAt),
+        line: lastLine,
+        tail: tailText(),
+      });
+    };
+    const scheduleRunning = () => {
+      const now = Date.now();
+      const wait = SELF_BUILD_PROGRESS_INTERVAL_MS - (now - lastEmittedAt);
+      if (lastEmittedAt === 0 || wait <= 0) {
+        if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+        emitRunning();
+        return;
+      }
+      if (!progressTimer) {
+        progressTimer = setTimeout(emitRunning, wait);
+        progressTimer.unref?.();
+      }
+    };
+    const emitTerminal = (phase, ok, error) => {
+      report({
+        phase,
+        ok,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        line: lastLine,
+        tail: tailText(),
+        ...(error ? {error} : {}),
+      });
+    };
+    const consume = (chunk) => {
+      const text = chunk.toString("utf8");
+      output += text;
+      if (output.length > 65_536) output = output.slice(-65_536);
+      pendingLine += text;
+      if (pendingLine.length > 16_384) pendingLine = pendingLine.slice(-4096);
+      const lines = pendingLine.split(/\r\n|\r|\n/);
+      pendingLine = lines.pop() ?? "";
+      for (const raw of lines) {
+        const line = redactNetworkText(raw).trim();
+        if (line) lastLine = line.slice(0, 400);
+      }
+      scheduleRunning();
+    };
+
+    child.once("error", (error) => { spawnError = error; });
+    child.stdout?.on("data", consume);
+    child.stderr?.on("data", consume);
+    timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      // Forward SIGTERM first so the script cancels only this Gradle client, then reap stragglers.
+      killSelfBuildProcess(child, "SIGTERM");
+      forceKillTimer = setTimeout(() => killSelfBuildProcess(child, "SIGKILL"), 5_000);
+      forceKillTimer.unref?.();
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+    child.once("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (progressTimer) clearTimeout(progressTimer);
+      if (pendingLine.trim()) lastLine = redactNetworkText(pendingLine).trim().slice(0, 400);
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const tail = tailText();
+      if (spawnError) {
+        const message = `无法启动本机构建：${spawnError.message}`;
+        emitTerminal("failed", false, message);
+        reject(new Error(message, {cause: spawnError}));
+        return;
+      }
+      if (timedOut) {
+        const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+        const message = `本机构建超时（${seconds} 秒），已终止 Gradle 客户端${tail ? `；最近输出：\n${tail.slice(-1200)}` : "，没有命令输出"}`;
+        emitTerminal("timed-out", false, message);
+        const error = new Error(message);
+        error.code = "SELF_BUILD_TIMEOUT";
+        reject(error);
+        return;
+      }
+      if (code !== 0) {
+        const reason = signal ? `信号 ${signal}` : `退出码 ${code}`;
+        const message = `本机构建失败（${reason}）${tail ? `；最近输出：\n${tail.slice(-1200)}` : "，没有命令输出"}`;
+        emitTerminal("failed", false, message);
+        const error = new Error(message);
+        error.code = "SELF_BUILD_FAILED";
+        error.exitCode = code;
+        reject(error);
+        return;
+      }
+      emitTerminal("completed", true, "");
+      resolve({output: tail, elapsedMs});
+    });
+  });
+}
 
 export const HOST_API_VERSION = "1.0.0";
 export const MANIFEST_FILENAME = "galiais-plugin.json";
@@ -2544,6 +2678,7 @@ export class PluginKernel {
     onHostRollbackApk = null,
     onHostStatus = null,
     onHostCleanup = null,
+    onBuildProgress = null,
   } = {}) {
     const act = String(action || "status").trim().toLowerCase();
     const cfg = await this.getSelfBuildConfig();
@@ -2654,24 +2789,26 @@ export class PluginKernel {
 
     const runLocalBuild = async () => {
       if (process.platform === "win32") throw new Error("self-build-apk.sh 仅在 Android 端 Linux 容器内执行");
-      const args = [scriptPath, "build", "--variant", effectiveVariant, "--abis", effectiveAbis];
+      const args = ["build", "--variant", effectiveVariant, "--abis", effectiveAbis];
       if (effectiveVariant === "debug" && cfg.fastDebugBuild) args.push("--fast");
       if (effectiveRepo) args.push("--repo", effectiveRepo);
       if (effectiveSkipTests) args.push("--skip-tests");
       const started = Date.now();
-      const {stdout, stderr} = await execFileAsync("bash", args, {
+      const run = await runSelfBuildScript({
+        scriptPath,
+        args,
         env: buildEnv,
-        timeout: 15 * 60 * 1000,
-        maxBuffer: 8 * 1024 * 1024,
+        timeoutMs: SELF_BUILD_TIMEOUT_MS,
+        onProgress: onBuildProgress,
       });
-      const text = String(stdout || "");
+      const text = String(run.output || "");
       const match = /GALIAIS_SELF_BUILD_RESULT:(\{.*\})/.exec(text);
       const meta = match ? JSON.parse(match[1]) : {ok: true};
       return {
         ...meta,
         durationMs: Date.now() - started,
         installConfirmMode: cfg.installConfirmMode,
-        outputTail: (text + "\n" + String(stderr || "")).trim().slice(-2400),
+        outputTail: text.trim().slice(-SELF_BUILD_OUTPUT_TAIL_CHARS),
       };
     };
 
@@ -3099,6 +3236,7 @@ export async function startPluginControlServer(kernel, options = {}) {
           onHostInstallApk: options.onHostInstallApk || null,
           onHostStatus: options.onHostStatus || null,
           onHostCleanup: options.onHostCleanup || null,
+          onBuildProgress: options.onBuildProgress || null,
         }));
       case "selfBuildRequestRollback": {
         if (typeof options.onHostRollbackRequest !== "function") throw new Error("Android 回滚服务未连接");

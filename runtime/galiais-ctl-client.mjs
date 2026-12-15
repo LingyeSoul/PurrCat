@@ -34,7 +34,7 @@ export const ACTION_TIMEOUT_MS = Object.freeze({
   rollback: 60_000,
   studioOverride: 45_000,
   installDeps: 240_000,
-  selfBuild: 920_000,
+  selfBuild: 0,
   selfBuildRequestRollback: 180_000,
   fileRead: 30_000,
   fileEdit: 45_000,

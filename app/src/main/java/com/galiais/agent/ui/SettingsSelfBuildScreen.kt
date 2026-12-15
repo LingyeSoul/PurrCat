@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.galiais.agent.CliRpcConnection
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.SELF_BUILD_HEAP_OPTIONS
 import com.galiais.agent.engine.SelfBuildConfig
@@ -32,8 +33,14 @@ import com.galiais.agent.engine.cleanStr
 import com.galiais.agent.engine.jsonOf
 import com.galiais.agent.engine.mobile.watchdogPhaseLabel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+
+private fun selfBuildElapsedLabel(seconds: Long): String {
+    val safe = seconds.coerceAtLeast(0L)
+    return "%02d:%02d".format(safe / 60L, safe % 60L)
+}
 
 /** 本机纯本地 ARM64 APK 自迭代配置与运维中心：默认关闭，全部权限护栏、目录、构建与看门狗参数完全自由配置。 */
 @OptIn(ExperimentalLayoutApi::class)
@@ -56,6 +63,10 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     var busyLabel by remember { mutableStateOf<String?>(null) }
     var lastApkPath by remember { mutableStateOf<String?>(null) }
     var lastOutputTail by remember { mutableStateOf<String?>(null) }
+    var buildStartedAtMs by remember { mutableStateOf(0L) }
+    var buildElapsedSec by remember { mutableStateOf(0L) }
+    var buildLiveLine by remember { mutableStateOf("") }
+    var buildLiveTail by remember { mutableStateOf("") }
     var confirmDialog by remember { mutableStateOf<String?>(null) }
     var showWatchdogLog by remember { mutableStateOf(false) }
 
@@ -93,6 +104,25 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         if (runtime.ready && app.runtime.hubAvailable) {
             runCatching { app.conversations.syncSelfBuildConfigNow() }
             refreshStatus(silent = true)
+        }
+    }
+
+    LaunchedEffect(app.runtime) {
+        app.runtime.hubEvents.collect { packet ->
+            if (packet.optString("method") != "selfBuild/progress") return@collect
+            val params = packet.optJSONObject("params") ?: return@collect
+            val line = params.optString("line").trim()
+            val tail = params.optString("tail").trim()
+            if (line.isNotEmpty()) buildLiveLine = line
+            if (tail.isNotEmpty()) buildLiveTail = tail.takeLast(1800)
+        }
+    }
+
+    LaunchedEffect(busyLabel, buildStartedAtMs) {
+        if (busyLabel == null || buildStartedAtMs <= 0L) return@LaunchedEffect
+        while (true) {
+            buildElapsedSec = ((System.currentTimeMillis() - buildStartedAtMs) / 1000L).coerceAtLeast(0L)
+            delay(1_000L)
         }
     }
 
@@ -548,7 +578,16 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     }
                 }
                 if (busyLabel != null) {
-                    Text(busyLabel!!, style = SolTheme.typography.bodySmall, color = G.accent)
+                    val elapsedText = if (buildStartedAtMs > 0L) " · 已用时 ${selfBuildElapsedLabel(buildElapsedSec)}" else ""
+                    Text("${busyLabel!!}$elapsedText", style = SolTheme.typography.bodySmall, color = G.accent)
+                    if (buildStartedAtMs > 0L) {
+                        Text(
+                            buildLiveLine.ifBlank { "正在等待构建输出；R8 裁剪等任务可能较长时间没有新日志" },
+                            style = SolTheme.typography.labelSmall,
+                            fontFamily = Mono,
+                            color = G.inkMuted,
+                        )
+                    }
                 }
                 val canOperate = saved.enabled && runtime.ready && app.runtime.hubAvailable && busyLabel == null
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -558,23 +597,31 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         enabled = canOperate,
                         onClick = {
                             scope.launch {
+                                buildStartedAtMs = System.currentTimeMillis()
+                                buildElapsedSec = 0L
+                                buildLiveLine = "正在启动 Gradle 构建…"
+                                buildLiveTail = ""
                                 busyLabel = "正在编译，校验通过后将提交安装请求…"
                                 try {
                                     val res = app.runtime.hubRequest(
                                         "selfBuild/buildAndApply",
                                         jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis),
-                                        timeoutMs = 920_000,
+                                        timeoutMs = CliRpcConnection.NO_TIMEOUT_MS,
                                     )
                                     lastApkPath = res.optString("apkPath").takeIf { it.isNotBlank() }
                                     lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
+                                        ?: buildLiveTail.takeIf { it.isNotBlank() }
                                     val sec = (res.optLong("durationMs") / 1000L).coerceAtLeast(1)
                                     app.conversations.notify(res.optString("message").ifBlank { "编译完成，耗时 ${sec} 秒。正在安装" })
                                 } catch (cancel: CancellationException) {
                                     throw cancel
                                 } catch (e: Exception) {
+                                    val liveTail = buildLiveTail.trim()
+                                    if (liveTail.isNotEmpty()) lastOutputTail = liveTail
                                     app.conversations.notify("编译或安装失败：${e.message}")
                                 } finally {
                                     busyLabel = null
+                                    buildStartedAtMs = 0L
                                 }
                             }
                         },
@@ -586,23 +633,31 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                             enabled = canOperate,
                             onClick = {
                                 scope.launch {
+                                    buildStartedAtMs = System.currentTimeMillis()
+                                    buildElapsedSec = 0L
+                                    buildLiveLine = "正在启动 Gradle 构建…"
+                                    buildLiveTail = ""
                                     busyLabel = "正在手机端本地执行 Gradle 编译…"
                                     try {
                                         val res = app.runtime.hubRequest(
                                             "selfBuild/build",
                                             jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis),
-                                            timeoutMs = 920_000,
+                                            timeoutMs = CliRpcConnection.NO_TIMEOUT_MS,
                                         )
                                         lastApkPath = res.optString("apkPath").takeIf { it.isNotBlank() }
                                         lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
+                                            ?: buildLiveTail.takeIf { it.isNotBlank() }
                                         val sec = (res.optLong("durationMs") / 1000L).coerceAtLeast(1)
                                         app.conversations.notify("编译完成 · ${sec} 秒 · ${lastApkPath ?: "已输出"}")
                                     } catch (cancel: CancellationException) {
                                         throw cancel
                                     } catch (e: Exception) {
+                                        val liveTail = buildLiveTail.trim()
+                                        if (liveTail.isNotEmpty()) lastOutputTail = liveTail
                                         app.conversations.notify("本地编译失败：${e.message}")
                                     } finally {
                                         busyLabel = null
+                                        buildStartedAtMs = 0L
                                     }
                                 }
                             },
@@ -689,10 +744,17 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 if (!saved.enabled) {
                     Text("请先开启上方总开关。", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
                 }
-                if (!lastOutputTail.isNullOrBlank()) {
+                val liveBuild = busyLabel != null && buildStartedAtMs > 0L
+                val visibleLog = if (liveBuild) buildLiveTail else lastOutputTail
+                if (!visibleLog.isNullOrBlank()) {
+                    Text(
+                        if (liveBuild) "构建输出（实时）" else "最近构建输出",
+                        style = SolTheme.typography.labelSmall,
+                        color = G.inkMuted,
+                    )
                     Surface(Modifier.fillMaxWidth(), shape = D.shape(8.dp), color = G.surfaceSubtle) {
                         Text(
-                            lastOutputTail!!.takeLast(900),
+                            visibleLog.takeLast(1200),
                             style = SolTheme.typography.labelSmall,
                             fontFamily = Mono,
                             color = G.inkMuted,

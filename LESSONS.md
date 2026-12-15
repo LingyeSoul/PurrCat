@@ -488,3 +488,11 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 
 - 设备 `MobileUseImeTest.acceptanceDisplaysIsolateEditorsFromTheMainScreen` `ProviderSwitchTest.activeTurnBlocksSwitchUntilIdleThenManualModelIsApplied`
 - 设备 `MobileUseImeTest.isolatedDisplayNeverRoutesEditorRequestsToMainScreen` `MobileUseImeTest.accessibilityWritesWithoutSyntheticClicksOrFocusChanges`
+
+## 本机构建无实时反馈并被 15 分钟超时取消
+
+2026-12-15 用户报告软件内打包等待 30 分钟没有反应。现场日志显示 19:08:53 开始的 Debug 本机构建默认执行 R8 与资源裁剪，停留在 `:app:minifyDebugWithR8` 17 分 51 秒后因 Gradle 客户端断开被取消；19:27:32 的第二次构建在运行环境重启时终止。旧实现只在请求结束时返回一段输出，界面只有静态加载文案；插件内核 15 分钟超时短于手机端完整构建所需时间，界面 920 秒超时也与服务端不一致。
+
+构建输出改为流式上报，插件内核按节流间隔推送最近任务行、输出尾部和已用时，结束时发送成功、失败或超时事件；界面订阅进度并展示动态计时、当前任务和实时日志，失败后保留输出尾部。本机构建硬超时统一为 30 分钟，界面和 CLI/Agent 控制调用不再设置更短的客户端超时；超时和失败错误包含退出码或信号及最近输出。行为测试使用真实内核与构建脚本桩覆盖流式事件、超时终止和失败诊断。
+
+- Node `tools/test-self-build.mjs`

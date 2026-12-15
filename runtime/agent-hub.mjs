@@ -6093,6 +6093,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           onHostStatus: () => askClient("selfBuild/hostStatus", {}),
           onHostRollbackRequest: () => askClient("selfBuild/requestRollback", {}),
           onHostCleanup: () => askClient("selfBuild/hostCleanup", {}),
+          onBuildProgress: evt => notify("selfBuild/progress", evt),
           onDelegate: (action, actionParams = {}) => handleUnifiedDelegateAction(action, actionParams),
           onSessionControl: (action, actionParams = {}) => handleUnifiedSessionControl(action, actionParams),
           onHealth: async () => ({
@@ -9636,13 +9637,19 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         onHostStatus: () => askClient("selfBuild/hostStatus", {}),
       });
     case "selfBuild/build":
-      return await pluginKernel.manageSelfBuild({...(params || {}), action: "build", source: "ui"});
+      return await pluginKernel.manageSelfBuild({
+        ...(params || {}),
+        action: "build",
+        source: "ui",
+        onBuildProgress: evt => notify("selfBuild/progress", evt),
+      });
     case "selfBuild/buildAndApply":
       return await pluginKernel.manageSelfBuild({
         ...(params || {}),
         action: "build_and_apply",
         source: "ui",
         confirmInstall: true,
+        onBuildProgress: evt => notify("selfBuild/progress", evt),
         onHostInstallApk: (apkPath, opts = {}) => askClient("selfBuild/installApk", {
           apkPath,
           requireConfirmation: opts?.requireConfirmation === true,

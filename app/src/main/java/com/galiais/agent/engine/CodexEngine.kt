@@ -1,6 +1,7 @@
 package com.galiais.agent.engine
 
 import com.galiais.agent.BuildConfig.APP_NAME
+import com.galiais.agent.CliRpcConnection
 import com.galiais.agent.newId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -3452,10 +3453,15 @@ class CodexEngine(
                             val request = hostControlRequest(arguments, kind.id).apply {
                                 conversation?.id?.let { put("sessionId", it) }
                             }
+                            val controlTimeoutMs = if (request.optString("action") == "selfBuild") {
+                                CliRpcConnection.NO_TIMEOUT_MS
+                            } else {
+                                920_000L
+                            }
                             val res = runtime.hubRequest(
                                 "hostControl/call",
                                 request,
-                                timeoutMs = 920_000,
+                                timeoutMs = controlTimeoutMs,
                             )
                             val payload = res.opt("data") ?: res
                             val text = when (payload) {
