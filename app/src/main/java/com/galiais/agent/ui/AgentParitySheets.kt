@@ -144,10 +144,17 @@ fun EngineUsageSheet(
             } else {
                 val r = report
                 if (r != null) {
-                    if (r.windows.isNotEmpty()) {
+                    if (r.windows.isNotEmpty() || !r.planExpiresAt.isNullOrBlank()) {
                         CrispCard {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("官方订阅限额窗口", style = SolTheme.typography.titleSmall, color = G.ink)
+                                r.planExpiresAt?.takeIf { it.isNotBlank() }?.let { expiry ->
+                                    Text(
+                                        "套餐过期时间：" + (formatQuotaTimestamp(expiry) ?: expiry),
+                                        style = SolTheme.typography.labelSmall,
+                                        color = G.inkMuted,
+                                    )
+                                }
                                 r.windows.forEach { w ->
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

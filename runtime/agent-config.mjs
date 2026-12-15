@@ -127,6 +127,35 @@ const SPECS = {
       ".agents/skills",
     ],
   },
+  kimi: {
+    global: [
+      ".kimi-code/config.toml",
+      ".kimi-code/tui.toml",
+      ".kimi-code/AGENTS.md",
+      ".kimi-code/mcp.json",
+    ],
+    project: [
+      ".kimi-code/mcp.json",
+      ".mcp.json",
+      ".kimi-code/AGENTS.md",
+      "AGENTS.md",
+    ],
+    dirs: [
+      ".kimi-code/skills",
+      ".kimi-code/agents",
+      ".kimi-code/plugins",
+      ".agents/skills",
+    ],
+  },
+  minimax: {
+    global: [
+      ".minimax/config.yaml",
+      ".minimax/config.yml",
+      ".minimax/AGENTS.md",
+    ],
+    project: ["AGENTS.md"],
+    dirs: [],
+  },
 };
 
 const AGENT_ID_ALIASES = {opencode: "opencode2"};
@@ -374,7 +403,7 @@ export function createAgentConfigStore(home, {
   async function target(params) {
     const specId = resolveAgentSpecId(params.agentId);
     const spec = SPECS[specId];
-    if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity、Pi、OMP 和 OpenCode 配置");
+    if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity、Pi、OMP、OpenCode、Kimi Code 和 MiniMax Code 配置");
     const scope = params.scope === "project" ? "project" : "global";
     const {base, locate} = await location(params, scope);
     if (!(await fs.stat(base)).isDirectory()) throw new Error("项目目录不存在");

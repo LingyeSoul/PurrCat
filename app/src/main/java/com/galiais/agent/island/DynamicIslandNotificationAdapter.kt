@@ -437,6 +437,8 @@ internal object DynamicIslandNotificationAdapter {
             "gemini" in engine -> Triple(R.drawable.agent_gemini, 0xFF1A1E2E.toInt(), true)
             "opencode" in engine -> Triple(R.drawable.ic_agent_opencode, 0xFF131010.toInt(), true)
             "omp" in engine -> Triple(R.drawable.ic_agent_omp, 0xFF0F0A14.toInt(), false)
+            "kimi" in engine -> Triple(R.drawable.agent_kimi, 0xFFFFFFFF.toInt(), true)
+            "minimax" in engine -> Triple(R.drawable.agent_minimax, 0xFFFFFFFF.toInt(), true)
             "pi" in engine -> Triple(R.drawable.ic_agent_pi, 0xFF111111.toInt(), false)
             "qwen" in engine -> Triple(R.drawable.agent_qwen, 0xFFEFF3FF.toInt(), false)
             "aider" in engine -> Triple(R.drawable.agent_aider, 0xFFF4F6F8.toInt(), false)

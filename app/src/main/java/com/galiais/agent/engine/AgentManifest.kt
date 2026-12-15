@@ -130,6 +130,7 @@ data class AgentInstallSpec(
     val versionArgs: List<String> = listOf("--version"),
     val uninstallPaths: List<String> = emptyList(),
     val requiredCommands: List<String> = emptyList(),
+    val ignoreScripts: Boolean = false,
 ) {
     fun previewCommand(): String = when (strategy) {
         "builtin" -> "按需下载并校验官方组件"
@@ -149,6 +150,7 @@ data class AgentInstallSpec(
             put("versionArgs", JSONArray(versionArgs))
             put("uninstallPaths", JSONArray(uninstallPaths))
             put("requiredCommands", JSONArray(requiredCommands))
+            if (ignoreScripts) put("ignoreScripts", true)
         }
 
     companion object {
@@ -171,6 +173,7 @@ data class AgentInstallSpec(
                 requiredCommands = obj.optJSONArray("requiredCommands")?.strings()?.also { commands ->
                     require(commands.size <= 16 && commands.all { Regex("[a-zA-Z0-9._+-]{1,80}").matches(it) }) { "安装依赖命令无效" }
                 } ?: emptyList(),
+                ignoreScripts = obj.optBoolean("ignoreScripts", false),
             )
         }
     }
@@ -400,6 +403,8 @@ data class CliAuthStatus(
     val subscriptionType: String? = null,
     val orgName: String? = null,
     val raw: String = "",
+    val tokenExpiresAt: Long? = null,
+    val tokenExpired: Boolean = false,
 )
 
 /** 内置适配清单。所有 Agent 由用户选择安装。 */
@@ -554,7 +559,66 @@ object BuiltInAgents {
         ),
     )
 
-    val ALL: List<AgentManifest> = listOf(CODEX, CLAUDE, ANTIGRAVITY, OPENCODE2, PI, OMP)
+    val KIMI = AgentManifest(
+        id = "kimi",
+        name = "Kimi Code",
+        vendor = "Moonshot AI",
+        description = "官方 Kimi Code CLI，支持推理强度、计划模式、技能与 Kimi 套餐 OAuth 登录。",
+        accentHex = 0xFF2563EB,
+        protocol = AgentProtocol.ACP,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://www.kimi.com/code",
+        install = AgentInstallSpec(
+            strategy = "npm",
+            packageName = "@moonshot-ai/kimi-code@2.10.0",
+            versionArgs = listOf("--version"),
+            requiredCommands = listOf("node", "npm"),
+            ignoreScripts = true,
+        ),
+        launch = AgentLaunchSpec(
+            command = "kimi",
+            args = listOf("acp"),
+            authLoginCommand = "kimi login",
+        ),
+        capabilities = AgentCapabilities(
+            streaming = true, approval = true, reasoning = true, plan = true, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = true,
+            revert = true, fork = true, archive = true, slashCommands = true,
+            mcp = true, skills = true, delegation = false, customProvider = false,
+        ),
+    )
+
+    val MINIMAX = AgentManifest(
+        id = "minimax",
+        name = "MiniMax Code",
+        vendor = "MiniMax",
+        description = "官方 MiniMax Code CLI，支持推理强度、计划模式、技能与 MiniMax 套餐 OAuth 登录。",
+        accentHex = 0xFFE84E3A,
+        protocol = AgentProtocol.ACP,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://code.minimax.io",
+        install = AgentInstallSpec(
+            strategy = "npm",
+            packageName = "@minimax-ai/code@0.8.8",
+            versionArgs = listOf("--version"),
+            requiredCommands = listOf("node", "npm"),
+        ),
+        launch = AgentLaunchSpec(
+            command = "mcode",
+            args = listOf("acp"),
+            authLoginCommand = "mcode login",
+        ),
+        capabilities = AgentCapabilities(
+            streaming = true, approval = true, reasoning = true, plan = true, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = true,
+            revert = true, fork = true, archive = true, slashCommands = true,
+            mcp = true, skills = true, delegation = true, customProvider = false,
+        ),
+    )
+
+    val ALL: List<AgentManifest> = listOf(CODEX, CLAUDE, ANTIGRAVITY, OPENCODE2, PI, OMP, KIMI, MINIMAX)
     val EXTERNAL: List<AgentManifest> = ALL.filterNot { it.protocol.isNative }
 }
 

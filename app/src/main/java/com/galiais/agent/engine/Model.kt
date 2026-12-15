@@ -408,6 +408,7 @@ data class EngineUsageReport(
     val rateLimitResetCreditCount: Int = 0,
     val spendControlReached: Boolean = false,
     val creditsSummary: String? = null,
+    val planExpiresAt: String? = null,
 )
 
 /** `/context` 单分类上下文占用条目。 */

@@ -327,6 +327,8 @@ fun SessionInfoSheet(
                                 "claude" -> "Anthropic 官方"
                                 "antigravity" -> "Google 官方"
                                 "pi" -> "Pi / 多服务商"
+                                "kimi" -> "Kimi 官方"
+                                "minimax" -> "MiniMax 官方"
                                 else -> "Agent 自带配置"
                             }
                         },
@@ -1262,6 +1264,8 @@ internal fun EngineKind.defaultProviderLabel(): String = when (baseEngineId) {
     "codex" -> "OpenAI 官方"
     "claude" -> "Anthropic 官方"
     "antigravity" -> "Google 官方"
+    "kimi" -> "Kimi 官方"
+    "minimax" -> "MiniMax 官方"
     else -> "Agent 自带配置"
 }
 

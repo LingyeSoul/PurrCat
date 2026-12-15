@@ -243,6 +243,8 @@ private fun displayAgentName(agentId: String): String = when (agentId.lowercase(
     "codex" -> "Codex"
     "claude" -> "Claude Code"
     "antigravity" -> "Antigravity"
+    "kimi" -> "Kimi Code"
+    "minimax" -> "MiniMax Code"
     "gateway" -> "本地网关"
     else -> agentId.ifBlank { "未知引擎" }
 }
@@ -1068,13 +1070,17 @@ private fun LazyListScope.usageOverview(
     }
     if (agentQuotas != null || codexLimits.isNotEmpty() || claudeLimits.isNotEmpty()) {
         item {
-            SectionLabel("三 Agent 实时额度与窗口消耗")
+            SectionLabel("各 Agent 实时额度与窗口消耗")
             CrispCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val kimiAccent = agentAccent(EngineKind("kimi", "Kimi Code"))
+                    val minimaxAccent = agentAccent(EngineKind("minimax", "MiniMax Code"))
                     listOf(
                         Triple("antigravity", "Antigravity", G.accent),
                         Triple("claude", "Claude Code", G.claude),
                         Triple("codex", "Codex", G.codex),
+                        Triple("kimi", "Kimi Code", kimiAccent),
+                        Triple("minimax", "MiniMax Code", minimaxAccent),
                     ).forEachIndexed { idx, (agId, agLabel, agColor) ->
                         if (idx > 0) Hairline()
                         val q = agentQuotas?.optJSONObject(agId)
@@ -1086,6 +1092,7 @@ private fun LazyListScope.usageOverview(
                         val weekReq = q?.optInt("weeklyRequests", 0) ?: 0
                         val qEmail = q?.let { obj -> if (obj.isNull("email")) null else obj.optString("email").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) && !it.equals("undefined", true) } }
                         val qTier = accountTierLabel(q?.let { obj -> if (obj.isNull("tier")) null else obj.optString("tier") })
+                        val qPlanExpiry = if (q != null && (q.has("planExpiresAtMs") || q.has("planExpiresAt"))) quotaExpiryLabel(q) else null
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
@@ -1110,6 +1117,9 @@ private fun LazyListScope.usageOverview(
                                     style = SolTextRole.CodeCaption.style(),
                                     color = G.inkMuted,
                                 )
+                            }
+                            if (qPlanExpiry != null) {
+                                Text("套餐过期时间：$qPlanExpiry", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                             }
                             val quotaWindows = com.galiais.agent.engine.parseAntigravityUsageWindows(q)
                             val liveAgentLimits = when (agId) {
@@ -1169,6 +1179,8 @@ private fun LazyListScope.usageOverview(
                                     height = 5.dp,
                                     shape = CircleShape,
                                 )
+                            } else if ((agId == "kimi" || agId == "minimax") && q?.has("loggedIn") == true && !q.optBoolean("loggedIn")) {
+                                Text("未登录或未检测到登录凭据", style = SolTheme.typography.labelSmall, color = G.inkMuted)
                             }
                             val g1Obj = if (agId == "antigravity") q?.optJSONObject("g1Credits") else null
                             if (g1Obj != null) {

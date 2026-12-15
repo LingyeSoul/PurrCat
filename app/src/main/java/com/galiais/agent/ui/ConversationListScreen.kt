@@ -1539,6 +1539,9 @@ private fun NewConversationSheet(
     val officialLabel = when (engine.id) {
         "codex" -> "OpenAI 官方"
         "claude" -> "Anthropic 官方"
+        "antigravity" -> "Google 官方"
+        "kimi" -> "Kimi 官方"
+        "minimax" -> "MiniMax 官方"
         else -> "Agent 自带配置"
     }
     val external = LocalExternalTrees.current.externalDisplayPath(cwd.trim())

@@ -113,7 +113,7 @@ fun AgentsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("本地运行环境未就绪", style = SolTheme.typography.titleSmall, color = G.ink)
-                        Text("启动后可安装并运行 Codex、Claude Code、Antigravity、OpenCode、Pi 与 OMP。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        Text("启动后可安装并运行 Codex、Claude Code、Antigravity、OpenCode、Pi、OMP、Kimi Code 与 MiniMax Code。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     }
                     PrimaryPillButton("启动", onClick = app.runtime::start, enabled = runtime.bound && !runtime.busy)
                 }
@@ -181,6 +181,8 @@ fun AgentsScreen(
                             "claude" -> "Anthropic 官方"
                             "antigravity" -> "Google 官方"
                             "pi" -> "Pi / 多服务商"
+                            "kimi" -> "Kimi 官方"
+                            "minimax" -> "MiniMax 官方"
                             else -> "Agent 自带配置"
                         })
                         if (!modelName.isNullOrBlank()) append(" · $modelName")

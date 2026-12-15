@@ -90,6 +90,8 @@ fun AgentAppIcon(
         "gemini" -> Spec(R.drawable.agent_gemini, Color(0xFF1E1E2E), 0f)
         "opencode", "opencode2" -> Spec(R.drawable.ic_agent_opencode, Color(0xFF131010), 0f)
         "omp" -> Spec(R.drawable.ic_agent_omp, Color(0xFF0F0A14), 0f)
+        "kimi" -> Spec(R.drawable.agent_kimi, Color.White, 0f)
+        "minimax" -> Spec(R.drawable.agent_minimax, Color.White, 0f)
         "qwen" -> Spec(R.drawable.agent_qwen, if (dark) Color(0xFF151B36) else Color(0xFFF2F5FF), 0.17f)
         "goose" -> Spec(R.drawable.ic_agent_goose, Color(0xFF111827), 0.17f)
         "aider" -> Spec(R.drawable.agent_aider, Color(0xFF052E1E), 0f)

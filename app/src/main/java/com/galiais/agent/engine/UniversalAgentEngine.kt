@@ -631,6 +631,8 @@ class AgentHubController(val repo: ConversationRepository) {
             subscriptionType = res.cleanStr("subscriptionType"),
             orgName = res.cleanStr("orgName"),
             raw = res.cleanStr("raw").orEmpty(),
+            tokenExpiresAt = res.optLong("tokenExpiresAt", 0L).takeIf { it > 0L },
+            tokenExpired = res.optBoolean("tokenExpired", false),
         )
     }
 
@@ -2945,12 +2947,21 @@ class AgentHubController(val repo: ConversationRepository) {
         val st = repo.state(key)
         val u = st?.tokenUsage
         val isAgy = key.engine.isAntigravityFamily
-        val auth = if (isAgy) {
+        val isSubscription = key.engine.isKimiFamily || key.engine.isMiniMaxFamily
+        val auth = if (isAgy || isSubscription) {
             runCatching { runtime.hubRequest("agents/authStatus", jsonOf("agentId" to key.engine.id), timeoutMs = 10_000) }.getOrNull()
         } else null
-        val liveQuota = if (isAgy) {
-            runCatching { runtime.hubRequest("agy/usage", jsonOf("force" to true), timeoutMs = 25_000).optJSONObject("quota") }.getOrNull()
-        } else null
+        val liveQuota = when {
+            isAgy -> runCatching { runtime.hubRequest("agy/usage", jsonOf("force" to true), timeoutMs = 25_000).optJSONObject("quota") }.getOrNull()
+            isSubscription -> runCatching {
+                runtime.hubRequest(
+                    "accounts/quotaRefresh",
+                    jsonOf("agentId" to key.engine.id, "fast" to false, "force" to true),
+                    timeoutMs = 25_000,
+                ).optJSONObject("quotas")?.optJSONObject(key.engine.id)
+            }.getOrNull()
+            else -> null
+        }
         val windows = parseAntigravityUsageWindows(liveQuota)
         val g1 = liveQuota?.optJSONObject("g1Credits")
         val promptCredits = g1?.takeIf { it.has("availablePromptCredits") && !it.isNull("availablePromptCredits") }
@@ -2960,10 +2971,16 @@ class AgentHubController(val repo: ConversationRepository) {
         val flexCredits = g1?.takeIf { it.has("availableFlexCredits") && !it.isNull("availableFlexCredits") }
             ?.optDouble("availableFlexCredits", Double.NaN)?.takeIf { !it.isNaN() }
         val topUpStatus = g1?.cleanStr("topUpStatus")
+        val planExpiresAt = if (isSubscription) liveQuota?.cleanStr("planExpiresAt") else null
+        val creditsSummary = if (isSubscription) liveQuota?.cleanStr("creditsSummary") else null
+        val planLabel = liveQuota?.cleanStr("tier")
+            ?: auth?.cleanStr("subscriptionType")
+            ?: auth?.cleanStr("authMethod")?.takeIf { it != "none" }
+        val accountLabel = liveQuota?.cleanStr("email") ?: auth?.cleanStr("email")
         return EngineUsageReport(
             engine = key.engine,
-            planLabel = liveQuota?.cleanStr("tier") ?: auth?.cleanStr("subscriptionType") ?: auth?.cleanStr("authMethod")?.takeIf { it != "none" },
-            accountLabel = auth?.cleanStr("email"),
+            planLabel = planLabel,
+            accountLabel = accountLabel,
             rateLimitsAvailable = windows.isNotEmpty(),
             windows = windows,
             sessionTokens = u?.sessionTotalTokens ?: u?.totalTokens,
@@ -2972,6 +2989,10 @@ class AgentHubController(val repo: ConversationRepository) {
                     "以上为 Antigravity CLI 实时返回的各模型组 5 小时 / 7 天滚动限额窗口。"
                 isAgy ->
                     "仅显示本地用量。未获取到云端配额，请检查账号和服务商设置。"
+                isSubscription && windows.isNotEmpty() ->
+                    "以上为 ${key.engine.label} 官方实时返回的套餐限额窗口与重置时间。"
+                isSubscription ->
+                    "仅显示本地用量。未获取到官方套餐额度，请确认登录状态或套餐。"
                 else ->
                     "当前展示该外部 Agent 会话的本地累计 Token 统计。"
             },
@@ -2982,6 +3003,8 @@ class AgentHubController(val repo: ConversationRepository) {
             g1FlowCredits = flowCredits,
             g1FlexCredits = flexCredits,
             g1TopUpStatus = topUpStatus,
+            creditsSummary = creditsSummary,
+            planExpiresAt = planExpiresAt,
         )
     }
 

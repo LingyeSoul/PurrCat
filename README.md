@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <strong>在 Android 上用 Codex、Claude Code、Antigravity、OpenCode、Pi 和 OMP 写代码</strong><br>
+  <strong>在 Android 上用 Codex、Claude Code、Antigravity、OpenCode、Pi、OMP、Kimi Code 和 MiniMax Code 写代码</strong><br>
   本地 Ubuntu 24.04 &nbsp;·&nbsp; Android 9 及以上 &nbsp;·&nbsp; ARM64 &nbsp;·&nbsp; 支持免 Root
 </p>
 

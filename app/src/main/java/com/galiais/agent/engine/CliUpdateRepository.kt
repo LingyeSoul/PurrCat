@@ -271,7 +271,8 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         catch (_: Exception) { null }
         if (repo.agentBusy(id) || states.value[kind.baseEngineId]?.installing == true) return null
         val message = when {
-            kind.isPiFamily || kind.isAntigravityFamily || kind.isOmpFamily || kind.isOpenCodeFamily -> {
+            kind.isPiFamily || kind.isAntigravityFamily || kind.isOmpFamily || kind.isOpenCodeFamily ||
+                kind.isKimiFamily || kind.isMiniMaxFamily -> {
                 val response = runtime.hubRequest("agentConfig/reload", jsonOf("agentId" to id))
                 if (response.optBoolean("busy")) return null
                 check(response.optBoolean("ok")) { "无法确认进程已释放" }

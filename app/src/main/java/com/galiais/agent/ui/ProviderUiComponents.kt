@@ -47,6 +47,19 @@ internal fun matchesProviderQuery(provider: CustomProvider, rawQuery: String): B
         provider.models.any { it.lowercase().contains(q) }
 }
 
+internal fun formatQuotaTimestamp(raw: String?): String? {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty() || clean.equals("null", true) || clean.startsWith("1970-01-01")) return null
+    return clean.replace('T', ' ').substringBefore('.').removeSuffix("Z").take(16).takeIf { it.isNotBlank() }
+}
+
+internal fun quotaExpiryLabel(quota: org.json.JSONObject?): String? {
+    if (quota == null) return null
+    val ms = if (quota.has("planExpiresAtMs") && !quota.isNull("planExpiresAtMs")) quota.optLong("planExpiresAtMs", 0L) else 0L
+    if (ms > 0L) return UiTimeFormat.formatMonthDayTime(ms)
+    return formatQuotaTimestamp(quota.cleanStr("planExpiresAt") ?: quota.cleanStr("expiresAt"))
+}
+
 private val KNOWN_MODEL_FAMILIES = listOf("claude", "gpt", "o3", "o4", "gemini", "deepseek", "qwen", "glm", "kimi", "llama", "mistral")
 
 /** 根据远端实际返回的模型列表动态提取高频模型系列筛选标签，避免出现点击后无结果的空标签。 */
@@ -381,6 +394,7 @@ internal fun AgentMultiAccountPoolCard(
     app: com.galiais.agent.GaliaisApplication,
     agentId: String,
     refreshTrigger: Int = 0,
+    supportsAccountPool: Boolean = true,
     onAccountChanged: () -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
@@ -496,7 +510,7 @@ internal fun AgentMultiAccountPoolCard(
                     )
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "多账号池与额度",
+                            if (supportsAccountPool) "多账号池与额度" else "当前账号与额度",
                             style = SolTheme.typography.titleSmall,
                             color = G.ink,
                             fontWeight = FontWeight.SemiBold,
@@ -509,7 +523,7 @@ internal fun AgentMultiAccountPoolCard(
                             }
                             TagPill(liveTierLabel, fg = tierFg, bg = tierBg)
                         }
-                        if (accountList.isNotEmpty()) {
+                        if (supportsAccountPool && accountList.isNotEmpty()) {
                             TagPill("${accountList.size} 个", fg = G.inkMuted, bg = G.surfaceSubtle)
                         }
                     }
@@ -527,8 +541,17 @@ internal fun AgentMultiAccountPoolCard(
                         if (hash != null) append(" · $hash")
                     }
                     Text(liveSummary, style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val liveTokenExpiry = liveObj?.optLong("tokenExpiresAt", 0L)?.takeIf { it > 0L }
+                    if (liveExists && liveTokenExpiry != null) {
+                        Text(
+                            "凭据过期时间：" + UiTimeFormat.formatMonthDayTime(liveTokenExpiry) +
+                                if (liveObj.optBoolean("tokenExpired")) "（已过期）" else "",
+                            style = SolTheme.typography.labelSmall,
+                            color = if (liveObj.optBoolean("tokenExpired")) G.warning else G.inkMuted,
+                        )
+                    }
                 }
-                if (switchableCount > 0) {
+                if (supportsAccountPool && switchableCount > 0) {
                     CompactActionButton(
                         text = "下一号",
                         enabled = !busy,
@@ -575,7 +598,7 @@ internal fun AgentMultiAccountPoolCard(
                 )
             }
 
-            if (pendingSwitch != null) {
+            if (supportsAccountPool && pendingSwitch != null) {
                 val expectedMail = pendingSwitch.cleanStr("expectedEmail")
                 val pendingAlias = pendingSwitch.cleanStr("alias")
                 val remainSec = pendingSwitch.optInt("remainingSec", 0)
@@ -619,7 +642,7 @@ internal fun AgentMultiAccountPoolCard(
                 }
             }
 
-            if (accountList.isNotEmpty()) {
+            if (supportsAccountPool && accountList.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     accountList.forEach { acc ->
                         val key = acc.cleanStr("key") ?: return@forEach
@@ -735,28 +758,30 @@ internal fun AgentMultiAccountPoolCard(
                 }
             }
 
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                TagPill("保存当前凭据", fg = accent, bg = tint, onClick = { showSaveSheet = true })
-                CompactActionButton(text = "新增隔离账号", enabled = !busy, onClick = { showAddSheet = true })
-                CompactActionButton(text = "备份与导入", enabled = !busy, onClick = { showBackupSheet = true })
-                if (!liveExists && hasLastBackup && pendingSwitch == null) {
-                    CompactActionButton(
-                        text = "恢复上次备份",
-                        tonal = true,
-                        enabled = !busy,
-                        onClick = {
-                            busy = true
-                            scope.launch {
-                                runCatching { app.conversations.hub.restoreLastAccountBackup(agentId) }
-                                    .onSuccess {
-                                        app.conversations.notify("已恢复上次备份的账号凭据")
-                                        refreshAfterMutation(forceQuota = true)
-                                    }
-                                    .onFailure { app.conversations.notify("恢复失败：${it.message}") }
-                                busy = false
-                            }
-                        },
-                    )
+            if (supportsAccountPool) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TagPill("保存当前凭据", fg = accent, bg = tint, onClick = { showSaveSheet = true })
+                    CompactActionButton(text = "新增隔离账号", enabled = !busy, onClick = { showAddSheet = true })
+                    CompactActionButton(text = "备份与导入", enabled = !busy, onClick = { showBackupSheet = true })
+                    if (!liveExists && hasLastBackup && pendingSwitch == null) {
+                        CompactActionButton(
+                            text = "恢复上次备份",
+                            tonal = true,
+                            enabled = !busy,
+                            onClick = {
+                                busy = true
+                                scope.launch {
+                                    runCatching { app.conversations.hub.restoreLastAccountBackup(agentId) }
+                                        .onSuccess {
+                                            app.conversations.notify("已恢复上次备份的账号凭据")
+                                            refreshAfterMutation(forceQuota = true)
+                                        }
+                                        .onFailure { app.conversations.notify("恢复失败：${it.message}") }
+                                    busy = false
+                                }
+                            },
+                        )
+                    }
                 }
             }
 
@@ -769,6 +794,10 @@ internal fun AgentMultiAccountPoolCard(
                 val quotaWindows = parseAntigravityUsageWindows(q)
                 val qEmail = q.cleanStr("email")
                 val qTier = accountTierLabel(q.cleanStr("tier") ?: activeSlot?.cleanStr("tier"))
+                val qPlanExpiry = if (q.has("planExpiresAtMs") || q.has("planExpiresAt")) quotaExpiryLabel(q) else null
+                if (qPlanExpiry != null) {
+                    Text("套餐过期时间：$qPlanExpiry", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                }
                 if (quotaWindows.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (qEmail != null || qTier.isNotEmpty()) {
@@ -807,6 +836,8 @@ internal fun AgentMultiAccountPoolCard(
                 val fiveReq = q.optInt("fiveHourRequests", 0)
                 val weekTok = q.optLong("weeklyTokens", 0L)
                 val weekReq = q.optInt("weeklyRequests", 0)
+                val fiveReset = formatQuotaTimestamp(q.cleanStr("fiveHourResetAt"))
+                val weekReset = formatQuotaTimestamp(q.cleanStr("weeklyResetAt"))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Surface(Modifier.weight(1f), shape = D.shape(8.dp), color = G.surfaceSubtle) {
                         Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -817,7 +848,11 @@ internal fun AgentMultiAccountPoolCard(
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (fivePct >= 85) G.danger else G.ink,
                             )
-                            Text("累计 ${formatCompactTokens(fiveTok)} tok", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                            Text(
+                                if (fiveReset != null) "重置 $fiveReset" else "累计 ${formatCompactTokens(fiveTok)} tok",
+                                style = SolTheme.typography.labelSmall,
+                                color = G.inkMuted,
+                            )
                         }
                     }
                     Surface(Modifier.weight(1f), shape = D.shape(8.dp), color = G.surfaceSubtle) {
@@ -829,7 +864,11 @@ internal fun AgentMultiAccountPoolCard(
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (weekPct >= 85) G.danger else G.ink,
                             )
-                            Text("累计 ${formatCompactTokens(weekTok)} tok", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                            Text(
+                                if (weekReset != null) "重置 $weekReset" else "累计 ${formatCompactTokens(weekTok)} tok",
+                                style = SolTheme.typography.labelSmall,
+                                color = G.inkMuted,
+                            )
                         }
                     }
                 }

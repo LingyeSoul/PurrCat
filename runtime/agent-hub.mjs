@@ -157,7 +157,7 @@ const computerUseHub = createComputerUseHub({
   onApproveHighRisk: req => askClient("computerUse/approveHighRisk", req),
 });
 const SESSIONS_ROOT = path.join(HOME, ".galiais", "agent-sessions");
-const DOWNLOADABLE_AGENT_IDS = new Set(["opencode2", "pi", "omp"]);
+const DOWNLOADABLE_AGENT_IDS = new Set(["opencode2", "pi", "omp", "kimi", "minimax"]);
 const NPM_PREFIX = path.join(HOME, ".galiais", "npm-global");
 const NPM_CACHE = path.join(HOME, ".galiais", "npm-cache");
 const EXTRA_BINS = [
@@ -1063,6 +1063,20 @@ const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B
 function stripAnsi(text) { return String(text || "").replace(ANSI_RE, "").replace(/\r/g, ""); }
 
 async function resolveAuthCommand(agentId, manifest, mode = "oauth") {
+  if (agentId === "kimi") {
+    const bin = await resolveBinary(manifest);
+    if (!bin) throw new Error("Kimi Code 未安装，请先在应用内下载安装");
+    const quoted = "'" + bin.replace(/'/g, "'\\''") + "'";
+    const region = mode === "global" ? "global" : mode === "cn" || mode === "mainland-cn" ? "mainland-cn" : "";
+    return region ? `${quoted} login --region ${region}` : `${quoted} login`;
+  }
+  if (agentId === "minimax") {
+    const bin = await resolveBinary(manifest);
+    if (!bin) throw new Error("MiniMax Code 未安装，请先在应用内下载安装");
+    const quoted = "'" + bin.replace(/'/g, "'\\''") + "'";
+    const region = mode === "global" ? "global" : mode === "cn" ? "cn" : "";
+    return region ? `${quoted} login --region ${region}` : `${quoted} login`;
+  }
   if (agentId === "claude") {
     const inst = await resolveCliInstallation("claude");
     if (!inst.binary) throw new Error("Claude Code 未安装，请先在应用内下载安装");
@@ -1116,6 +1130,7 @@ async function startAuth(manifest, mode = "oauth") {
 
   const urlRe = /https:\/\/[^\s"'<>)\]]+/g;
   const codeRe = /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/;
+  const codePromptRe = /(?:enter\s+code|code)\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9-]{3,31})/i;
   const inputPromptRe = /(paste\s+the\s+authorization\s+code|enter\s+(?:the\s+)?(?:code|token)|authorization\s+code|callback\s+url|press\s+enter|y\/n)/i;
 
   let lineBuf = "";
@@ -1130,9 +1145,9 @@ async function startAuth(manifest, mode = "oauth") {
     }
     const urls = clean.match(urlRe) || [];
     if (urls.length) url = urls[0].replace(/[.,;]+$/, "");
-    const codeMatch = codeRe.exec(clean);
+    const codeMatch = codePromptRe.exec(clean) || codeRe.exec(clean);
     const deviceCode = codeMatch ? codeMatch[1] : null;
-    const needsInput = inputPromptRe.test(clean);
+    const needsInput = !deviceCode && inputPromptRe.test(clean);
     notify("agents/authEvent", {
       agentId: id,
       line: clean.slice(0, 600),
@@ -1252,6 +1267,847 @@ function openCodeConfigFile() {
   return path.join(configHome, "opencode", "opencode.json");
 }
 
+function kimiCodeHome() {
+  return expandHomePath(configuredEnv("KIMI_CODE_HOME")) || path.join(HOME, ".kimi-code");
+}
+
+function minimaxDataDirectories() {
+  const configured = expandHomePath(configuredEnv("MINIMAX_DATA_DIR")) || expandHomePath(configuredEnv("MAVIS_DATA_DIR"));
+  if (configured) return [configured];
+  return [path.join(HOME, ".minimax"), path.join(HOME, ".mavis")];
+}
+
+const KIMI_REGION_PROFILES = Object.freeze({
+  "mainland-cn": {
+    oauthHost: "https://auth.kimi.com",
+    baseUrl: "https://api.kimi.com/coding/v1",
+  },
+  global: {
+    oauthHost: "https://auth.kimi.ai",
+    baseUrl: "https://api.kimi.ai/coding/v1",
+  },
+});
+const MINIMAX_BUILD_ENVS = new Set(["dev", "test", "staging", "prod"]);
+const MINIMAX_REGIONS = new Set(["cn", "en"]);
+const MINIMAX_ACCOUNT_HOSTS = Object.freeze({
+  cn: {dev: "https://agent.minimaxi.com", test: "https://agent.minimaxi.com", staging: "https://agent.minimaxi.com", prod: "https://agent.minimaxi.com"},
+  en: {dev: "https://agent.minimax.io", test: "https://agent.minimax.io", staging: "https://agent.minimax.io", prod: "https://agent.minimax.io"},
+});
+const MINIMAX_QUOTA_HOSTS = Object.freeze({
+  cn: {dev: "https://www.minimaxi.com", test: "https://www.minimaxi.com", staging: "https://www.minimaxi.com", prod: "https://www.minimaxi.com"},
+  en: {dev: "https://platform.minimax.io", test: "https://platform.minimax.io", staging: "https://platform.minimax.io", prod: "https://platform.minimax.io"},
+});
+const SUBSCRIPTION_QUOTA_TTL_MS = 60_000;
+const subscriptionQuotaCache = new Map();
+
+function cleanOptionalText(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : "";
+}
+
+function parseTimestampMs(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (value <= 0) return null;
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+  }
+  const text = String(value).trim();
+  if (!text) return null;
+  const numeric = Number(text);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric < 1e12 ? Math.round(numeric * 1000) : Math.round(numeric);
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function scalarNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return null;
+}
+
+function sha256Text(value) {
+  return createHash("sha256").update(String(value ?? "")).digest("hex");
+}
+
+function md5Text(value) {
+  return createHash("md5").update(String(value ?? "")).digest("hex");
+}
+
+function resetTimeValue(value) {
+  if (typeof value === "string" && value.trim()) {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const ms = parseTimestampMs(trimmed);
+      return ms ? new Date(ms).toISOString() : null;
+    }
+    if (trimmed.startsWith("1970-01-01")) return null;
+    return trimmed;
+  }
+  const ms = parseTimestampMs(value);
+  return ms ? new Date(ms).toISOString() : null;
+}
+
+async function readJsonObjectFile(file) {
+  let raw;
+  try { raw = await fs.readFile(file, "utf8"); } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  }
+  if (!raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readDirectorySafe(dir) {
+  try {
+    return await fs.readdir(dir, {withFileTypes: true});
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+    throw error;
+  }
+}
+
+function extractTomlSections(text, headerPattern) {
+  const sections = [];
+  let current = null;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      current = {header: header[1].trim(), lines: []};
+      sections.push(current);
+      continue;
+    }
+    if (current) current.lines.push(line);
+  }
+  return sections.filter(section => headerPattern.test(section.header)).map(section => section.lines.join("\n"));
+}
+
+function tomlStringField(block, names) {
+  for (const name of names) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = new RegExp(`(?:^|[{,\\s])"?${escaped}"?\\s*=\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'([^']*)')`, "m").exec(block);
+    if (!match) continue;
+    if (match[1] !== undefined) {
+      try { return JSON.parse(`"${match[1]}"`); } catch { return match[1]; }
+    }
+    return match[2] || "";
+  }
+  return "";
+}
+
+async function readKimiConfigAuth(home) {
+  const raw = await fs.readFile(path.join(home, "config.toml"), "utf8").catch(() => "");
+  if (!raw) return {baseUrl: "", oauthKey: "", oauthHost: ""};
+  const providerPattern = /^providers\s*\.\s*(?:"managed:kimi-code"|'managed:kimi-code'|managed:kimi-code)$/;
+  const oauthPattern = /^providers\s*\.\s*(?:"managed:kimi-code"|'managed:kimi-code'|managed:kimi-code)\s*\.\s*oauth$/;
+  const providerBlock = extractTomlSections(raw, providerPattern).join("\n");
+  const oauthBlock = [providerBlock, ...extractTomlSections(raw, oauthPattern)].join("\n");
+  return {
+    baseUrl: tomlStringField(providerBlock, ["base_url", "baseUrl"]).replace(/\/+$/, ""),
+    oauthKey: tomlStringField(oauthBlock, ["key"]),
+    oauthHost: tomlStringField(oauthBlock, ["oauth_host", "oauthHost"]).replace(/\/+$/, ""),
+  };
+}
+
+function kimiOAuthStorageName(oauthHost, baseUrl) {
+  const host = (oauthHost || KIMI_REGION_PROFILES["mainland-cn"].oauthHost).trim().replace(/\/+$/, "");
+  const base = (baseUrl || KIMI_REGION_PROFILES["mainland-cn"].baseUrl).trim().replace(/\/+$/, "");
+  if (host === KIMI_REGION_PROFILES["mainland-cn"].oauthHost && base === KIMI_REGION_PROFILES["mainland-cn"].baseUrl) return "kimi-code";
+  const digest = sha256Text(JSON.stringify({oauthHost: host, baseUrl: base})).slice(0, 16);
+  return `kimi-code-env-${digest}`;
+}
+
+async function resolveKimiAuthInfo() {
+  const home = kimiCodeHome();
+  const envBaseUrl = configuredEnv("KIMI_CODE_BASE_URL").replace(/\/+$/, "");
+  const envOAuthHost = (configuredEnv("KIMI_CODE_OAUTH_HOST") || configuredEnv("KIMI_OAUTH_HOST")).replace(/\/+$/, "");
+  const config = await readKimiConfigAuth(home);
+  const marker = (await fs.readFile(path.join(home, "region"), "utf8").catch(() => "")).trim();
+  const markerRegion = marker === "global" || marker === "mainland-cn" ? marker : "";
+  const hasEnvOverride = Boolean(envBaseUrl || envOAuthHost);
+  let region = markerRegion || "mainland-cn";
+  if (envOAuthHost) region = /auth\.kimi\.ai/i.test(envOAuthHost) ? "global" : "mainland-cn";
+  else if (config.oauthHost) region = /auth\.kimi\.ai/i.test(config.oauthHost) ? "global" : "mainland-cn";
+  else if (config.oauthKey === "oauth/kimi-code") region = "mainland-cn";
+  const profile = KIMI_REGION_PROFILES[region] || KIMI_REGION_PROFILES["mainland-cn"];
+  let baseUrl = envBaseUrl || config.baseUrl || profile.baseUrl;
+  let oauthHost = envOAuthHost || (hasEnvOverride ? KIMI_REGION_PROFILES["mainland-cn"].oauthHost : (config.oauthHost || profile.oauthHost));
+  if (hasEnvOverride && !envOAuthHost) oauthHost = KIMI_REGION_PROFILES["mainland-cn"].oauthHost;
+  const defaultName = `${kimiOAuthStorageName(oauthHost, baseUrl)}.json`;
+  const expectedName = hasEnvOverride ? defaultName : (config.oauthKey ? `${config.oauthKey.replace(/^oauth\//, "")}.json` : defaultName);
+  const globalName = `${kimiOAuthStorageName(KIMI_REGION_PROFILES.global.oauthHost, KIMI_REGION_PROFILES.global.baseUrl)}.json`;
+  const cnName = "kimi-code.json";
+  const credDir = path.join(home, "credentials");
+  const names = (await readDirectorySafe(credDir)).filter(entry => entry.isFile() && /^kimi-code(?:-[^/]*)?\.json$/.test(entry.name)).map(entry => entry.name).sort();
+  const loaded = [];
+  for (const name of names) {
+    const file = path.join(credDir, name);
+    let raw = "";
+    try { raw = await fs.readFile(file, "utf8"); } catch { continue; }
+    let data = null;
+    try { data = JSON.parse(raw); } catch {}
+    if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+    loaded.push({name, file, raw, data});
+  }
+  const order = [];
+  if (!hasEnvOverride && config.oauthKey) order.push(expectedName);
+  order.push(expectedName, defaultName, cnName, globalName);
+  for (const item of loaded) order.push(item.name);
+  let chosen = null;
+  let chosenBaseUrl = baseUrl;
+  let chosenOAuthHost = oauthHost;
+  let chosenRegion = region;
+  for (const name of order) {
+    const item = loaded.find(entry => entry.name === name);
+    if (!item) continue;
+    const accessToken = cleanOptionalText(item.data.access_token ?? item.data.accessToken);
+    const refreshToken = cleanOptionalText(item.data.refresh_token ?? item.data.refreshToken);
+    if (!accessToken && !refreshToken) continue;
+    chosen = item;
+    if (name === globalName && !config.baseUrl && !hasEnvOverride && chosenRegion !== "global") {
+      chosenRegion = "global";
+      chosenBaseUrl = KIMI_REGION_PROFILES.global.baseUrl;
+      chosenOAuthHost = KIMI_REGION_PROFILES.global.oauthHost;
+    }
+    break;
+  }
+  if (!chosen) {
+    return {
+      agentId: "kimi",
+      loggedIn: false,
+      authMethod: "none",
+      email: "",
+      subscriptionType: null,
+      raw: "",
+      tokenExpiresAt: null,
+      tokenExpired: false,
+      accessToken: "",
+      refreshToken: "",
+      baseUrl,
+      oauthHost,
+      region,
+      credHash: "",
+    };
+  }
+  const accessToken = cleanOptionalText(chosen.data.access_token ?? chosen.data.accessToken);
+  const refreshToken = cleanOptionalText(chosen.data.refresh_token ?? chosen.data.refreshToken);
+  const tokenExpiresAt = parseTimestampMs(chosen.data.expires_at ?? chosen.data.expiresAt ?? chosen.data.expiry);
+  const candidateEmail = [chosen.data.email, chosen.data.account?.email, chosen.data.user?.email].find(value => typeof value === "string" && value.includes("@"));
+  const info = {
+    agentId: "kimi",
+    loggedIn: true,
+    authMethod: "kimi-code-oauth",
+    email: candidateEmail ? candidateEmail.trim() : "",
+    subscriptionType: "Kimi Code",
+    raw: `credentials/${chosen.name}`,
+    tokenExpiresAt,
+    tokenExpired: Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now()),
+    accessToken,
+    refreshToken,
+    baseUrl: chosenBaseUrl,
+    oauthHost: chosenOAuthHost,
+    region: chosenRegion,
+    credHash: sha256Text(chosen.raw.trim()),
+  };
+  return info;
+}
+
+function minimaxRegionLabel(region) {
+  return region === "en" ? "MiniMax 国际" : region === "cn" ? "MiniMax 中国" : "MiniMax 套餐";
+}
+
+async function resolveMiniMaxAuthInfo() {
+  const candidates = [];
+  const directories = minimaxDataDirectories();
+  for (let directoryIndex = 0; directoryIndex < directories.length; directoryIndex += 1) {
+    const dataDir = directories[directoryIndex];
+    const preferences = await readJsonObjectFile(path.join(dataDir, "preferences", "mcode-region.json"));
+    const preferredRegions = preferences?.version === 1 && preferences.regions && typeof preferences.regions === "object" && !Array.isArray(preferences.regions)
+      ? preferences.regions
+      : {};
+    const authRoot = path.join(dataDir, "auth");
+    for (const build of await readDirectorySafe(authRoot)) {
+      if (!build.isDirectory()) continue;
+      const buildDir = path.join(authRoot, build.name);
+      for (const regionEntry of await readDirectorySafe(buildDir)) {
+        if (!regionEntry.isDirectory()) continue;
+        const regionDir = path.join(buildDir, regionEntry.name);
+        for (const client of await readDirectorySafe(regionDir)) {
+          if (!client.isDirectory()) continue;
+          const clientDir = path.join(regionDir, client.name);
+          const authFile = path.join(clientDir, "auth.json");
+          const authData = await readJsonObjectFile(authFile);
+          if (!authData) continue;
+          const stateFile = path.join(clientDir, "auth-state.json");
+          const state = await readJsonObjectFile(stateFile);
+          const stateStatus = cleanOptionalText(state?.status).toLowerCase();
+          if (stateStatus && !["authenticated", "refreshing", "scope_upgrade_required"].includes(stateStatus)) continue;
+          const records = authData.records && typeof authData.records === "object" && !Array.isArray(authData.records)
+            ? Object.values(authData.records).filter(record => record && typeof record === "object" && !Array.isArray(record) && (cleanOptionalText(record.accessToken) || cleanOptionalText(record.refreshToken)))
+            : [];
+          if (!records.length) continue;
+          const expectedGeneration = Number.isInteger(state?.generation) ? state.generation : null;
+          const record = (expectedGeneration !== null ? records.find(item => item.generation === expectedGeneration) : null)
+            || records.slice().sort((a, b) => (Number(b.generation) || 0) - (Number(a.generation) || 0) || (parseTimestampMs(b.expiresAtMs) || 0) - (parseTimestampMs(a.expiresAtMs) || 0))[0];
+          if (!record) continue;
+          const region = MINIMAX_REGIONS.has(state?.region)
+            ? state.region
+            : (MINIMAX_REGIONS.has(regionEntry.name) ? regionEntry.name : (MINIMAX_REGIONS.has(preferredRegions[build.name]) ? preferredRegions[build.name] : "cn"));
+          const buildEnv = MINIMAX_BUILD_ENVS.has(state?.buildEnv)
+            ? state.buildEnv
+            : (MINIMAX_BUILD_ENVS.has(build.name) ? build.name : "prod");
+          const accessToken = cleanOptionalText(record.accessToken);
+          const refreshToken = cleanOptionalText(record.refreshToken);
+          const identity = await readJsonObjectFile(path.join(dataDir, "cli-auth", buildEnv, region, "account-identity.json"));
+          const identityMatches = Boolean(
+            identity &&
+            identity.version === 1 &&
+            identity.buildEnv === buildEnv &&
+            identity.region === region &&
+            identity.status === "verified" &&
+            typeof identity.updatedAtMs === "number" &&
+            accessToken &&
+            identity.tokenFingerprint === `sha256:${sha256Text(accessToken.trim())}`
+          );
+          const emailCandidate = identityMatches
+            ? cleanOptionalText(identity.userEmail || identity.email)
+            : (cleanOptionalText(record.userEmail || record.email) || "");
+          const tokenExpiresAt = parseTimestampMs(record.expiresAtMs ?? state?.expiresAtMs);
+          candidates.push({
+            agentId: "minimax",
+            loggedIn: true,
+            authMethod: "minimax-oauth",
+            email: emailCandidate.includes("@") ? emailCandidate : "",
+            subscriptionType: minimaxRegionLabel(region),
+            region,
+            buildEnv,
+            regionLabel: minimaxRegionLabel(region),
+            raw: path.relative(dataDir, authFile).split(path.sep).join("/"),
+            tokenExpiresAt,
+            tokenExpired: Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now()),
+            accessToken,
+            refreshToken,
+            credHash: sha256Text(JSON.stringify([record.accessToken || "", record.refreshToken || "", record.expiresAtMs || 0])),
+            order: directoryIndex,
+            realAuth: 1,
+            preferred: preferredRegions[buildEnv] === region ? 1 : 0,
+            statusRank: stateStatus === "authenticated" ? 3 : stateStatus === "refreshing" ? 2 : 1,
+          });
+        }
+      }
+    }
+    const cliAuthDir = path.join(dataDir, "cli-auth");
+    const legacyProjection = await readJsonObjectFile(path.join(cliAuthDir, "shared-projection.json"))
+      || await readJsonObjectFile(path.join(dataDir, "shared-projection.json"));
+    const legacyRoots = [path.join(dataDir, "local-runtime.auth.json"), path.join(cliAuthDir, "local-runtime.auth.json")];
+    for (const build of await readDirectorySafe(cliAuthDir)) {
+      if (!build.isDirectory()) continue;
+      for (const regionEntry of await readDirectorySafe(path.join(cliAuthDir, build.name))) {
+        if (!regionEntry.isDirectory()) continue;
+        legacyRoots.push(path.join(cliAuthDir, build.name, regionEntry.name, "local-runtime.auth.json"));
+      }
+    }
+    for (const file of legacyRoots) {
+      const data = await readJsonObjectFile(file);
+      const legacyAuth = data?.version === 1 && data.auth && typeof data.auth === "object" && !Array.isArray(data.auth) ? data.auth : null;
+      if (!legacyAuth) continue;
+      const accessToken = cleanOptionalText(legacyAuth.accessToken);
+      const refreshToken = cleanOptionalText(legacyAuth.refreshToken);
+      if (!accessToken && !refreshToken) continue;
+      const siblingScope = await readJsonObjectFile(path.join(path.dirname(file), "cli-auth.scope.json"));
+      const regionRaw = siblingScope?.region ?? legacyProjection?.region ?? data?.region;
+      const region = regionRaw === "en" ? "en" : regionRaw === "cn" ? "cn" : "cn";
+      const buildEnv = MINIMAX_BUILD_ENVS.has(data?.buildEnv) ? data.buildEnv : (MINIMAX_BUILD_ENVS.has(legacyProjection?.buildEnv) ? legacyProjection.buildEnv : "prod");
+      const tokenExpiresAt = parseTimestampMs(legacyAuth.expiresAtMs ?? data?.expiresAtMs);
+      const emailCandidate = cleanOptionalText(legacyAuth.userEmail || legacyAuth.email);
+      candidates.push({
+        agentId: "minimax",
+        loggedIn: true,
+        authMethod: "minimax-oauth",
+        email: emailCandidate.includes("@") ? emailCandidate : "",
+        subscriptionType: minimaxRegionLabel(region),
+        region,
+        buildEnv,
+        regionLabel: minimaxRegionLabel(region),
+        raw: path.relative(dataDir, file).split(path.sep).join("/"),
+        tokenExpiresAt,
+        tokenExpired: Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now()),
+        accessToken,
+        refreshToken,
+        credHash: sha256Text(JSON.stringify([accessToken, refreshToken, tokenExpiresAt || 0])),
+        order: directoryIndex,
+        realAuth: 0,
+        preferred: 0,
+        statusRank: 1,
+      });
+    }
+  }
+  candidates.sort((a, b) => b.realAuth - a.realAuth
+    || a.order - b.order
+    || b.preferred - a.preferred
+    || b.statusRank - a.statusRank
+    || (parseTimestampMs(b.tokenExpiresAt) || 0) - (parseTimestampMs(a.tokenExpiresAt) || 0));
+  const chosen = candidates[0];
+  if (!chosen) {
+    return {
+      agentId: "minimax",
+      loggedIn: false,
+      authMethod: "none",
+      email: "",
+      subscriptionType: null,
+      region: "cn",
+      buildEnv: "prod",
+      regionLabel: "MiniMax 套餐",
+      raw: "",
+      tokenExpiresAt: null,
+      tokenExpired: false,
+      accessToken: "",
+      refreshToken: "",
+      credHash: "",
+    };
+  }
+  return chosen;
+}
+
+async function fetchJsonWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {...options, signal: controller.signal});
+    if (!response.ok) return null;
+    const payload = await response.json().catch(() => null);
+    return payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function assertMinimaxPayload(payload, label) {
+  const statusInfo = payload?.statusInfo;
+  if (statusInfo && typeof statusInfo === "object" && typeof statusInfo.code === "number" && statusInfo.code !== 0) {
+    throw new Error(`MiniMax ${label} failed with status ${statusInfo.code}`);
+  }
+  const baseResp = payload?.base_resp;
+  if (baseResp && typeof baseResp === "object" && typeof baseResp.status_code === "number" && baseResp.status_code !== 0) {
+    throw new Error(`MiniMax ${label} failed with status ${baseResp.status_code}`);
+  }
+}
+
+function buildMinimaxUrl(pathname, {region, buildEnv, nowMs, userId = ""}) {
+  const hosts = (region === "en" ? MINIMAX_ACCOUNT_HOSTS.en : MINIMAX_ACCOUNT_HOSTS.cn);
+  const host = hosts[buildEnv] || hosts.prod;
+  const url = new URL(pathname, host);
+  const language = region === "en" ? "en" : "zh";
+  url.search = new URLSearchParams({
+    device_platform: "mcode",
+    biz_id: "3",
+    app_id: "3001",
+    version_code: "22201",
+    unix: String(nowMs),
+    timezone_offset: String(new Date(nowMs).getTimezoneOffset() * -60),
+    sys_language: language,
+    lang: language,
+    device_id: "0",
+    os_name: process.platform,
+    browser_name: "mcode",
+    user_id: userId ? String(userId).trim() : "0",
+    client: "mcode",
+  }).toString();
+  return url;
+}
+
+function minimaxSignedHeaders({accessToken, url, method, body, nowMs}) {
+  const pathWithQuery = `${url.pathname}${url.search}`;
+  const timestamp = Math.floor(nowMs / 1000);
+  return {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": "MiniMaxCode",
+    Authorization: `Bearer ${accessToken}`,
+    yy: md5Text(`${encodeURIComponent(pathWithQuery)}_${body}${md5Text(String(nowMs))}ooui`),
+    "x-timestamp": String(timestamp),
+    "x-signature": md5Text(`${timestamp}I*7Cf%WZ#S&%1RlZJ&C2${body}`),
+  };
+}
+
+async function requestMinimaxJson(pathname, {region, buildEnv, accessToken, userId = "", method, body = "", label, timeoutMs = 8_000}) {
+  const nowMs = Date.now();
+  const url = buildMinimaxUrl(pathname, {region, buildEnv, nowMs, userId});
+  const headers = minimaxSignedHeaders({accessToken, url, method, body, nowMs});
+  const payload = await fetchJsonWithTimeout(url.toString(), {
+    method,
+    headers,
+    ...(method === "POST" ? {body} : {}),
+  }, timeoutMs);
+  if (!payload) throw new Error(`MiniMax ${label} request failed`);
+  assertMinimaxPayload(payload, label);
+  return payload;
+}
+
+function parseMinimaxMembership(payload) {
+  const data = payload?.data && typeof payload.data === "object" && !Array.isArray(payload.data) ? payload.data : {};
+  const hasRaw = payload?.has_token_plan ?? data.has_token_plan;
+  const hasTokenPlan = typeof hasRaw === "boolean" ? hasRaw : undefined;
+  const opGroupId = cleanOptionalText(payload?.op_group_id ?? data.op_group_id);
+  const tier = cleanOptionalText(payload?.token_plan_tier ?? data.token_plan_tier);
+  const expiresAtMs = parseTimestampMs(payload?.token_plan_expires_at ?? data.token_plan_expires_at);
+  const creditSummary = payload?.op_credit_summary ?? data.op_credit_summary;
+  const creditBalance = creditSummary && typeof creditSummary === "object" && !Array.isArray(creditSummary)
+    ? cleanOptionalText(creditSummary.total_remaining_amount)
+    : cleanOptionalText(payload?.opcredit_balance ?? data?.opcredit_balance);
+  const summary = {};
+  if (tier) summary.tier = tier;
+  if (expiresAtMs) summary.expiresAtMs = expiresAtMs;
+  if (creditBalance) summary.creditBalance = creditBalance;
+  const membership = {};
+  if (hasTokenPlan !== undefined) membership.hasTokenPlan = hasTokenPlan;
+  if (opGroupId) membership.opGroupId = opGroupId;
+  if (Object.keys(summary).length) membership.summary = summary;
+  return membership;
+}
+
+function parseMinimaxWorkspaceLookup(payload) {
+  const data = payload?.data && typeof payload.data === "object" && !Array.isArray(payload.data) ? payload.data : {};
+  const workspaces = Array.isArray(payload?.workspaces) ? payload.workspaces : Array.isArray(data.workspaces) ? data.workspaces : [];
+  for (const entry of workspaces) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (!(entry.workspace_type === 0 || entry.workspace_type === "0")) continue;
+    const rawId = entry.workspace_id;
+    const workspaceId = typeof rawId === "number" && Number.isFinite(rawId) && rawId >= 0
+      ? rawId
+      : (typeof rawId === "string" && rawId.trim() ? rawId.trim() : null);
+    if (workspaceId === null) continue;
+    return {workspaceId, membership: parseMinimaxMembership(entry)};
+  }
+  return null;
+}
+
+function mergeMinimaxMembership(first, second) {
+  const merged = {};
+  const hasTokenPlan = first?.hasTokenPlan === true || second?.hasTokenPlan === true
+    ? true
+    : (first?.hasTokenPlan === false || second?.hasTokenPlan === false ? false : undefined);
+  if (hasTokenPlan !== undefined) merged.hasTokenPlan = hasTokenPlan;
+  const opGroupId = first?.opGroupId || second?.opGroupId;
+  if (opGroupId) merged.opGroupId = opGroupId;
+  const summary = {...(first?.summary || {}), ...(second?.summary || {})};
+  if (summary.tier || summary.expiresAtMs || summary.creditBalance) merged.summary = summary;
+  return merged;
+}
+
+function parseKimiUsagePayload(payload, context) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const usages = payload.usages && typeof payload.usages === "object" && !Array.isArray(payload.usages) ? payload.usages : null;
+  if (!usages) return null;
+  const windows = [];
+  const addEntry = (id, label, window, rawEntry) => {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
+    const ratioRaw = scalarNumber(rawEntry.used_ratio ?? rawEntry.usedRatio);
+    if (ratioRaw === null) return null;
+    const usedRatio = Math.max(0, Math.min(1, ratioRaw));
+    const usedPercentPrecise = Number((usedRatio * 100).toFixed(1));
+    const usedPercent = Math.round(usedPercentPrecise);
+    const resetTime = resetTimeValue(rawEntry.reset_time ?? rawEntry.resetTime);
+    const entry = {
+      id,
+      group: "Kimi Code",
+      window,
+      label,
+      remainingFraction: Number((1 - usedRatio).toFixed(6)),
+      usedPercent,
+      usedPercentPrecise,
+      resetTime,
+    };
+    windows.push(entry);
+    return entry;
+  };
+  const fiveHour = addEntry("kimi-5h", "5 小时额度", "5h", usages.limit_5h ?? usages.limit5h);
+  const weekly = addEntry("kimi-7d", "7 天额度", "weekly", usages.limit_7d ?? usages.limit7d);
+  addEntry("kimi-month", "月度额度", "monthly", usages.limit_month_total ?? usages.limitMonthTotal);
+  if (!fiveHour && !weekly && (usages.limit_month_code ?? usages.limitMonthCode)) {
+    addEntry("kimi-month-code", "代码月度额度", "monthly", usages.limit_month_code ?? usages.limitMonthCode);
+  }
+  if (!windows.length) return null;
+  const wallet = payload.boosterWallet && typeof payload.boosterWallet === "object" && !Array.isArray(payload.boosterWallet) ? payload.boosterWallet : null;
+  let creditsSummary = null;
+  if (wallet) {
+    const balanceCents = scalarNumber(wallet.balanceCents ?? wallet.balance_cents);
+    const totalCents = scalarNumber(wallet.totalCents ?? wallet.total_cents);
+    const currency = cleanOptionalText(wallet.currency) || "USD";
+    if (balanceCents !== null) {
+      const balance = (balanceCents / 100).toFixed(2);
+      creditsSummary = totalCents !== null ? `${balance} / ${(totalCents / 100).toFixed(2)} ${currency}` : `${balance} ${currency}`;
+    }
+  }
+  const tokenExpiresAt = context?.tokenExpiresAt || null;
+  return {
+    source: "kimi-usage",
+    updatedAt: new Date().toISOString(),
+    tier: cleanOptionalText(context?.tier) || "Kimi Code",
+    subscriptionType: cleanOptionalText(context?.tier) || "Kimi Code",
+    email: cleanOptionalText(context?.email) || null,
+    region: context?.region || null,
+    tokenExpiresAt,
+    tokenExpired: Boolean(context?.tokenExpired),
+    expiresAt: tokenExpiresAt ? new Date(tokenExpiresAt).toISOString() : null,
+    expiresAtMs: tokenExpiresAt,
+    fiveHourUsedPercent: fiveHour?.usedPercent ?? null,
+    fiveHourResetAt: fiveHour?.resetTime ?? null,
+    weeklyUsedPercent: weekly?.usedPercent ?? null,
+    weeklyResetAt: weekly?.resetTime ?? null,
+    windows,
+    creditsSummary,
+  };
+}
+
+function parseMinimaxQuotaPayload(payload, context) {
+  const remains = Array.isArray(payload?.model_remains)
+    ? payload.model_remains.filter(entry => entry && typeof entry === "object" && !Array.isArray(entry))
+    : [];
+  const first = remains[0] || null;
+  const membership = context?.membership || {};
+  if (!first && !membership.summary && membership.hasTokenPlan === undefined) return null;
+  const windows = [];
+  const addWindow = (entry, id, label, window, prefix, resetKey) => {
+    if (!entry) return null;
+    const status = scalarNumber(entry[`${prefix}_status`]);
+    if (status === 3) return null;
+    let remainingPercent = scalarNumber(entry[`${prefix}_remaining_percent`]);
+    if (remainingPercent === null) {
+      const totalCount = scalarNumber(entry[`${prefix}_total_count`]);
+      const usageCount = scalarNumber(entry[`${prefix}_usage_count`]);
+      if (totalCount !== null && totalCount > 0 && usageCount !== null) remainingPercent = usageCount / totalCount * 100;
+    }
+    if (remainingPercent === null) return null;
+    const usedPercentPrecise = Number((100 - Math.max(0, Math.min(100, remainingPercent))).toFixed(1));
+    const usedPercent = Math.round(usedPercentPrecise);
+    const resetTime = resetTimeValue(entry[resetKey]);
+    const item = {
+      id,
+      group: "MiniMax Code",
+      window,
+      label,
+      remainingFraction: Number((Math.max(0, Math.min(100, remainingPercent)) / 100).toFixed(6)),
+      usedPercent,
+      usedPercentPrecise,
+      resetTime,
+    };
+    windows.push(item);
+    return item;
+  };
+  const fiveHour = addWindow(first, "minimax-5h", "5 小时额度", "5h", "current_interval", "end_time");
+  const weekly = addWindow(first, "minimax-7d", "7 天额度", "weekly", "current_weekly", "weekly_end_time");
+  const videoEntry = remains.find(entry => /video/iu.test(String(entry.model_name ?? entry.modelName ?? "")) && (scalarNumber(entry.current_interval_total_count) ?? 0) > 0);
+  if (videoEntry) addWindow(videoEntry, "minimax-video-5h", "视频 5 小时额度", "5h", "current_interval", "end_time");
+  const summary = membership.summary || {};
+  const tier = cleanOptionalText(summary.tier) || cleanOptionalText(context?.regionLabel) || "MiniMax 套餐";
+  const planExpiresAtMs = summary.expiresAtMs || null;
+  const creditBalance = cleanOptionalText(summary.creditBalance);
+  const quotaState = membership.hasTokenPlan === false ? "not-subscribed" : (windows.length ? "available" : "unavailable");
+  return {
+    source: "minimax-usage",
+    updatedAt: new Date().toISOString(),
+    tier,
+    subscriptionType: tier,
+    email: cleanOptionalText(context?.email) || null,
+    region: context?.region || null,
+    regionLabel: context?.regionLabel || null,
+    hasTokenPlan: membership.hasTokenPlan === undefined ? null : membership.hasTokenPlan,
+    quotaState,
+    planExpiresAtMs,
+    planExpiresAt: planExpiresAtMs ? new Date(planExpiresAtMs).toISOString() : null,
+    expiresAtMs: planExpiresAtMs || context?.tokenExpiresAt || null,
+    expiresAt: planExpiresAtMs ? new Date(planExpiresAtMs).toISOString() : (context?.tokenExpiresAt ? new Date(context.tokenExpiresAt).toISOString() : null),
+    tokenExpiresAt: context?.tokenExpiresAt || null,
+    tokenExpired: Boolean(context?.tokenExpired),
+    fiveHourUsedPercent: fiveHour?.usedPercent ?? null,
+    fiveHourResetAt: fiveHour?.resetTime ?? null,
+    weeklyUsedPercent: weekly?.usedPercent ?? null,
+    weeklyResetAt: weekly?.resetTime ?? null,
+    windows,
+    creditsSummary: creditBalance || null,
+  };
+}
+
+async function fetchKimiQuota(info) {
+  if (!info?.loggedIn || !info.accessToken) return null;
+  const baseUrl = String(info.baseUrl || KIMI_REGION_PROFILES["mainland-cn"].baseUrl).replace(/\/+$/, "");
+  const payload = await fetchJsonWithTimeout(`${baseUrl}/usages`, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${info.accessToken}`,
+    },
+  }, 10_000);
+  if (!payload) return null;
+  return parseKimiUsagePayload(payload, {
+    tier: "Kimi Code",
+    email: info.email,
+    region: info.region,
+    tokenExpiresAt: info.tokenExpiresAt,
+    tokenExpired: info.tokenExpired,
+  });
+}
+
+async function fetchMiniMaxQuota(info) {
+  if (!info?.loggedIn || !info.accessToken) return null;
+  const region = info.region === "en" ? "en" : "cn";
+  const buildEnv = MINIMAX_BUILD_ENVS.has(info.buildEnv) ? info.buildEnv : "prod";
+  const regionLabel = minimaxRegionLabel(region);
+  let identity;
+  try {
+    identity = await requestMinimaxJson("/v1/api/user/info", {
+      region,
+      buildEnv,
+      accessToken: info.accessToken,
+      method: "GET",
+      label: "account identity",
+    });
+  } catch {
+    identity = null;
+  }
+  const identityData = identity?.data && typeof identity.data === "object" && !Array.isArray(identity.data) ? identity.data : {};
+  const userInfo = identityData.userInfo ?? identityData.user_info ?? identity?.userInfo ?? identity?.user_info ?? {};
+  const realUserId = cleanOptionalText(userInfo.realUserID ?? userInfo.real_user_id);
+  let email = cleanOptionalText(userInfo.userEmail ?? userInfo.email ?? userInfo.userMail ?? userInfo.user_email) || info.email || "";
+  if (!email.includes("@")) email = "";
+  let workspace = null;
+  if (realUserId) {
+    try {
+      const payload = await requestMinimaxJson("/matrix/api/v1/user/get_user_extra_info", {
+        region,
+        buildEnv,
+        accessToken: info.accessToken,
+        userId: realUserId,
+        method: "POST",
+        body: "{}",
+        label: "workspace lookup",
+      });
+      workspace = parseMinimaxWorkspaceLookup(payload);
+    } catch {
+      workspace = null;
+    }
+  }
+  let membership = {};
+  let personalOpGroupId = "";
+  if (workspace) {
+    membership = workspace.membership;
+    personalOpGroupId = cleanOptionalText(membership.opGroupId);
+    try {
+      const payload = await requestMinimaxJson("/matrix/api/v1/commerce/get_membership_info", {
+        region,
+        buildEnv,
+        accessToken: info.accessToken,
+        userId: realUserId,
+        method: "POST",
+        body: JSON.stringify({workspace_id: workspace.workspaceId}),
+        label: "membership request",
+      });
+      membership = mergeMinimaxMembership(membership, parseMinimaxMembership(payload));
+    } catch {}
+  } else {
+    try {
+      const payload = await requestMinimaxJson("/matrix/api/v1/commerce/get_membership_info", {
+        region,
+        buildEnv,
+        accessToken: info.accessToken,
+        userId: realUserId,
+        method: "POST",
+        body: "{}",
+        label: "membership request",
+      });
+      membership = parseMinimaxMembership(payload);
+    } catch {}
+  }
+  personalOpGroupId = personalOpGroupId || cleanOptionalText(membership.opGroupId);
+  let quotaPayload = null;
+  if (membership.hasTokenPlan !== false && personalOpGroupId) {
+    const hosts = region === "en" ? MINIMAX_QUOTA_HOSTS.en : MINIMAX_QUOTA_HOSTS.cn;
+    const quotaUrl = new URL("/v1/api/openplatform/coding_plan/remains", hosts[buildEnv] || hosts.prod);
+    quotaUrl.searchParams.set("business", "Agent");
+    quotaUrl.searchParams.set("device_platform", "mcode");
+    const headers = {
+      Accept: "application/json",
+      Authorization: `Bearer ${info.accessToken}`,
+      ...(personalOpGroupId ? {"X-Group-Id": personalOpGroupId} : {}),
+    };
+    quotaPayload = await fetchJsonWithTimeout(quotaUrl.toString(), {method: "GET", headers}, 8_000);
+    if (quotaPayload) {
+      try { assertMinimaxPayload(quotaPayload, "quota request"); } catch { quotaPayload = null; }
+    }
+  }
+  const parsed = parseMinimaxQuotaPayload(quotaPayload, {
+    membership,
+    email,
+    region,
+    regionLabel,
+    tokenExpiresAt: info.tokenExpiresAt,
+    tokenExpired: info.tokenExpired,
+  });
+  if (!parsed && !identity && !workspace && membership.hasTokenPlan === undefined) return null;
+  return parsed;
+}
+
+async function fetchSubscriptionLiveQuota(agentId, info, {force = false} = {}) {
+  if (!info?.loggedIn) return null;
+  const cached = subscriptionQuotaCache.get(agentId);
+  const sameCredential = Boolean(cached && cached.credHash && cached.credHash === info.credHash);
+  if (!force && sameCredential && Date.now() - cached.fetchedAt < SUBSCRIPTION_QUOTA_TTL_MS) return cached.quota;
+  try {
+    const quota = agentId === "kimi" ? await fetchKimiQuota(info) : await fetchMiniMaxQuota(info);
+    if (quota) {
+      subscriptionQuotaCache.set(agentId, {credHash: info.credHash || "", fetchedAt: Date.now(), quota});
+      return quota;
+    }
+  } catch {}
+  return sameCredential ? cached.quota : null;
+}
+
+function cachedSubscriptionQuota(agentId, credHash) {
+  const cached = subscriptionQuotaCache.get(agentId);
+  if (!cached || !credHash || cached.credHash !== credHash) return null;
+  return cached.quota;
+}
+
+function subscriptionPool(agentId, info, quota = null) {
+  const loggedIn = Boolean(info?.loggedIn);
+  const email = loggedIn ? (cleanOptionalText(quota?.email) || cleanOptionalText(info.email) || null) : null;
+  const tier = loggedIn ? (cleanOptionalText(quota?.tier) || cleanOptionalText(info.subscriptionType) || null) : null;
+  const credHash = loggedIn ? (info.credHash || "") : "";
+  return {
+    agentId,
+    activeKey: loggedIn ? (email || `${agentId}-${credHash.slice(0, 8)}`) : null,
+    pendingSwitch: null,
+    hasLastBackup: false,
+    live: {
+      exists: loggedIn,
+      email,
+      accountName: email,
+      tier,
+      authMode: loggedIn ? (info.authMethod || "none") : "none",
+      credHash,
+      tokenExpiresAt: info?.tokenExpiresAt || null,
+      tokenExpired: Boolean(info?.tokenExpired),
+    },
+    accounts: [],
+  };
+}
+
+function isSubscriptionAuthAgent(agentId) {
+  return agentId === "kimi" || agentId === "minimax";
+}
+
+async function subscriptionAuthInfo(agentId) {
+  if (agentId === "kimi") return await resolveKimiAuthInfo();
+  if (agentId === "minimax") return await resolveMiniMaxAuthInfo();
+  return null;
+}
+
 function openCodeDatabaseFile() {
   const dataDirectory = expandHomePath(configuredEnv("XDG_DATA_HOME")) || path.join(HOME, ".local", "share");
   const override = configuredEnv("OPENCODE_DB");
@@ -1356,6 +2212,34 @@ async function clearSqliteCredentials(file, table) {
 
 async function queryAuthStatus(agentId) {
   const env = baseEnv(manifests.get(agentId) || null, null);
+  if (agentId === "kimi") {
+    const info = await resolveKimiAuthInfo();
+    return {
+      agentId,
+      loggedIn: info.loggedIn,
+      authMethod: info.loggedIn ? "kimi-code-oauth" : "none",
+      email: info.loggedIn ? (info.email || null) : null,
+      subscriptionType: info.loggedIn ? "Kimi Code" : null,
+      orgName: null,
+      raw: info.loggedIn ? info.raw : "",
+      tokenExpiresAt: info.loggedIn ? (info.tokenExpiresAt || null) : null,
+      tokenExpired: info.loggedIn ? Boolean(info.tokenExpired) : false,
+    };
+  }
+  if (agentId === "minimax") {
+    const info = await resolveMiniMaxAuthInfo();
+    return {
+      agentId,
+      loggedIn: info.loggedIn,
+      authMethod: info.loggedIn ? "minimax-oauth" : "none",
+      email: info.loggedIn ? (info.email || null) : null,
+      subscriptionType: info.loggedIn ? info.regionLabel : null,
+      orgName: null,
+      raw: info.loggedIn ? info.raw : "",
+      tokenExpiresAt: info.loggedIn ? (info.tokenExpiresAt || null) : null,
+      tokenExpired: info.loggedIn ? Boolean(info.tokenExpired) : false,
+    };
+  }
   if (agentId === "claude") {
     const inst = await resolveCliInstallation("claude");
     let loggedIn = false, authMethod = "none", email = null, subscriptionType = null, orgName = null, raw = "";
@@ -1524,6 +2408,32 @@ async function queryAuthStatus(agentId) {
 async function logoutAuth(agentId) {
   stopAuth(agentId);
   const env = baseEnv(manifests.get(agentId) || null, null);
+  if (agentId === "kimi") {
+    stopDriver(agentId);
+    const credentialsDir = path.join(kimiCodeHome(), "credentials");
+    const names = await fs.readdir(credentialsDir).catch(error => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+      throw error;
+    });
+    for (const name of names.filter(n => /^kimi-code(?:-[^/]*)?\.json$/.test(n))) {
+      await fs.rm(path.join(credentialsDir, name), {force: true});
+    }
+    return {ok: true};
+  }
+  if (agentId === "minimax") {
+    stopDriver(agentId);
+    const manifest = manifests.get(agentId);
+    const bin = await resolveBinary(manifest).catch(() => null);
+    if (bin) {
+      try { await execFileAsync(bin, ["logout"], {timeout: 15_000, env}); } catch {}
+    }
+    for (const dataDir of minimaxDataDirectories()) {
+      await fs.rm(path.join(dataDir, "local-runtime.auth.json"), {force: true}).catch(() => {});
+      await fs.rm(path.join(dataDir, "auth"), {recursive: true, force: true}).catch(() => {});
+      await fs.rm(path.join(dataDir, "cli-auth"), {recursive: true, force: true}).catch(() => {});
+    }
+    return {ok: true};
+  }
   if (agentId === "claude") {
     const inst = await resolveCliInstallation("claude");
     try { await execFileAsync(inst.binary, ["auth", "logout"], {timeout: 15_000, env}); } catch {}
@@ -6124,7 +7034,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const requestedId = String(params.agentId || "").trim();
       const targetId = requestedId === "opencode" ? "opencode2" : requestedId;
       const baseId = resolveControlBaseEngine(targetId);
-      if (!["antigravity", "pi", "omp", "opencode2"].includes(baseId)) throw new Error("请使用原生引擎重载入口");
+      if (!["antigravity", "pi", "omp", "opencode2", "kimi", "minimax"].includes(baseId)) throw new Error("请使用原生引擎重载入口");
       validateAgentId(targetId);
       if ([...activeTurns.keys(), ...busySessions.keys()].some(key => key.startsWith(`${targetId}:`))) {
         return {ok: false, busy: true};
@@ -8880,9 +9790,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     }
     case "accounts/list": {
       if (params?.agentId) {
+        const targetId = String(params.agentId).trim().toLowerCase();
+        if (isSubscriptionAuthAgent(targetId)) {
+          const info = await subscriptionAuthInfo(targetId);
+          return {pool: subscriptionPool(targetId, info, cachedSubscriptionQuota(targetId, info.credHash))};
+        }
         return {pool: accountPoolStore.reconcileAgent(params.agentId)};
       }
-      return {pools: accountPoolStore.listAll()};
+      return {pools: {
+        ...accountPoolStore.listAll(),
+        kimi: subscriptionPool("kimi", await resolveKimiAuthInfo()),
+        minimax: subscriptionPool("minimax", await resolveMiniMaxAuthInfo()),
+      }};
     }
     case "accounts/prepareAdd": {
       const targetAgent = String(params.agentId || "").trim().toLowerCase();
@@ -9045,72 +9964,96 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return res;
     }
     case "accounts/quotaRefresh": {
-      const targets = params?.agentId ? [String(params.agentId).toLowerCase()] : ["antigravity", "claude", "codex"];
+      const targets = params?.agentId
+        ? [String(params.agentId).trim().toLowerCase()]
+        : ["antigravity", "claude", "codex", "kimi", "minimax"];
       const fastMode = params?.fast === true;
       const forceLive = params?.force === true;
       const quotas = {};
+      const pools = accountPoolStore.listAll();
       const now = Date.now();
       const allRecords = await usageLedger.readAllUsageRecords(now - 7 * 24 * 3600_000).catch(() => []);
       for (const ag of targets) {
-        const pool = accountPoolStore.reconcileAgent(ag);
-        const activeAcc = pool.accounts.find(a => a.key === pool.activeKey) || null;
-        const startActiveKey = activeAcc?.key || "";
-        const startCredHash = pool.live?.credHash || "";
-        const startEmail = activeAcc?.email || pool.live?.email || "";
-        const cachedValid = isQuotaSnapshotValidForAccount(activeAcc?.quota, {
-          accountKey: startActiveKey,
-          credHash: startCredHash,
-          email: startEmail,
-          requireCredMatch: ag === "antigravity",
-        });
-        let liveQuota = cachedValid ? activeAcc.quota : null;
-        if (ag === "antigravity") {
-          if (!startCredHash) {
-            invalidateAgyQuotaCache({clearLsEndpoints: false});
-            liveQuota = null;
-          } else if (fastMode) {
-            const cacheMatchesActive = Boolean(
-              agyQuotaCache.quota &&
-              Array.isArray(agyQuotaCache.quota.windows) &&
-              agyQuotaCache.quota.windows.length > 0 &&
-              agyQuotaCache.accountKey === startActiveKey &&
-              agyQuotaCache.credHash === startCredHash,
-            );
-            if (cacheMatchesActive) {
-              liveQuota = agyQuotaCache.quota;
-            }
-          } else {
-            const fresh = await fetchCachedAgyLiveQuota({
-              force: forceLive,
-              accountKey: startActiveKey,
-              credHash: startCredHash,
-              email: startEmail,
-            });
-            if (fresh && Array.isArray(fresh.windows) && fresh.windows.length > 0) {
-              liveQuota = fresh;
-            } else {
-              const lsQuota = await agyHiddenRouter.fetchLiveQuotaFromLs({expectedEmail: startEmail}).catch(() => null);
-              if (lsQuota && isQuotaSnapshotValidForAccount(lsQuota, {accountKey: startActiveKey, credHash: startCredHash, email: startEmail})) {
-                liveQuota = lsQuota;
-              } else if (fresh) {
-                liveQuota = fresh;
+        const subscriptionAgent = isSubscriptionAuthAgent(ag);
+        let activeAcc = null;
+        let liveQuota = null;
+        let authInfo = null;
+        let startActiveKey = "";
+        let startCredHash = "";
+        let startEmail = "";
+        let fallbackTier = null;
+        if (subscriptionAgent) {
+          authInfo = await subscriptionAuthInfo(ag);
+          startActiveKey = authInfo.loggedIn ? (authInfo.email || `${ag}-${(authInfo.credHash || "").slice(0, 8)}`) : "";
+          startCredHash = authInfo.loggedIn ? (authInfo.credHash || "") : "";
+          startEmail = authInfo.email || "";
+          fallbackTier = authInfo.subscriptionType || null;
+          liveQuota = fastMode
+            ? cachedSubscriptionQuota(ag, startCredHash)
+            : await fetchSubscriptionLiveQuota(ag, authInfo, {force: forceLive});
+          pools[ag] = subscriptionPool(ag, authInfo, liveQuota);
+        } else {
+          const pool = accountPoolStore.reconcileAgent(ag);
+          activeAcc = pool.accounts.find(a => a.key === pool.activeKey) || null;
+          startActiveKey = activeAcc?.key || "";
+          startCredHash = pool.live?.credHash || "";
+          startEmail = activeAcc?.email || pool.live?.email || "";
+          fallbackTier = activeAcc?.tier || pool.live?.tier || null;
+          const cachedValid = isQuotaSnapshotValidForAccount(activeAcc?.quota, {
+            accountKey: startActiveKey,
+            credHash: startCredHash,
+            email: startEmail,
+            requireCredMatch: ag === "antigravity",
+          });
+          liveQuota = cachedValid ? activeAcc.quota : null;
+          if (ag === "antigravity") {
+            if (!startCredHash) {
+              invalidateAgyQuotaCache({clearLsEndpoints: false});
+              liveQuota = null;
+            } else if (fastMode) {
+              const cacheMatchesActive = Boolean(
+                agyQuotaCache.quota &&
+                Array.isArray(agyQuotaCache.quota.windows) &&
+                agyQuotaCache.quota.windows.length > 0 &&
+                agyQuotaCache.accountKey === startActiveKey &&
+                agyQuotaCache.credHash === startCredHash,
+              );
+              if (cacheMatchesActive) {
+                liveQuota = agyQuotaCache.quota;
               }
-            }
-            if (!liveQuota?.tier) {
-              const tierInfo = await fetchAntigravitySubscriptionTier({
-                home: HOME,
-                env: baseEnv(manifests.get("antigravity") || null, null),
-                timeoutMs: 8_000,
-              }).catch(() => null);
-              const lsFallbackTier = !tierInfo?.tier
-                ? (await agyHiddenRouter.fetchLiveQuotaFromLs({expectedEmail: startEmail}).catch(() => null))?.tier || agyHiddenRouter.lastDetectedTier || null
-                : null;
-              const resolvedTier = tierInfo?.tier || lsFallbackTier || null;
-              if (resolvedTier) {
-                liveQuota = {
-                  ...(liveQuota || {source: "agy-tier-probe", updatedAt: new Date().toISOString()}),
-                  tier: resolvedTier,
-                };
+            } else {
+              const fresh = await fetchCachedAgyLiveQuota({
+                force: forceLive,
+                accountKey: startActiveKey,
+                credHash: startCredHash,
+                email: startEmail,
+              });
+              if (fresh && Array.isArray(fresh.windows) && fresh.windows.length > 0) {
+                liveQuota = fresh;
+              } else {
+                const lsQuota = await agyHiddenRouter.fetchLiveQuotaFromLs({expectedEmail: startEmail}).catch(() => null);
+                if (lsQuota && isQuotaSnapshotValidForAccount(lsQuota, {accountKey: startActiveKey, credHash: startCredHash, email: startEmail})) {
+                  liveQuota = lsQuota;
+                } else if (fresh) {
+                  liveQuota = fresh;
+                }
+              }
+              if (!liveQuota?.tier) {
+                const tierInfo = await fetchAntigravitySubscriptionTier({
+                  home: HOME,
+                  env: baseEnv(manifests.get("antigravity") || null, null),
+                  timeoutMs: 8_000,
+                }).catch(() => null);
+                const lsFallbackTier = !tierInfo?.tier
+                  ? (await agyHiddenRouter.fetchLiveQuotaFromLs({expectedEmail: startEmail}).catch(() => null))?.tier || agyHiddenRouter.lastDetectedTier || null
+                  : null;
+                const resolvedTier = tierInfo?.tier || lsFallbackTier || null;
+                if (resolvedTier) {
+                  liveQuota = {
+                    ...(liveQuota || {source: "agy-tier-probe", updatedAt: new Date().toISOString()}),
+                    tier: resolvedTier,
+                  };
+                }
               }
             }
           }
@@ -9127,18 +10070,27 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             fiveHourReqs++;
           }
         }
+        const baseTier = normalizeAccountTier(ag, liveQuota?.tier)
+          || (subscriptionAgent ? normalizeAccountTier(ag, fallbackTier) : null)
+          || fallbackTier
+          || null;
         const mergedQuota = {
           ...(liveQuota || {source: "ledger-window", updatedAt: new Date().toISOString()}),
-          tier: normalizeAccountTier(ag, liveQuota?.tier) || activeAcc?.tier || pool.live?.tier || null,
+          tier: baseTier,
           accountKey: startActiveKey || null,
-          email: startEmail || null,
+          email: (subscriptionAgent ? (startEmail || liveQuota?.email || null) : (startEmail || null)),
           credHash: startCredHash || null,
           fiveHourTokens,
           fiveHourRequests: fiveHourReqs,
           weeklyTokens,
           weeklyRequests: weeklyReqs,
+          ...(subscriptionAgent ? {
+            loggedIn: Boolean(authInfo?.loggedIn),
+            tokenExpiresAt: authInfo?.tokenExpiresAt || liveQuota?.tokenExpiresAt || null,
+            tokenExpired: Boolean(authInfo?.tokenExpired || liveQuota?.tokenExpired),
+          } : {}),
         };
-        if (!fastMode && startActiveKey && startCredHash) {
+        if (!subscriptionAgent && !fastMode && startActiveKey && startCredHash) {
           // 落盘前再次核对当前活跃凭据未被并发切换，彻底防止账号 A 的在途结果覆盖账号 B 槽位
           const afterLive = inspectLiveAgentCredential(ag, HOME);
           if (afterLive.exists && afterLive.credHash === startCredHash) {
@@ -9147,7 +10099,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         }
         quotas[ag] = mergedQuota;
       }
-      return {quotas, pools: accountPoolStore.listAll(), fast: fastMode};
+      return {quotas, pools, fast: fastMode};
     }
     case "agyRouter/getConfig": {
       if (isHiddenRouterEnabled()) {

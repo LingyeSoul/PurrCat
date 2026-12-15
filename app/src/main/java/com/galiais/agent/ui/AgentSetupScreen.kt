@@ -129,7 +129,7 @@ fun AgentSetupScreen(app: GaliaisApplication) {
                 }
 
                 Text(
-                    "OMP 需要先安装 Bun 运行时，再安装 OMP npm 包；首次安装下载与解包时间较长。",
+                    "OMP 需要先安装 Bun 运行时；Kimi Code 与 MiniMax Code 通过官方 npm 客户端安装，登录后使用官方套餐额度。",
                     style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
@@ -168,7 +168,7 @@ private fun AgentSetupCard(
     busyAgent: String?,
     onInstall: (AgentManifest) -> Unit,
 ) {
-    val hubInstallable = agent.id in setOf("opencode2", "pi", "omp")
+    val hubInstallable = agent.id in setOf("opencode2", "pi", "omp", "kimi", "minimax")
     val installed = when (agent.id) {
         "codex", "claude", "antigravity" -> cliInstalled
         else -> status?.installed == true
@@ -181,6 +181,8 @@ private fun AgentSetupCard(
         "opencode2" -> "约 131 MB"
         "pi" -> "约 28 MB"
         "omp" -> "下载约 100 MB · 落盘约 436 MB（含 Bun）"
+        "kimi" -> "约 58 MB"
+        "minimax" -> "约 260 MB（含原生依赖）"
         else -> ""
     }
 

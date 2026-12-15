@@ -52,7 +52,7 @@ private val settingsSearchCatalog = listOf(
         "island", "dynamic", "live", "update", "capsule", "灵动岛", "超级岛", "流体云", "原子岛", "实况通知", "焦点通知", "胶囊", "悬浮", "Now Bar", "Flyme", "HyperOS", "ColorOS", "OriginOS",
     )),
     SettingsSearchEntry("settings/agents", "Agent 管理", "模型与 Agent", listOf(
-        "agent", "智能体", "安装", "更新", "Codex", "Claude Code", "Gemini", "Antigravity", "模型", "默认",
+        "agent", "智能体", "安装", "更新", "Codex", "Claude Code", "Gemini", "Antigravity", "Kimi Code", "MiniMax Code", "模型", "默认",
     )),
     SettingsSearchEntry("settings/remote", "连接电脑桌面端", "模型与 Agent", listOf(
         "桌面", "电脑", "远连", "扫码", "二维码", "QR", "remote", "CCR", "WebSocket", "Codex", "Claude", "Antigravity", "同账号",

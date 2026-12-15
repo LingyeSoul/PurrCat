@@ -4,6 +4,23 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## Kimi Code 与 MiniMax Code 登录态和套餐额度缺失
+
+2026-12-15 对照真实 CLI 凭据目录结构复现。MiniMax Code 的登录态保存在 `~/.minimax/auth/<buildEnv>/<region>/mcode-public/auth.json`、`auth-state.json` 与 `preferences/mcode-region.json`，旧实现只扫描猜测的 `local-runtime.auth.json` 与 `cli-auth`，登录后始终显示未登录；两个新 Agent 也没有接入额度刷新，5 小时与 7 天套餐窗口、重置时间和套餐过期时间不可见。旧测试固化了错误的文件布局，没有覆盖真实凭据结构和官方额度接口。
+
+MiniMax 登录态按真实目录与区域偏好读取并兼容旧路径，Kimi 读取凭证有效期与区域配置；两者按官方接口解析 5 小时、7 天、月度或视频窗口、重置时间和套餐过期时间，配额缓存按凭据哈希隔离且不输出密钥。Android 认证卡、Agent 额度卡、用量中心和会话用量面板展示窗口、重置与过期时间，账号池操作只对支持的 Agent 显示。回归覆盖真实目录登录态、配额刷新、请求签名、凭据脱敏和窗口渲染。
+
+- JVM `PiAndUniversalParityTest.subscriptionQuotaWindowsExposeUsageResetAndExpiry`
+- Node `tools/test-agent-hub-configure.mjs`
+
+## Kimi Code 与 MiniMax Code 图标未使用官方图片
+
+2026-12-15 对照 Agent 图标目录与官方发行物复现。Kimi Code 与 MiniMax Code 使用的是手绘近似矢量图，而其他内置 Agent 使用官方品牌位图，管理页、选择器与通知图标因此与官方产品标识不一致。旧测试只断言 `ic_agent_kimi.xml` 和 `ic_agent_minimax.xml` 存在，没有核对素材来源及两个绘制入口。
+
+改用 `drawable-nodpi` 中的官方位图 `agent_kimi.png` 与 `agent_minimax.png`，统一管理页、选择器和通知适配器的资源引用，移除手绘矢量并调整底色。回归用例核对官方素材摘要、旧矢量已移除以及两处入口均引用新位图。
+
+- JVM `PiAndUniversalParityTest.kimiAndMinimaxUseOfficialBrandImages`
+
 ## 手动压缩上下文后没有完成提示
 
 2026-12-15 用模拟 ACP 代理复现。向 Agent 发送 `/compact` 后，代理正常返回空正文，Hub 却把空响应当成连接中断连续重试，既不结束轮次也不发送完成通知；Android 侧 Antigravity、OMP、OpenCode 没有完成提示，Pi 的重复提示被同轮文本去重吞掉，Codex 与 Pi 的提示又随上一轮轨迹折叠而不可见。旧测试只覆盖压缩命令解析和 Pi 原生接口，没有从用户入口验证完成反馈。

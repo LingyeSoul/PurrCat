@@ -2897,6 +2897,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 "codex" -> "OpenAI 官方"
                 "claude" -> "Anthropic 官方"
                 "antigravity" -> "Google 官方"
+                "kimi" -> "Kimi 官方"
+                "minimax" -> "MiniMax 官方"
                 else -> "官方配置"
             }
             if (nextKey != key) {

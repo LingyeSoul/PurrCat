@@ -55,6 +55,8 @@ data class EngineKind(val id: String, val label: String) {
     val isPiFamily: Boolean get() = baseEngineId == "pi"
     val isOmpFamily: Boolean get() = baseEngineId == "omp"
     val isOpenCodeFamily: Boolean get() = baseEngineId == "opencode2"
+    val isKimiFamily: Boolean get() = baseEngineId == "kimi"
+    val isMiniMaxFamily: Boolean get() = baseEngineId == "minimax"
 
     override fun equals(other: Any?): Boolean = other is EngineKind && other.id == id
     override fun hashCode(): Int = id.hashCode()

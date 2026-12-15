@@ -7,13 +7,16 @@ import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.SlashCommand
 import com.galiais.agent.engine.applyLiveUsageUpdate
+import com.galiais.agent.engine.fs.TextCodec
 import com.galiais.agent.engine.parseAgentSlashCommand
+import com.galiais.agent.engine.parseAntigravityUsageWindows
 import com.galiais.agent.ui.ComposerPrimaryAction
 import com.galiais.agent.ui.builtInSlashCommands
 import com.galiais.agent.ui.computeComposerState
 import com.galiais.agent.ui.disambiguateSkillAliases
 import com.galiais.agent.ui.effortLabel
 import com.galiais.agent.ui.matchesSlashQuery
+import com.galiais.agent.ui.quotaExpiryLabel
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -58,6 +61,77 @@ class PiAndUniversalParityTest {
         val key = ConversationKey(piBase, "sess-123")
         assertEquals("sb://s/pi/sess-123", key.shortSessionLink)
         assertEquals(key, ConversationKey.parseSessionLink("sb://s/pi/sess-123"))
+    }
+
+    @Test
+    fun kimiAndMinimaxUseOfficialAcpSubscriptionClients() {
+        val kimi = requireNotNull(AgentCatalog.find("kimi"))
+        val minimax = requireNotNull(AgentCatalog.find("minimax"))
+        for (agent in listOf(kimi, minimax)) {
+            assertTrue("${agent.id} must be built in", agent.builtIn)
+            assertFalse("${agent.id} is installed on demand", agent.preinstalled)
+            assertEquals(AgentProtocol.ACP, agent.protocol)
+            assertEquals("npm", agent.install.strategy)
+            assertEquals(listOf("node", "npm"), agent.install.requiredCommands)
+            assertEquals(listOf("acp"), agent.launch.args)
+            assertTrue("${agent.id} must support models", agent.capabilities.models)
+            assertTrue("${agent.id} must support modes", agent.capabilities.modes)
+            assertTrue("${agent.id} must support steer", agent.capabilities.steer)
+            assertTrue("${agent.id} must support effort", agent.capabilities.effort)
+        }
+        assertEquals("@moonshot-ai/kimi-code@2.10.0", kimi.install.packageName)
+        assertEquals("kimi", kimi.launch.command)
+        assertEquals("kimi login", kimi.launch.authLoginCommand)
+        assertTrue("Kimi postinstall must not rewrite the host CLI", kimi.install.ignoreScripts)
+        assertEquals("@minimax-ai/code@0.8.8", minimax.install.packageName)
+        assertEquals("mcode", minimax.launch.command)
+        assertEquals("mcode login", minimax.launch.authLoginCommand)
+        assertFalse(minimax.install.ignoreScripts)
+    }
+
+    @Test
+    fun kimiAndMinimaxUseOfficialBrandImages() {
+        val root = repoRoot()
+        val iconsSrc = File(root, "app/src/main/java/com/galiais/agent/ui/AgentIcons.kt").readText()
+        val islandSrc = File(root, "app/src/main/java/com/galiais/agent/island/DynamicIslandNotificationAdapter.kt").readText()
+        val expected = mapOf(
+            "kimi" to "37341fb0988adf6fbc3588bf781efd908cbd010c854bd153acfdfc12b4e94957",
+            "minimax" to "27b0276564e6bc415a05e8892d7bf5c0a3fedd158e9bb2b217014fd56ea99ec0",
+        )
+        for ((engine, sha256) in expected) {
+            val png = File(root, "app/src/main/res/drawable-nodpi/agent_$engine.png")
+            assertTrue("Official $engine icon must be a PNG resource", png.isFile)
+            assertEquals("Official $engine icon must match the official artwork", sha256, TextCodec.sha256File(png))
+            assertFalse("Hand-drawn $engine vector icon must be removed", File(root, "app/src/main/res/drawable/ic_agent_$engine.xml").exists())
+            assertTrue("AgentIcons must render the official $engine icon", iconsSrc.contains("R.drawable.agent_$engine"))
+            assertTrue("Island must render the official $engine icon", islandSrc.contains("R.drawable.agent_$engine"))
+            assertFalse("AgentIcons must not reference the hand-drawn $engine vector", iconsSrc.contains("R.drawable.ic_agent_$engine"))
+            assertFalse("Island must not reference the hand-drawn $engine vector", islandSrc.contains("R.drawable.ic_agent_$engine"))
+        }
+    }
+
+    @Test
+    fun subscriptionQuotaWindowsExposeUsageResetAndExpiry() {
+        val kimiQuota = JSONObject()
+            .put("fiveHourUsedPercent", 25)
+            .put("weeklyUsedPercent", 50)
+            .put("tokenExpiresAt", 4_102_444_800_000L)
+            .put("windows", JSONArray()
+                .put(JSONObject().put("id", "kimi-5h").put("label", "5 小时额度").put("usedPercent", 25).put("usedPercentPrecise", 25.0).put("resetTime", "2026-12-15T10:00:00Z"))
+                .put(JSONObject().put("id", "kimi-7d").put("label", "7 天额度").put("usedPercent", 50).put("usedPercentPrecise", 50.0).put("resetTime", "2026-12-20T00:00:00Z")))
+        val kimiWindows = parseAntigravityUsageWindows(kimiQuota)
+        assertEquals(listOf("5 小时额度", "7 天额度"), kimiWindows.map { it.label })
+        assertEquals(listOf(25, 50), kimiWindows.map { it.usedPercent })
+        assertEquals(listOf("2026-12-15 10:00", "2026-12-20 00:00"), kimiWindows.map { it.resetsAt })
+
+        val minimaxQuota = JSONObject()
+            .put("planExpiresAtMs", 4_102_444_800_000L)
+            .put("planExpiresAt", "2100-01-01T00:00:00.000Z")
+            .put("windows", JSONArray().put(JSONObject().put("id", "minimax-5h").put("label", "5 小时额度").put("usedPercent", 30).put("usedPercentPrecise", 30.0).put("resetTime", "2027-01-15T08:00:00.000Z")))
+        val minimaxWindows = parseAntigravityUsageWindows(minimaxQuota)
+        assertEquals(listOf("5 小时额度"), minimaxWindows.map { it.label })
+        assertEquals(listOf("2027-01-15 08:00"), minimaxWindows.map { it.resetsAt })
+        assertNotNull(quotaExpiryLabel(minimaxQuota))
     }
 
     @Test

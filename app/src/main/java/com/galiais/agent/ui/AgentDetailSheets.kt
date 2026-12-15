@@ -364,6 +364,8 @@ fun UniversalAgentDetailScreen(
                                 "agent-platform" -> "已认证 · Agent Platform"
                                 "pi-auth" -> "已认证 · Pi auth.json" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 "env" -> "已认证 · 环境变量凭据" + (cleanAuthEmail?.let { " · $it" } ?: "")
+                                "kimi-code-oauth" -> "已登录 · ${authStatus?.subscriptionType?.takeIf { it.isNotBlank() } ?: "Kimi Code 套餐"}" + (cleanAuthEmail?.let { " · $it" } ?: "")
+                                "minimax-oauth" -> "已登录 · ${authStatus?.subscriptionType?.takeIf { it.isNotBlank() } ?: "MiniMax 套餐"}" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 null, "none" -> "已登录" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 else -> "已认证 · $cleanAuthMethod" + (cleanAuthEmail?.let { " · $it" } ?: "")
                             }
@@ -382,6 +384,15 @@ fun UniversalAgentDetailScreen(
                             } else if (!runtime.busy && runtime.bound) {
                                 TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
                             }
+                        }
+                        val authTokenExpiry = authStatus?.tokenExpiresAt?.takeIf { it > 0L }
+                        if (authStatus?.loggedIn == true && authTokenExpiry != null) {
+                            Text(
+                                "凭据过期时间：" + UiTimeFormat.formatMonthDayTime(authTokenExpiry) +
+                                    if (authStatus?.tokenExpired == true) "（已过期）" else "",
+                                style = SolTheme.typography.labelSmall,
+                                color = if (authStatus?.tokenExpired == true) G.warning else G.inkMuted,
+                            )
                         }
                         if (isAgy && runtime.ready) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -427,16 +438,31 @@ fun UniversalAgentDetailScreen(
                             }
                         }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PrimaryPillButton(
-                                text = if (authState?.running == true) "等待授权完成…" else "开始 OAuth 登录",
-                                enabled = runtime.ready && installed && authState?.running != true,
-                                onClick = {
-                                    scope.launch {
-                                        try { app.conversations.hub.startAuth(manifest, "oauth") }
-                                        catch (e: Exception) { app.conversations.notify("启动登录失败：${e.message}") }
-                                    }
-                                },
-                            )
+                            val launchLogin: (String) -> Unit = { mode ->
+                                scope.launch {
+                                    try { app.conversations.hub.startAuth(manifest, mode) }
+                                    catch (e: Exception) { app.conversations.notify("启动登录失败：${e.message}") }
+                                }
+                            }
+                            if (agentId == "kimi" || agentId == "minimax") {
+                                val regionLabel = if (agentId == "kimi") "Kimi" else "MiniMax"
+                                PrimaryPillButton(
+                                    text = if (authState?.running == true) "等待授权完成…" else "$regionLabel 中国版登录",
+                                    enabled = runtime.ready && installed && authState?.running != true,
+                                    onClick = { launchLogin("cn") },
+                                )
+                                SecondaryPillButton(
+                                    text = "$regionLabel 国际版登录",
+                                    enabled = runtime.ready && installed && authState?.running != true,
+                                    onClick = { launchLogin("global") },
+                                )
+                            } else {
+                                PrimaryPillButton(
+                                    text = if (authState?.running == true) "等待授权完成…" else "开始 OAuth 登录",
+                                    enabled = runtime.ready && installed && authState?.running != true,
+                                    onClick = { launchLogin("oauth") },
+                                )
+                            }
                             if (runtime.ready && authStatus?.loggedIn == true) {
                                 SecondaryPillButton("退出登录", danger = true, onClick = {
                                     scope.launch {
@@ -505,6 +531,7 @@ fun UniversalAgentDetailScreen(
                     app = app,
                     agentId = agentId,
                     refreshTrigger = refreshTick + authCompletedVersion,
+                    supportsAccountPool = agentId in setOf("antigravity", "claude", "codex"),
                     onAccountChanged = { refreshTick++ },
                 )
                 }
