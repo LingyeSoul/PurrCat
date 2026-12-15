@@ -422,6 +422,8 @@ Bot 中心切换时清空了共用搜索词，旧页在退出前先恢复完整�
 
 装配时把 `curl` 和 `libatomic.so.1` 补到 guest 的默认查找路径（`/usr/bin/curl`、`/usr/lib/<triplet>/libatomic.so.1`），已存在时保持原样。默认路径生效后不再依赖每个调用方自行转交环境变量。
 
+2026-12-15 本地最新释放构建启动报运行环境启动失败，切换旧版可以启动。隔离执行 `prepare-installer-tools.sh` 复现：脚本在 `set -eu` 下使用未定义的 `triplet`，退出码 2，默认路径链接均未建立；原测试只核对脚本文本，没有实际运行脚本。按架构补齐 `aarch64-linux-gnu` 与 `x86_64-linux-gnu` 映射，并执行脚本验证两种架构均创建预期链接。
+
 - Node `tools/self-test.mjs`
 
 ## Codex 目标丢失状态和暂停后续跑

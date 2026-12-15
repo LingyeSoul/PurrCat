@@ -4,8 +4,8 @@ root=${1:?missing runtime root}
 nlib=${2:?missing native library directory}
 source=${3:?missing runtime assets}
 case "$(uname -m)" in
-    aarch64|arm64) abi=arm64-v8a ;;
-    x86_64) abi=x86_64 ;;
+    aarch64|arm64) abi=arm64-v8a; triplet=aarch64-linux-gnu ;;
+    x86_64) abi=x86_64; triplet=x86_64-linux-gnu ;;
     *) echo '无法识别安装工具架构'; exit 1 ;;
 esac
 checksum="$source/installer-tools-$abi.sha256"
