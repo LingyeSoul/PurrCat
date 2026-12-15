@@ -73,6 +73,7 @@ import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.formatAsyncQuestionAnswer
 import com.galiais.agent.ui.ds.solPressScale
 import com.galiais.agent.engine.extractArtifactsFromItems
+import com.galiais.agent.engine.isContextCompactionNotice
 import com.galiais.agent.engine.isMidTurnTraceNotice
 import com.galiais.agent.engine.isSyntheticNonUserTimelineMessage
 import com.galiais.agent.engine.normalizeSoftErrorTimelineItems
@@ -403,11 +404,13 @@ private fun buildSingleTurnBlock(
         }
     }
 
-    // 仅将真正位于轮次末端的致命报错提升到 trailingNotices（底部红色告警卡）；
+    // 仅将真正位于轮次末端的致命报错与压缩结果提升到 trailingNotices（底部显式卡片）；
     // 轮次执行过程中产生的后台任务通知、单次权限/Hook 拦截或后续仍有继续执行步骤的通知一律留在 traceItems 原始时间位，
     // 防止长任务期间底部堆积成片红框、顺序倒置或把最终成功的轮次误标为失败。
     val trailingNotices = cleaned.withIndex().mapNotNull { (idx, item) ->
-        if (item !is TimelineItem.Notice || !item.error || isMidTurnTraceNotice(item)) return@mapNotNull null
+        if (item !is TimelineItem.Notice) return@mapNotNull null
+        val compaction = isContextCompactionNotice(item)
+        if (!compaction && (!item.error || isMidTurnTraceNotice(item))) return@mapNotNull null
         val hasWorkAfter = cleaned.drop(idx + 1).any { next ->
             next is TimelineItem.CommandRun ||
                 next is TimelineItem.FileEdit ||

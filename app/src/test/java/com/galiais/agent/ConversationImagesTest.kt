@@ -44,6 +44,9 @@ class ConversationImagesTest {
         assertNull(claudeUserMessage(JSONObject("""{"uuid":"int-2","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}""")))
         assertNull(claudeUserMessage(JSONObject("""{"uuid":"int-3","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"[Request interrupted by user for tool use]"},{"type":"text","text":"[Request interrupted by user for tool use]"}]}}""")))
         assertNull(claudeUserMessage(JSONObject("""{"uuid":"int-4","message":{"content":"<local-command-stdout>Compacted</local-command-stdout>"}}""")))
+        assertTrue(isClaudeCompactedOutput("<local-command-stdout>Compacted</local-command-stdout>"))
+        assertTrue(isClaudeCompactedOutput("Compacted"))
+        assertFalse(isClaudeCompactedOutput("Compacted summary text"))
         assertNull(claudeUserMessage(JSONObject("""{"uuid":"int-5","message":{"content":"<system-reminder>hook note</system-reminder>"}}""")))
         // 正常用户消息提及中断文案时绝不误伤
         val realPrompt = claudeUserMessage(JSONObject("""{"uuid":"real-1","message":{"content":"请修复 [Request interrupted by user] 变成用户气泡的问题"}}"""))

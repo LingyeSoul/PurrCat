@@ -50,6 +50,13 @@ internal fun extractClaudeUserRawText(message: JSONObject): String {
     return blocks.filter { it.optString("type") == "text" }.joinToString("\n") { it.optString("text") }
 }
 
+private val CLAUDE_COMPACTED_OUTPUT_RE = Regex(
+    """^\s*(?:<local-command-stdout>\s*)?Compacted(?:\s*\([^)]*\))?\s*(?:</local-command-stdout>)?\s*$""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun isClaudeCompactedOutput(text: String?): Boolean = CLAUDE_COMPACTED_OUTPUT_RE.matches(text.orEmpty())
+
 /** Used by both Claude's live stream and its history reader, including image-only turns. */
 internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
     if (

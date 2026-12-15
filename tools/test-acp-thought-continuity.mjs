@@ -75,6 +75,10 @@ rl.on("line", line => {
   } else if (message.method === "session/new") {
     send({jsonrpc: "2.0", id: message.id, result: {sessionId: "fixture-session"}});
   } else if (message.method === "session/prompt") {
+    if (String(message.params.prompt?.[0]?.text || "").startsWith("/compact")) {
+      send({jsonrpc: "2.0", id: message.id, result: {stopReason: "end_turn"}});
+      return;
+    }
     if (message.params.prompt?.[0]?.text === "spaces") {
       update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "Hello"}});
       update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: " "}});
@@ -138,6 +142,32 @@ try {
     "second turn completion",
   );
   assert.equal(spacesCompleted.text, "Hello world", "Whitespace inside an active reply must be preserved");
+  const compactMarker = hub.frames.length;
+  const compact = await hub.rpc("sessions/prompt", {agentId: AGENT_ID, sessionId, text: "/compact", async: true});
+  const compactCompleted = await waitFor(() => {
+    const slice = hub.frames.slice(compactMarker);
+    assert.ok(!slice.some(f => f.method === "agent/event" && f.params?.kind === "turn-retry"),
+      "empty /compact response must not be retried as a network failure");
+    return slice.find(f => f.method === "sessions/completed" && f.params?.turnId === compact.turnId)?.params;
+  }, "compact completion", 3_000);
+  assert.equal(compactCompleted.stopReason, "end_turn");
+  const compactNotice = hub.frames.slice(compactMarker).find(f =>
+    f.method === "agent/event" && f.params?.kind === "notice" && f.params?.compact === true);
+  assert.ok(compactNotice, "manual compact emits a completion notice");
+  assert.equal(compactNotice.params.text, "上下文已完成压缩");
+
+  const compactRpcMarker = hub.frames.length;
+  const compactRpc = await hub.rpc("sessions/compact", {agentId: AGENT_ID, sessionId});
+  assert.equal(compactRpc.accepted, true);
+  await waitFor(() => {
+    const slice = hub.frames.slice(compactRpcMarker);
+    assert.ok(!slice.some(f => f.method === "agent/event" && f.params?.kind === "turn-retry"),
+      "sessions/compact must not retry an empty compact response");
+    return slice.find(f => f.method === "sessions/completed" && f.params?.turnId === compactRpc.turnId)?.params;
+  }, "sessions/compact completion", 3_000);
+  assert.ok(hub.frames.slice(compactRpcMarker).some(f =>
+    f.method === "agent/event" && f.params?.kind === "notice" && f.params?.compact === true &&
+    f.params.text === "上下文已完成压缩"), "sessions/compact reports completion");
   console.log("ACP_THOUGHT_CONTINUITY_TESTS_PASSED");
 } finally {
   const child = hub?.child;

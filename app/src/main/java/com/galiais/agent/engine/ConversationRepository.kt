@@ -2499,8 +2499,9 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         persistOptions(key)
     }
     fun compact(key: ConversationKey) = launchOperation("压缩上下文失败") {
-        adapter(key.engine).compact(key)
+        check(state(key)?.running != true) { "请等待当前轮次结束" }
         notify("已开始压缩上下文")
+        adapter(key.engine).compact(key)
     }
     suspend fun fork(key: ConversationKey): ConversationKey? {
         val source = state(key)

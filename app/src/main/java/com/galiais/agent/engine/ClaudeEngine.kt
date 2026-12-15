@@ -76,6 +76,7 @@ class ClaudeEngine(
     private val taskToolUseIdByTask = mutableMapOf<String, MutableMap<String, String>>()
     /** 按会话记录 Agent/Task 的 tool_use_id -> 真实 Claude subagent agentId（来自 tool_use_result / task 事件）。 */
     private val subagentIdByToolUse = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, String>>()
+    private var lastCompactionNoticeAt: Pair<String, Long>? = null
 
     private fun recordSubagentLink(sessionId: String, toolUseId: String?, agentId: String?) {
         val tid = toolUseId?.trim().orEmpty()
@@ -115,6 +116,15 @@ class ClaudeEngine(
     }
 
     private fun key(sessionId: String) = ConversationKey(kind, sessionId)
+
+    private fun notifyCompaction(key: ConversationKey, text: String) {
+        val now = System.currentTimeMillis()
+        val last = lastCompactionNoticeAt
+        if (last != null && last.first == key.id && now - last.second < 2_000L) return
+        lastCompactionNoticeAt = key.id to now
+        repo.notify(text)
+    }
+
     private suspend fun call(method: String, params: JSONObject? = null) = runtime.requestObject(kind, method, params)
 
     override suspend fun list(): List<ConversationSummary> = listSessions(includeArchived = false)
@@ -2221,6 +2231,7 @@ class ClaudeEngine(
                             formatClaudeCompactResultNotice(message)?.let { (text, isErr) ->
                                 val cid = message.str("uuid") ?: newId()
                                 repo.upsertItem(key, TimelineItem.Notice("compact-$cid", text, error = isErr))
+                                notifyCompaction(key, text)
                             }
                         }
                     }
@@ -2248,6 +2259,7 @@ class ClaudeEngine(
                         else -> triggerLabel
                     }
                     repo.upsertItem(key, TimelineItem.Notice(message.optString("uuid", newId()), label))
+                    notifyCompaction(key, label)
                     if (post > 0L) {
                         repo.update(key) { st ->
                             val prev = st.tokenUsage
@@ -2327,7 +2339,10 @@ class ClaudeEngine(
                     val outText = (message.str("content") ?: message.str("output") ?: message.str("text"))?.trim().orEmpty()
                     if (outText.isNotBlank()) {
                         val cid = message.str("uuid") ?: "cmd-out-${newId()}"
-                        repo.upsertItem(key, TimelineItem.Notice(cid, outText.take(3000)))
+                        val compacted = isClaudeCompactedOutput(outText)
+                        val label = if (compacted) "上下文已完成压缩" else outText.take(3000)
+                        repo.upsertItem(key, TimelineItem.Notice(cid, label))
+                        if (compacted) notifyCompaction(key, label)
                     }
                 }
                 "commands_changed" -> if (live) {
@@ -2730,8 +2745,21 @@ class ClaudeEngine(
                 val body = message.optJSONObject("message") ?: return
                 val content = body.opt("content")
                 val resultAgentId = extractClaudeToolUseResultAgentId(message)
-                if (live && isUserInitiatedInterruptMarkerText(extractClaudeUserRawText(message))) {
+                val rawPromptText = extractClaudeUserRawText(message)
+                if (live && isUserInitiatedInterruptMarkerText(rawPromptText)) {
                     turnSawUserInterruptMarker += key.id
+                }
+                if (live && isClaudeCompactedOutput(rawPromptText)) {
+                    val items = repo.state(key)?.items.orEmpty()
+                    val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
+                    val hasCompletion = (lastUserIdx + 1 until items.size).any { idx ->
+                        (items[idx] as? TimelineItem.Notice)?.let(::isContextCompactionNotice) == true
+                    }
+                    if (!hasCompletion) {
+                        val label = "上下文已完成压缩"
+                        repo.upsertItem(key, TimelineItem.Notice("compact-${message.str("uuid") ?: newId()}", label))
+                        notifyCompaction(key, label)
+                    }
                 }
                 claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                     ?.let { u ->
@@ -2937,6 +2965,20 @@ class ClaudeEngine(
                     }
                     if (!hasCurrentTurnNotice(repo.state(key)?.items.orEmpty(), noticeMsg, error = true)) {
                         repo.upsertItem(key, TimelineItem.Notice("result-" + message.optString("uuid", newId()), noticeMsg, error = true))
+                    }
+                }
+                if (live && !failed && !isInterrupted) {
+                    val items = repo.state(key)?.items.orEmpty()
+                    val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
+                    val lastUser = items.getOrNull(lastUserIdx) as? TimelineItem.UserMessage
+                    val compactTurn = lastUser?.text?.trim()?.startsWith("/compact") == true
+                    val hasCompletion = (lastUserIdx + 1 until items.size).any { idx ->
+                        (items[idx] as? TimelineItem.Notice)?.let(::isContextCompactionNotice) == true
+                    }
+                    if (compactTurn && !hasCompletion) {
+                        val label = "上下文已完成压缩"
+                        repo.upsertItem(key, TimelineItem.Notice("compact-${message.str("uuid") ?: newId()}", label))
+                        notifyCompaction(key, label)
                     }
                 }
                 if (live) {

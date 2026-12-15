@@ -325,6 +325,35 @@ class ChatInteractionSuiteTest {
     }
 
     @Test
+    fun `terminal compaction notice stays visible after completed turn`() {
+        val done = TimelineItem.Notice("compact-done", "上下文已完成压缩")
+        val visible = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u1", "检查"),
+                TimelineItem.AgentMessage("a1", "完成"),
+                done,
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+        assertEquals(listOf(done), visible.trailingNotices)
+        assertTrue(visible.traceItems.isEmpty())
+
+        val mid = TimelineItem.Notice("compact-mid", "上下文已自动压缩")
+        val folded = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u2", "继续"),
+                mid,
+                TimelineItem.AgentMessage("a2", "继续完成"),
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+        assertTrue(folded.trailingNotices.isEmpty())
+        assertEquals(listOf(mid), folded.traceItems)
+    }
+
+    @Test
     fun `describeToolCall does not misclassify Antigravity file reads as MCP`() {
         val readWithKind = describeToolCall("File Galiais/runtime/agent-hub.mjs", "", kindHint = "read")
         assertEquals(ToolCallKind.READ_FILE, readWithKind.kind)

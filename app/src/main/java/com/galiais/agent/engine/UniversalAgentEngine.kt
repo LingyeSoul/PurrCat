@@ -2496,7 +2496,12 @@ class AgentHubController(val repo: ConversationRepository) {
             "session-title" -> params.str("title")?.takeIf { it.isNotBlank() && repo.state(key) != null }?.let { title ->
                 repo.update(key) { it.copy(summary = it.summary.copy(title = title)) }
             }
-            "notice" -> repo.upsertItem(key, TimelineItem.Notice("notice-" + newId(), params.optString("text"), params.optBoolean("error")))
+            "notice" -> {
+                val text = params.optString("text")
+                val error = params.optBoolean("error")
+                repo.upsertItem(key, TimelineItem.Notice("notice-" + newId(), text, error))
+                if (params.optBoolean("compact", false) && !error && text.isNotBlank()) repo.notify(text)
+            }
             "thought-reset" -> {
                 repo.findItem(key, "")
                 val discardPartial = params.optBoolean("discardPartial", true)
@@ -3958,12 +3963,32 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
     override suspend fun compact(key: ConversationKey) {
         if (kind.isPiFamily) {
             val cur = repo.state(key)
-            runtime.hubRequest("sessions/compact", jsonOf(
-                "agentId" to kind.id,
-                "sessionId" to key.id,
-                "provider" to hub.providerPayload(kind.id, cur?.providerId, cur?.model),
-            ), timeoutMs = 120_000)
-            hub.addTurnNotice(key, TimelineItem.Notice("compact-" + newId(), "Pi 已完成上下文压缩"))
+            if (cur != null) {
+                repo.update(key) {
+                    it.copy(
+                        running = true,
+                        turnStartedAt = it.turnStartedAt ?: System.currentTimeMillis(),
+                        focusText = "正在压缩上下文…",
+                    )
+                }
+            }
+            try {
+                runtime.hubRequest("sessions/compact", jsonOf(
+                    "agentId" to kind.id,
+                    "sessionId" to key.id,
+                    "provider" to hub.providerPayload(kind.id, cur?.providerId, cur?.model),
+                ), timeoutMs = 120_000)
+            } finally {
+                if (repo.state(key) != null) {
+                    repo.update(key) {
+                        it.copy(
+                            running = false,
+                            turnStartedAt = null,
+                            focusText = if (it.focusText == "正在压缩上下文…") null else it.focusText,
+                        )
+                    }
+                }
+            }
             return
         }
         send(key, "/compact")

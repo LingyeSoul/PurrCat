@@ -7052,6 +7052,22 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         let bridgedDuringTurn = false;
         let terminalEvent;
         const turnStartMs = Date.now();
+        const isCompactCommand = text.trim().toLowerCase().startsWith("/compact");
+        let compactNoticeSent = false;
+        const emitCompactNotice = reason => {
+          if (!isCompactCommand || compactNoticeSent) return;
+          compactNoticeSent = true;
+          const cancelled = reason === "cancelled";
+          notify("agent/event", {
+            agentId: m.id,
+            sessionId: record.id,
+            turnId,
+            kind: "notice",
+            text: cancelled ? "上下文压缩已取消" : "上下文已完成压缩",
+            error: false,
+            compact: true,
+          });
+        };
         try {
           if (turn.cancelled) {
             stopReason = "cancelled";
@@ -7310,7 +7326,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     if (softErr && typeof softErr.trimmedReplyText === "string") {
                       replyText = softErr.trimmedReplyText;
                     }
-                    const silentEmpty = !softErr && stopReason === "end_turn" && !replyText.trim() && turn.toolMap.size === 0 && turn.planMap.size === 0 && !(turn.planSteps?.length > 0);
+                    const silentEmpty = !isCompactCommand && !softErr && stopReason === "end_turn" && !replyText.trim() && turn.toolMap.size === 0 && turn.planMap.size === 0 && !(turn.planSteps?.length > 0);
                     if (softErr) {
                       const err = new Error(softErr.message);
                       err.retryable = Boolean(softErr.retryable);
@@ -7538,7 +7554,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const effectiveWindow = turn.contextWindow || driverContextUsage?.size || providerContextWindow(params.provider, record.model) || inferModelContextWindow(record.model, Boolean(params.provider?.id));
           if (effectiveWindow > 0) record.lastContextWindow = effectiveWindow;
           const effectiveContextUsed = turn.usageEnd ?? driverContextUsage?.used ?? null;
-          const isCompactCommand = text.trim().toLowerCase().startsWith("/compact");
+          if (isCompactCommand) emitCompactNotice(stopReason);
           // Antigravity 1.5.15+ 在 ACP 与 Stream-JSON/自定义服务商下均原生支持前导 /compact，上下文占用达到 85% 自动触发压缩。
           if (
             isAgyPrompt &&
@@ -7843,6 +7859,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           }
           const failAt = Date.now();
           if (turn.cancelled) {
+            if (isCompactCommand) emitCompactNotice("cancelled");
             if (!replySaved && Array.isArray(turn.timelineOrder) && turn.timelineOrder.length > 0) {
               const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs, {cancelled: true});
               replySaved = persistedPartial.replySaved;
@@ -7997,6 +8014,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           await drv.switchSession(record.remoteSessionId).catch(() => {});
         }
         const res = await drv.compact(params.instructions || null);
+        if (!activeTurns.has(key)) {
+          notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "notice", text: "Pi 已完成上下文压缩", error: false, compact: true});
+        }
         return {ok: true, native: true, result: res ?? {}};
       }
       return await handleRequest("sessions/prompt", {

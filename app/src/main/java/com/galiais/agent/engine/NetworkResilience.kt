@@ -464,6 +464,22 @@ fun isMidTurnTraceNotice(notice: TimelineItem.Notice): Boolean {
     return trimmed.startsWith("后台任务")
 }
 
+/** Context compaction result notices belong to the completed operation and stay visible outside the collapsed trace. */
+internal fun isContextCompactionNotice(notice: TimelineItem.Notice): Boolean {
+    val text = notice.text.trim()
+    if (text.isEmpty()) return false
+    return text.startsWith("上下文已完成压缩") ||
+        text.startsWith("上下文已压缩") ||
+        text.startsWith("上下文已自动压缩") ||
+        text.startsWith("上下文压缩已取消") ||
+        text.startsWith("上下文压缩失败") ||
+        text.startsWith("上下文自动压缩失败") ||
+        text.startsWith("自动压缩未完成") ||
+        text.startsWith("压缩上下文失败") ||
+        text.endsWith("已完成上下文压缩") ||
+        text.equals("Compacted", ignoreCase = true)
+}
+
 /**
  * 扫描最后一个回合或全部回合：
  * 1) 移除纯合成中断/空响应占位 `AgentMessage`；

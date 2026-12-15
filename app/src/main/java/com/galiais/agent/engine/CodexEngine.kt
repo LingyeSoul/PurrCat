@@ -83,6 +83,7 @@ class CodexEngine(
     private val recentlyEndedTurns = mutableMapOf<String, Long>()
     /** 记录每个线程（含子代理线程）真实使用的自定义服务商 ID，杜绝走本地网关的线程被重复记成 official_codex。 */
     private val threadProviderIds = mutableMapOf<String, String>()
+    private var lastCompactionNoticeAt: Pair<String, Long>? = null
     /** 记录显式非默认沙箱模式（例如总控规划器/审校者的只读沙箱）。 */
     private val threadSandboxModes = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 按线程串行化网关路由与模型选项变更，避免 setProvider 与 setServiceTier/setEffort 并发覆盖。 */
@@ -107,6 +108,15 @@ class CodexEngine(
     val loginFlow: StateFlow<CodexLoginFlowState?> = loginFlowMutable.asStateFlow()
 
     private fun key(threadId: String) = ConversationKey(kind, threadId)
+
+    private fun notifyCompactionFinished(key: ConversationKey, text: String) {
+        val now = System.currentTimeMillis()
+        val last = lastCompactionNoticeAt
+        if (last != null && last.first == key.id && now - last.second < 2_000L) return
+        lastCompactionNoticeAt = key.id to now
+        repo.notify(text)
+    }
+
     private suspend fun call(method: String, params: JSONObject? = null): JSONObject {
         if (method == "thread/start" || method == "thread/resume" || method == "thread/fork") {
             settings.codexSearchRoute?.let { params?.put("useSearchMcp", it == "mcp") }
@@ -2859,6 +2869,7 @@ class CodexEngine(
             }
             "thread/compacted" -> threadKey?.let { key ->
                 repo.upsertItem(key, TimelineItem.Notice("compacted-" + newId(), "上下文已完成压缩"))
+                notifyCompactionFinished(key, "上下文已完成压缩")
                 repo.update(key) { if (it.activeTurnId == null) it.copy(running = false, turnStartedAt = null) else it }
             }
             "item/fileChange/patchUpdated" -> threadKey?.let { key ->
@@ -3164,6 +3175,9 @@ class CodexEngine(
                     inFlightStreamItemIds[key.id]?.remove(merged.id)
                 }
                 repo.upsertItem(key, merged)
+                if (event.method == "item/completed" && merged is TimelineItem.Notice && isContextCompactionNotice(merged)) {
+                    notifyCompactionFinished(key, merged.text)
+                }
                 if (event.method == "item/completed" && (merged is TimelineItem.Reasoning || merged is TimelineItem.AgentMessage)) {
                     repo.update(key) { st ->
                         val deduped = deduplicateTurnReasoningAndReplies(st.items)

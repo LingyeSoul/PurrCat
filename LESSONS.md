@@ -4,6 +4,15 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 手动压缩上下文后没有完成提示
+
+2026-12-15 用模拟 ACP 代理复现。向 Agent 发送 `/compact` 后，代理正常返回空正文，Hub 却把空响应当成连接中断连续重试，既不结束轮次也不发送完成通知；Android 侧 Antigravity、OMP、OpenCode 没有完成提示，Pi 的重复提示被同轮文本去重吞掉，Codex 与 Pi 的提示又随上一轮轨迹折叠而不可见。旧测试只覆盖压缩命令解析和 Pi 原生接口，没有从用户入口验证完成反馈。
+
+手动 `/compact` 的空响应不再触发网络重试，Hub 在成功或取消时发送带 `compact` 标记的完成通知，Pi 原生压缩返回后也发送同一类通知；Android 收到通知后显示完成提示并保留可重复的时间线通知，同时在时间线中把轮末压缩结果放到折叠轨迹之外。开始反馈提前到调用适配器之前，运行中的会话拒绝再次压缩，Claude 的本地命令输出与空完成事件补齐兜底提示。
+
+- Node `tools/test-acp-thought-continuity.mjs`
+- JVM `ChatInteractionSuiteTest.terminal compaction notice stays visible after completed turn`
+
 ## OMP 与 OpenCode 原生配置入口报未知 Agent
 
 2026-12-14 对照运行端路径与 Hub 实测复现。Agent 管理详情里的原生配置入口对所有引擎开放，但 `agent-config.mjs` 的规格表只有 Codex、Claude Code、Antigravity 和 Pi，OMP 与 OpenCode（含遗留 `opencode` 别名）点击后返回「未知 Agent」，配置变更检查也因相同校验失败被静默忽略。旧测试只遍历前四种引擎，没有覆盖新增 ACP 引擎及其配置文件树。Hub 的重载入口还把 OMP/OpenCode 排除在释放实例白名单之外，配置页的「重启 Agent」无法生效。
