@@ -83,7 +83,7 @@ private val settingsSearchCatalog = listOf(
         "environment", "env", "PATH", "变量", "别名", "alias", "Git", ".env", "工具链路径",
     )),
     SettingsSearchEntry("settings/toolchains", "工具链中心", "协作与环境", listOf(
-        "toolchain", "APT", "编译器", "compiler", "SDK", "依赖", "dependency", "Ubuntu", "交叉编译", "Java", "Kotlin", "Node", "Python", "Rust",
+        "toolchain", "APT", "编译器", "compiler", "SDK", "NDK", "Android", "依赖", "dependency", "Ubuntu", "交叉编译", "Java", "Kotlin", "Node", "Python", "Rust",
     )),
     SettingsSearchEntry("tab/ssh", "SSH 工作台", "协作与环境", listOf(
         "SSH", "隧道", "tunnel", "SFTP", "密钥", "key", "终端", "terminal", "远程", "主机", "服务器", "文件传输",

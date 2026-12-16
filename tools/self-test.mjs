@@ -4671,14 +4671,14 @@ async function testToolchainAndDepsHub() {
     const profText = fs.readFileSync(prof.profilePath, "utf8");
     assert.ok(profText.includes("GOROOT="), "toolchain-profile.sh must export GOROOT");
 
-    // 2. 全量工具链与 7 大 SDK 检测（16 套元数据）、Android SDK 自动接管与包名参数注入拦截
+    // 2. 全量工具链与 8 大 SDK 检测（17 套元数据）、Android SDK 自动接管与包名参数注入拦截
     const fakeAndroidSdk = path.join(tmpHome, "android-sdk");
     fs.mkdirSync(path.join(fakeAndroidSdk, "platforms", "android-36"), {recursive: true});
     fs.mkdirSync(path.join(fakeAndroidSdk, "build-tools", "36.0.0"), {recursive: true});
     const listed = await tcMod.listToolchains(tmpHome, {baseEnv: {...process.env, ANDROID_HOME: fakeAndroidSdk, ANDROID_SDK_ROOT: fakeAndroidSdk}});
     assert.equal(listed.ok, true);
-    assert.equal(listed.toolchains.length, 16);
-    assert.equal(listed.toolchains.filter(t => t.category === "sdk").length, 7);
+    assert.equal(listed.toolchains.length, 17);
+    assert.equal(listed.toolchains.filter(t => t.category === "sdk").length, 8);
     const androidSdkItem = listed.toolchains.find(t => t.id === "android-sdk");
     assert.equal(androidSdkItem?.installed, false, "Empty SDK directories are not an installed SDK");
     assert.deepEqual(androidSdkItem?.installedVersions, []);
@@ -4699,7 +4699,7 @@ async function testToolchainAndDepsHub() {
     fs.mkdirSync(path.join(tmpProj, "gradle", "wrapper"), {recursive: true});
     fs.writeFileSync(path.join(tmpProj, "gradle", "wrapper", "gradle-wrapper.properties"), "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.1.0-bin.zip\n", "utf8");
     fs.mkdirSync(path.join(tmpProj, "app"), {recursive: true});
-    fs.writeFileSync(path.join(tmpProj, "app", "build.gradle.kts"), "android { compileSdk = 36 }\n", "utf8");
+    fs.writeFileSync(path.join(tmpProj, "app", "build.gradle.kts"), "android { compileSdk = 36; ndkVersion = \"31.0.16996043\" }\n", "utf8");
     fs.writeFileSync(path.join(tmpProj, "pom.xml"), "<project></project>\n", "utf8");
     fs.writeFileSync(path.join(tmpProj, "pubspec.yaml"), "name: demo\n", "utf8");
     fs.writeFileSync(path.join(tmpProj, "Demo.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n", "utf8");
@@ -4724,6 +4724,7 @@ async function testToolchainAndDepsHub() {
     assert.ok(scanned.versionHints.some(h => h.toolchainId === "dotnet" && h.required === "10.0.404"));
     assert.ok(scanned.versionHints.some(h => h.toolchainId === "gradle" && h.required === "9.1.0"));
     assert.ok(scanned.versionHints.some(h => h.toolchainId === "android-sdk" && h.required === "android-36"));
+    assert.ok(scanned.versionHints.some(h => h.toolchainId === "android-ndk" && h.required === "31.0.16996043"));
     assert.ok(scanned.versionHints.some(h => h.toolchainId === "dart" && h.required === "3.14.1"));
     assert.equal(scanned.ecosystems.find(e => e.ecosystem === "node").lockfile, "package-lock.json");
     assert.equal(scanned.ecosystems.find(e => e.ecosystem === "go").lockfile, "go.sum");

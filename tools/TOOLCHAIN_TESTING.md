@@ -20,13 +20,15 @@ A smaller run can select tools, for example:
 ```sh
 node tools/test-toolchain-live.mjs node
 node tools/test-toolchain-live.mjs java android-sdk gradle
+node tools/test-toolchain-live.mjs android-ndk
 ```
 
 The live matrix covers Go, Node/npm, Zig, Temurin JDK, Python/uv, Rust/rustup,
-pnpm, Bun, Android SDK, Gradle, Kotlin, Maven, .NET, Dart, and WASI SDK. Health
-checks must resolve to the new installation. Python additionally imports SSL,
+pnpm, Bun, Android SDK, Android NDK, Gradle, Kotlin, Maven, .NET, Dart, and WASI SDK.
+Health checks must resolve to the new installation. Python additionally imports SSL,
 LZMA, and SQLite; Node runs npm and verifies the generated shell profile; .NET
-creates a console project to check ICU availability.
+creates a console project to check ICU availability. Android NDK verifies the
+selected host-native clang and CMake toolchain.
 
 The November 29, 2026 ARM64 audit passed all 15 download installations after
 repair. A separate Android application built successfully with AGP 9.5.3,
@@ -41,11 +43,15 @@ through its own launcher. Rebuild payloads with `bash tools/build-installer-tool
 arm64 amd64`, and update the payload size/hash in `runtime/components.json` before
 building an APK. Never write through a development symlink to an installed payload.
 
-Google's current Linux Android CLI, platform-tools, NDK, and SDK CMake packages
-contain x86_64 executables. ARM64 uses the Java SDK Manager revision 19 and pinned,
-verified ARM64 build tools. Unsupported native components are excluded from the
-ARM64 picker. A Gradle-downloaded x86_64 platform-tools directory is not added to
-ARM64 PATH. Marking an API as preferred does not change a project's `compileSdk`.
+Google's current Linux Android SDK CLI, platform-tools, and SDK CMake packages
+contain x86_64 executables; stable NDK releases also target x86_64 hosts. ARM64 uses
+the Java SDK Manager revision 19 and pinned, verified ARM64 build tools. Android NDK
+support is provided by the dedicated `android-ndk` entry, which selects the official
+linux-aarch64 archive (currently r31 beta1), validates the extracted clang and CMake
+toolchain locally, and exports `ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT` plus PATH.
+Unsupported SDK extras remain excluded from the ARM64 picker. A Gradle-downloaded
+x86_64 platform-tools directory is not added to ARM64 PATH. Marking an API as
+preferred does not change a project's `compileSdk`.
 
 The x86_64 installer payload was rebuilt and its archive and ELF architecture
 checked; no x86_64 execution or full x86_64 APK build was performed on the ARM64

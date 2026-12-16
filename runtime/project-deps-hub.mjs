@@ -233,10 +233,25 @@ async function collectVersionHints(dir) {
     const gm = /gradle-(\d+\.\d+(?:\.\d+)?)-(?:bin|all)\.zip/.exec(gradleWrap);
     if (gm) addHint("gradle", gm[1], "gradle-wrapper.properties");
   }
+  let compileSdkHintAdded = false;
+  let ndkHintAdded = false;
   for (const gf of [path.join("app", "build.gradle.kts"), path.join("app", "build.gradle"), "build.gradle.kts", "build.gradle"]) {
     const txt = await readTrim(gf);
-    const cm = /compileSdk(?:Version)?\s*[=(]?\s*(\d{2})/.exec(txt);
-    if (cm) { addHint("android-sdk", `android-${cm[1]}`, gf.replace(/\\/g, "/")); break; }
+    if (!compileSdkHintAdded) {
+      const cm = /compileSdk(?:Version)?\s*[=(]?\s*(\d{2})/.exec(txt);
+      if (cm) {
+        addHint("android-sdk", `android-${cm[1]}`, gf.replace(/\\/g, "/"));
+        compileSdkHintAdded = true;
+      }
+    }
+    if (!ndkHintAdded) {
+      const nd = /ndkVersion\s*(?:=\s*)?["']([0-9]+(?:\.[0-9]+){1,3})["']/.exec(txt);
+      if (nd) {
+        addHint("android-ndk", nd[1], gf.replace(/\\/g, "/"));
+        ndkHintAdded = true;
+      }
+    }
+    if (compileSdkHintAdded && ndkHintAdded) break;
   }
   return hints;
 }

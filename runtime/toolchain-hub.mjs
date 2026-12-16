@@ -74,6 +74,12 @@ export const TOOLCHAIN_CATALOG = [
     probe: {cmd: "sdkmanager", args: ["--version"]}, binSubdir: "cmdline-tools/latest/bin",
   },
   {
+    id: "android-ndk", name: "Android NDK", category: "sdk", rootless: true, multiVersion: true,
+    summary: "Google 官方 Android NDK 多版本，ARM64 使用原生工具链，支持 clang、CMake 与 ndk-build",
+    binaries: ["clang", "ndk-build"], approxSizeMB: 687,
+    probe: {cmd: "clang", args: ["--version"]}, binSubdir: `toolchains/llvm/prebuilt/${androidNdkPrebuiltDir()}/bin`,
+  },
+  {
     id: "gradle", name: "Gradle", category: "sdk", rootless: true, multiVersion: true, requiresJdk: true,
     summary: "JVM / Android 构建系统，支持 7.x / 8.x / 9.x 官方历史版本并存与 SHA-256 校验",
     binaries: ["gradle"], approxSizeMB: 135,
@@ -192,6 +198,87 @@ export function detectAndroidSdkHome(home, baseEnv = process.env) {
     if (cand && fss.existsSync(cand)) return cand;
   }
   return path.join(home, "android-sdk");
+}
+
+function androidNdkPrebuiltDir() {
+  return process.arch === "arm64" ? "linux-arm64" : "linux-x86_64";
+}
+
+function parseAndroidNdkRevision(text) {
+  const base = /^Pkg\.BaseRevision\s*=\s*(\S+)/m.exec(text)?.[1]?.trim() || "";
+  if (base) return base;
+  const revision = /^Pkg\.Revision\s*=\s*(\S+)/m.exec(text)?.[1]?.trim() || "";
+  return /^\d+(?:\.\d+){1,3}/.exec(revision)?.[0] || "";
+}
+
+async function probeAndroidNdkRoot(root, version, env) {
+  const invalid = {ok: false, clangPath: "", releaseName: "", baseRevision: "", clangVersion: ""};
+  if (!fss.existsSync(root)) return invalid;
+  const props = await fs.readFile(path.join(root, "source.properties"), "utf8").catch(() => "");
+  if (!props) return invalid;
+  const baseRevision = parseAndroidNdkRevision(props);
+  if (!baseRevision || baseRevision !== version) return invalid;
+  const releaseName = /^Pkg\.ReleaseName\s*=\s*(\S+)/m.exec(props)?.[1]?.trim() || "";
+  const clangPath = path.join(root, "toolchains", "llvm", "prebuilt", androidNdkPrebuiltDir(), "bin", "clang");
+  const cmakeToolchain = path.join(root, "build", "cmake", "android.toolchain.cmake");
+  if (!fss.existsSync(clangPath) || !fss.existsSync(cmakeToolchain)) return invalid;
+  const output = await execFileAsync(clangPath, ["--version"], {env, timeout: 8000})
+    .then(r => `${r.stdout || ""}\n${r.stderr || ""}`).catch(() => "");
+  const match = /clang version\s+([^\s]+)/i.exec(output);
+  if (!match) return invalid;
+  return {ok: true, clangPath, releaseName, baseRevision, clangVersion: match[1]};
+}
+
+async function inspectAndroidNdk(home, env) {
+  const sdkHome = detectAndroidSdkHome(home, env);
+  const ndkRoot = path.join(sdkHome, "ndk");
+  const dirs = fss.existsSync(ndkRoot)
+    ? (await fs.readdir(ndkRoot, {withFileTypes: true}).catch(() => []))
+      .filter(d => d.isDirectory() && VALID_VERSION(d.name))
+      .map(d => d.name)
+    : [];
+  const probes = await Promise.all(dirs.map(async version => {
+    const root = path.join(ndkRoot, version);
+    const probe = await probeAndroidNdkRoot(root, version, env);
+    return probe.ok ? {...probe, version, root} : null;
+  }));
+  const valid = probes.filter(Boolean).sort((a, b) => b.version.localeCompare(a.version, undefined, {numeric: true}));
+  const link = path.join(toolchainsRoot(home), "android-ndk", "current");
+  const linked = await fs.readlink(link).catch(() => "");
+  const linkedVersion = path.basename(linked);
+  const activeVersion = valid.some(v => v.version === linkedVersion) ? linkedVersion : "";
+  const chosen = valid.find(v => v.version === activeVersion) || valid[0];
+  const diskBytes = valid.length ? (await Promise.all(valid.map(v => dirSizeBytes(v.root, 5)))).reduce((sum, bytes) => sum + bytes, 0) : 0;
+  const parts = [];
+  if (valid.length) parts.push(`NDK ${activeVersion || valid[0].version}`);
+  if (chosen?.releaseName) parts.push(chosen.releaseName);
+  if (chosen?.clangVersion) parts.push(`clang ${chosen.clangVersion}`);
+  return {installed: valid.length > 0, sdkHome, ndkRoot, versions: valid.map(v => v.version), activeVersion, version: parts.join(" · "), clangPath: chosen?.clangPath || "", diskBytes};
+}
+
+async function setAndroidNdkActive(home, targetDir) {
+  const base = path.join(toolchainsRoot(home), "android-ndk");
+  await fs.mkdir(base, {recursive: true, mode: 0o700});
+  const link = path.join(base, "current");
+  const temp = `${link}.${randomUUID()}.tmp`;
+  try {
+    await fs.symlink(targetDir, temp);
+    await fs.rename(temp, link);
+  } finally {
+    await fs.rm(temp, {force: true});
+  }
+}
+
+async function recordAndroidLicense(sdkHome, licenseId, licenseHash) {
+  if (!licenseId || !licenseHash) return;
+  if (!/^[A-Za-z0-9._-]+$/.test(licenseId) || !/^[a-f0-9]{40}$/i.test(licenseHash)) {
+    throw new Error("Android license metadata is invalid");
+  }
+  const dir = path.join(sdkHome, "licenses");
+  await fs.mkdir(dir, {recursive: true});
+  const file = path.join(dir, licenseId);
+  const previous = await fs.readFile(file, "utf8").catch(() => "");
+  if (!previous.split(/\s+/).includes(licenseHash)) await fs.appendFile(file, "\n" + licenseHash + "\n");
 }
 
 async function inspectAndroidSdk(home, env) {
@@ -326,6 +413,19 @@ export function buildManagedToolchainEnv(home, baseEnv = process.env, mirrorCfg 
     for (const sub of ["arm64-tools", path.join("cmdline-tools", "latest", "bin"), ...(process.arch === "arm64" ? [] : ["platform-tools"])]) {
       const p = path.join(androidSdk, sub);
       if (fss.existsSync(p)) extraBins.push(p);
+    }
+  }
+  const ndkActive = resolveActiveRoot("android-ndk");
+  let ndkRoot = "";
+  if (ndkActive && fss.existsSync(ndkActive)) {
+    try { ndkRoot = fss.realpathSync(ndkActive); } catch { ndkRoot = ndkActive; }
+  }
+  if (ndkRoot) {
+    const ndkBin = path.join(ndkRoot, "toolchains", "llvm", "prebuilt", androidNdkPrebuiltDir(), "bin");
+    if (fss.existsSync(path.join(ndkBin, "clang"))) {
+      env.ANDROID_NDK_HOME = ndkRoot;
+      env.ANDROID_NDK_ROOT = ndkRoot;
+      extraBins.push(ndkBin);
     }
   }
   const gradleRoot = resolveActiveRoot("gradle");
@@ -579,6 +679,20 @@ export async function listToolchains(home, {hasHostAptBridge = false, baseEnv = 
         managed: info.installed,
         diskBytes,
         canUninstall: info.platforms.length > 0,
+      };
+    }
+    if (spec.id === "android-ndk") {
+      const info = await inspectAndroidNdk(home, mergedEnv);
+      return {
+        ...spec,
+        installed: info.installed,
+        version: info.version,
+        activeVersion: info.activeVersion,
+        installedVersions: info.versions,
+        binPath: info.clangPath,
+        managed: info.installed,
+        diskBytes: info.diskBytes,
+        canUninstall: info.installed,
       };
     }
     let probe;
@@ -1195,12 +1309,7 @@ export async function installToolchain({
           }
           assertNotAborted();
           await replaceDirectory(source, target);
-          if (pkg.licenseId && pkg.licenseHash) {
-            await fs.mkdir(path.join(sdkHome, "licenses"), {recursive: true});
-            const licenseFile = path.join(sdkHome, "licenses", pkg.licenseId);
-            const previous = await fs.readFile(licenseFile, "utf8").catch(() => "");
-            if (!previous.split(/\s+/).includes(pkg.licenseHash)) await fs.appendFile(licenseFile, "\n" + pkg.licenseHash + "\n");
-          }
+          await recordAndroidLicense(sdkHome, pkg.licenseId, pkg.licenseHash);
         } finally {
           await fs.rm(archive, {force: true});
           await fs.rm(stage, {recursive: true, force: true});
@@ -1251,6 +1360,43 @@ export async function installToolchain({
         const st = await readJsonSafe(statePath(home), {active: {}});
         st.active = {...(st.active || {}), "android-sdk": resolvedVer};
         await writeJsonAtomic(statePath(home), st);
+      }
+    } else if (id === "android-ndk") {
+      const sdkHome = detectAndroidSdkHome(home, env);
+      const ndkDir = path.join(sdkHome, "ndk");
+      const targetDir = path.join(ndkDir, resolvedVer);
+      const archivePath = path.join(ndkDir, `.ndk-${resolvedVer}-${randomUUID().slice(0, 6)}.zip.part`);
+      const ndkStage = path.join(ndkDir, `.ndk-stage-${resolvedVer}-${randomUUID().slice(0, 6)}`);
+      await fs.mkdir(ndkDir, {recursive: true});
+      emit(10, `正在连接并下载 Android NDK ${resolvedVer}…`, {phase: "download"});
+      try {
+        await download(dl.url, archivePath, {
+          expectedBytes: dl.sizeBytes || (spec.approxSizeMB * 1024 * 1024),
+          fallbackUrls: dl.fallbackUrls || [],
+          progressStart: 10,
+          progressEnd: 72,
+          label: `正在下载 Android NDK ${resolvedVer}`,
+        });
+        assertNotAborted();
+        emit(75, "正在校验 Android NDK 安装包完整性…", {phase: "verify"});
+        await verifyArchive(archivePath, dl, network, {androidRepository: true});
+        assertNotAborted();
+        emit(80, `正在解压 Android NDK ${resolvedVer}…`, {phase: "extract"});
+        await fs.mkdir(ndkStage, {recursive: true});
+        await extractZip(archivePath, ndkStage, env, opKey);
+        const entries = await fs.readdir(ndkStage);
+        const extractedRoot = entries.length === 1 && (await fs.stat(path.join(ndkStage, entries[0]))).isDirectory()
+          ? path.join(ndkStage, entries[0]) : ndkStage;
+        emit(88, `正在验证 Android NDK ${resolvedVer} 本机原生工具链…`);
+        const checked = await probeAndroidNdkRoot(extractedRoot, resolvedVer, env);
+        if (!checked.ok) throw new Error(`Android NDK ${resolvedVer} 不包含可在本机 ${process.arch} 直接执行的 clang 与 CMake 工具链`);
+        assertNotAborted();
+        await replaceDirectory(extractedRoot, targetDir);
+        await recordAndroidLicense(sdkHome, dl.licenseId, dl.licenseHash);
+        if (setDefault) await setAndroidNdkActive(home, targetDir);
+      } finally {
+        await fs.rm(archivePath, {force: true}).catch(() => {});
+        await fs.rm(ndkStage, {recursive: true, force: true}).catch(() => {});
       }
     } else if (id === "rust") {
       const rustDir = path.join(root, "rust");
@@ -1536,6 +1682,12 @@ async function useVersion({home, id, version, hasHostAptBridge = false, baseEnv 
     const st = await readJsonSafe(statePath(home), {active: {}});
     st.active = {...(st.active || {}), "android-sdk": ver};
     await writeJsonAtomic(statePath(home), st);
+  } else if (id === "android-ndk") {
+    const sdkHome = detectAndroidSdkHome(home, env);
+    const targetDir = path.join(sdkHome, "ndk", ver);
+    const checked = await probeAndroidNdkRoot(targetDir, ver, env);
+    if (!checked.ok) throw new Error(`未在 ${targetDir} 找到可在本机执行的 Android NDK ${ver}`);
+    await setAndroidNdkActive(home, targetDir);
   } else if (id === "rust") {
     const rustupBin = path.join(toolchainsRoot(home), "rust", "cargo", "bin", "rustup");
     await execFileAsync(rustupBin, ["default", ver], {env, timeout: 15_000});
@@ -1574,6 +1726,17 @@ async function uninstallVersion({home, id, version = "", hasHostAptBridge = fals
       const sdkHome = detectAndroidSdkHome(home, env);
       if (!/^android-\d+$/.test(ver)) throw new Error("无效的 Android API 版本");
       await fs.rm(path.join(sdkHome, "platforms", ver), {recursive: true, force: true});
+    } else if (id === "android-ndk") {
+      const sdkHome = detectAndroidSdkHome(home, env);
+      const targetDir = path.join(sdkHome, "ndk", ver);
+      await fs.rm(targetDir, {recursive: true, force: true});
+      const link = path.join(root, "android-ndk", "current");
+      const linked = await fs.readlink(link).catch(() => "");
+      if (linked && path.resolve(linked) === path.resolve(targetDir)) {
+        await fs.rm(link, {force: true});
+        const info = await inspectAndroidNdk(home, env);
+        if (info.versions.length > 0) await setAndroidNdkActive(home, path.join(sdkHome, "ndk", info.versions[0]));
+      }
     } else if (id === "rust") {
       const rustupBin = path.join(root, "rust", "cargo", "bin", "rustup");
       await execFileAsync(rustupBin, ["toolchain", "uninstall", ver], {env, timeout: 30_000});
@@ -1611,6 +1774,7 @@ async function uninstallVersion({home, id, version = "", hasHostAptBridge = fals
     }
   } else {
     if (id === "android-sdk") throw new Error("请指定要移除的 Android SDK API 版本，例如 android-35，避免误删整个 android-sdk 目录");
+    if (id === "android-ndk") throw new Error("请指定要移除的 Android NDK 版本，例如 31.0.16996043，避免误删整个 ndk 目录");
     await fs.rm(path.join(root, id), {recursive: true, force: true});
     if (id === "java") await fs.rm(path.join(root, "jdk"), {recursive: true, force: true});
   }

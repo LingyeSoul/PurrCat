@@ -275,13 +275,32 @@ async function fetchBunVersions() {
 
 function xmlValue(xml, tag) { return new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`).exec(xml)?.[1]?.trim() || ""; }
 
-export function parseAndroidRepository(xml) {
+function androidHostArch() {
+  if (process.arch === "arm64") return "aarch64";
+  if (process.arch === "x64") return "x64";
+  throw new Error(`不支持的 Android 主机架构：${process.arch}`);
+}
+
+function selectAndroidArchive(body, id, config) {
+  const requireExplicitArch = config.requireExplicitNdkArch && id.startsWith("ndk;");
+  const archives = [...body.matchAll(/<archive>([\s\S]*?)<\/archive>/g)].map(m => m[1]);
+  return archives.find(archive => {
+    const hostOs = xmlValue(archive, "host-os");
+    if (hostOs && hostOs !== "linux") return false;
+    const arch = xmlValue(archive, "host-arch");
+    if (arch) return arch === config.hostArch;
+    return !requireExplicitArch;
+  });
+}
+
+function parseAndroidPackages(xml, config) {
   const packages = new Map();
   for (const match of xml.matchAll(/<remotePackage\s+path="([^"]+)"[^>]*>([\s\S]*?)<\/remotePackage>/g)) {
     const [, id, body] = match;
-    if (/obsolete="true"/.test(match[0].split(">")[0]) || /<channelRef ref="channel-[1-9]/.test(body)) continue;
-    const archives = [...body.matchAll(/<archive>([\s\S]*?)<\/archive>/g)].map(m => m[1]);
-    const archive = archives.find(a => !xmlValue(a, "host-os") || xmlValue(a, "host-os") === "linux");
+    if (/obsolete="true"/.test(match[0].split(">")[0])) continue;
+    const channelNumber = Number(/<channelRef ref="channel-(\d+)"/.exec(body)?.[1] || 0);
+    if (channelNumber > 1 || (!config.includePreview && channelNumber > 0)) continue;
+    const archive = selectAndroidArchive(body, id, config);
     if (!archive) continue;
     const filename = xmlValue(archive, "url");
     if (!filename || !/^[A-Za-z0-9._-]+$/.test(filename)) continue;
@@ -296,17 +315,30 @@ export function parseAndroidRepository(xml) {
       .replace(/\r\n?/g, "\n").replace(/(?<=\s)[ \t]*/g, "").replace(/(?<!\n)\n(?!\n)/g, " ").replace(/ +/g, " ").trim();
     packages.set(id, {id, url: `https://dl.google.com/android/repository/${filename}`, filename,
       ...(checksum ? {[checksum[1]]: checksum[2]} : {}), sizeBytes: Number(xmlValue(archive, "size")),
-      licenseId, licenseHash: licenseText ? createHash("sha1").update(licenseText).digest("hex") : ""});
+      licenseId, licenseHash: licenseText ? createHash("sha1").update(licenseText).digest("hex") : "",
+      channel: channelNumber === 0 ? "stable" : channelNumber === 1 ? "beta" : "preview"});
   }
   return packages;
 }
 
-async function androidRepository() {
-  return parseAndroidRepository(await fetchText("https://dl.google.com/android/repository/repository2-3.xml"));
+export function parseAndroidRepository(xml, options = {}) {
+  return parseAndroidPackages(xml, {
+    includePreview: options.includePreview === true,
+    hostArch: options.hostArch ?? androidHostArch(),
+    requireExplicitNdkArch: options.requireExplicitNdkArch === true,
+  });
+}
+
+async function androidRepository(options) {
+  return parseAndroidRepository(await fetchText("https://dl.google.com/android/repository/repository2-3.xml"), {
+    includePreview: options?.includePreview === true,
+    hostArch: androidHostArch(),
+    requireExplicitNdkArch: process.arch === "arm64",
+  });
 }
 
 async function fetchAndroidSdkVersions() {
-  const packages = await androidRepository();
+  const packages = await androidRepository({includePreview: false});
   // Google CLI 23 replaced sdkmanager with a native x86_64 launcher.
   // Revision 19 is a Java launcher compatible with Linux ARM64.
   const cmd = packages.get(process.arch === "arm64" ? "cmdline-tools;19.0" : "cmdline-tools;latest");
@@ -317,14 +349,34 @@ async function fetchAndroidSdkVersions() {
     cmdlineToolsUrl: cmd.url, buildToolsVersion: bts.find(v => v === version.replace("android-", "") + ".0.0") || bts.find(v => v.startsWith(version.replace("android-", "") + ".")) || bts[0] || ""}));
 }
 
+async function fetchAndroidNdkVersions() {
+  const packages = await androidRepository({includePreview: true});
+  const stable = [];
+  const beta = [];
+  for (const pkg of packages.values()) {
+    if (!pkg.id.startsWith("ndk;")) continue;
+    const version = pkg.id.slice("ndk;".length);
+    if (!/^\d+(?:\.\d+){2}$/.test(version)) continue;
+    const {id, ...metadata} = pkg;
+    const entry = {...metadata, version, channel: pkg.channel === "beta" ? "beta" : "stable"};
+    (entry.channel === "beta" ? beta : stable).push(entry);
+  }
+  stable.sort((a, b) => b.version.localeCompare(a.version, undefined, {numeric: true}));
+  beta.sort((a, b) => b.version.localeCompare(a.version, undefined, {numeric: true}));
+  return [...stable, ...beta];
+}
+
 export async function resolveAndroidPackages({home, ids, dlNet, env = process.env, signal}) {
   return requests.run({config: dlNet ?? await readDownloadNetwork(home), env, signal}, async () => {
-    const packages = await androidRepository();
+    const packages = await androidRepository({includePreview: ids.some(id => id.startsWith("ndk;"))});
     return ids.map(id => {
       const key = process.arch === "arm64" && id === "cmdline-tools;latest" ? "cmdline-tools;19.0" : id;
       const pkg = packages.get(key);
-      if (!pkg) throw new Error(`Android 上游未发布组件：${id}`);
-      if (process.arch === "arm64" && /^(platform-tools|ndk;|cmake;|emulator)/.test(id))
+      if (!pkg) {
+        if (id.startsWith("ndk;")) throw new Error(`Android NDK ${id} 未发布适用于本机 ${process.arch} 的官方包`);
+        throw new Error(`Android 上游未发布组件：${id}`);
+      }
+      if (process.arch === "arm64" && /^(platform-tools|cmake;|emulator)/.test(id))
         throw new Error(`Android 官方 ${id} 仅提供 x86_64 Linux 主机工具，无法在 ARM64 本机执行`);
       return {...pkg, id};
     });
@@ -568,6 +620,7 @@ async function fetchVersionIndex({home, id, dlNet, refresh}) {
     case "python": versions = defaultPythonVersions(); break;
     case "cpp-apt": versions = await fetchCppAptVersions(); break;
     case "android-sdk": versions = await fetchAndroidSdkVersions(); break;
+    case "android-ndk": versions = await fetchAndroidNdkVersions(); break;
     case "gradle": versions = await fetchGradleVersions(dlNet); break;
     case "kotlin": versions = await fetchKotlinVersions(dlNet); break;
     case "maven": versions = await fetchMavenVersions(dlNet); break;
@@ -615,6 +668,16 @@ async function resolveDownload({home, id, version, dlNet, env, signal}) {
   signal?.throwIfAborted();
   // 支持用户输入不在缓存列表中的精确历史版本号
   const clean = normalizedReq.replace(/^v|^go/, "");
+  if (id === "android-ndk") {
+    const packages = await androidRepository({includePreview: true});
+    const pkg = packages.get(`ndk;${clean}`);
+    if (!pkg) {
+      if (process.arch === "arm64") throw new Error(`Android NDK ${clean} 没有官方 linux-aarch64 包，无法在 ARM64 直接执行`);
+      throw new Error(`Android NDK 官方未发布 ${clean}`);
+    }
+    const {id: packageId, ...metadata} = pkg;
+    return {...metadata, version: packageId.slice("ndk;".length), channel: pkg.channel === "beta" ? "beta" : "stable"};
+  }
   const goArch = process.arch === "arm64" ? "arm64" : "amd64";
   const nodeArch = process.arch === "arm64" ? "arm64" : "x64";
   const gnuArch = process.arch === "arm64" ? "aarch64" : "x86_64";
@@ -693,7 +756,7 @@ async function resolveDownload({home, id, version, dlNet, env, signal}) {
   }
   if (id === "android-sdk") {
     const version = `android-${clean.replace(/^android-/, "")}`;
-    const pkg = (await androidRepository()).get(`platforms;${version}`);
+    const pkg = (await androidRepository({includePreview: false})).get(`platforms;${version}`);
     if (!pkg || !versions[0]?.buildToolsVersion) throw new Error(`无法解析 Android ${version} 的官方组件版本`);
     return {...versions[0], version};
   }

@@ -34,7 +34,7 @@ const env = {HOME: home, PATH: bin, LANG: 'C.UTF-8', TMPDIR: path.join(home, 'tm
 await fs.mkdir(env.TMPDIR);
 await saveDownloadNetwork({proxyMode: 'none'}, home);
 const ids = process.argv.slice(2);
-if (!ids.length) ids.push('go', 'node', 'zig', 'java', 'python', 'rust', 'pnpm', 'bun', 'android-sdk', 'gradle', 'kotlin', 'maven', 'dotnet', 'dart', 'wasi-sdk');
+if (!ids.length) ids.push('go', 'node', 'zig', 'java', 'python', 'rust', 'pnpm', 'bun', 'android-sdk', 'android-ndk', 'gradle', 'kotlin', 'maven', 'dotnet', 'dart', 'wasi-sdk');
 const report = {arch: process.arch, home, cleanPath: bin, results: []};
 await fs.writeFile(path.join(audit, 'environment.json'), JSON.stringify(env, null, 2));
 console.log(`Audit directory: ${audit}`);
@@ -55,6 +55,11 @@ for (const id of ids) {
     const executionEnv = {...env, ...buildManagedToolchainEnv(home, env).env};
     // These exercises catch missing runtime libraries that --version alone misses.
     if (id === 'python') await exec('python3', ['-c', 'import ssl,lzma,sqlite3; print("python stdlib OK")'], {env: executionEnv});
+    if (id === 'android-ndk') {
+      const clangPath = path.join(executionEnv.ANDROID_NDK_HOME || '', 'toolchains', 'llvm', 'prebuilt', process.arch === 'arm64' ? 'linux-arm64' : 'linux-x86_64', 'bin', 'clang');
+      const clangOut = await exec(clangPath, ['--version'], {env: executionEnv});
+      if (!/clang version/.test(clangOut.stdout + clangOut.stderr)) throw new Error('Android NDK clang probe failed');
+    }
     if (id === 'node') {
       await exec('npm', ['--version'], {env: executionEnv});
       const shell = await exec('sh', ['-c', '. "$HOME/.galiais/env/toolchain-profile.sh"; node --version; npm --version'], {env});

@@ -8,14 +8,34 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {downloadText, downloadCandidateUrls, downloadEnvironment, aptDownloadArgs, readDownloadNetwork, saveDownloadNetwork} from '../runtime/download-network.mjs';
 import {fetchAvailableVersions, parseAndroidRepository} from '../runtime/toolchain-versions.mjs';
-import {installToolchain, useToolchainVersion, uninstallToolchain, listToolchains, cancelActiveOperations, ensurePnpmBinaries} from '../runtime/toolchain-hub.mjs';
+import {installToolchain, useToolchainVersion, uninstallToolchain, listToolchains, cancelActiveOperations, ensurePnpmBinaries, buildManagedToolchainEnv} from '../runtime/toolchain-hub.mjs';
 import {runCompile, scanProjectDeps} from '../runtime/project-deps-hub.mjs';
 
 const exec = promisify(execFile);
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'galiais-installer-test-'));
-const env = {HOME: home, PATH: '/usr/bin:/bin:' + path.dirname(process.execPath), LANG: 'C.UTF-8'};
+const env = {
+  HOME: home,
+  PATH: path.join(home, 'bin') + ':/usr/bin:/bin:' + path.dirname(process.execPath),
+  LANG: 'C.UTF-8',
+  ANDROID_HOME: path.join(home, 'android-sdk'),
+  ANDROID_SDK_ROOT: path.join(home, 'android-sdk'),
+};
+async function findHostTool(name) {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    const candidate = path.join(dir, name);
+    try { await fs.access(candidate); return candidate; } catch {}
+  }
+  return '';
+}
+const hostUnzip = await findHostTool('unzip');
+const hostPython = await findHostTool('python3');
+await fs.mkdir(path.join(home, 'bin'), {recursive: true});
+await fs.mkdir(path.join(home, 'android-sdk'), {recursive: true});
+if (hostUnzip) await fs.symlink(hostUnzip, path.join(home, 'bin', 'unzip'));
+if (hostPython) await fs.symlink(hostPython, path.join(home, 'bin', 'python3'));
 const requests = [];
 let archive;
+let ndkArchive;
 let slowRequested;
 let holdDownload = false;
 const server = http.createServer((req, res) => {
@@ -33,6 +53,8 @@ const server = http.createServer((req, res) => {
     if (!holdDownload) res.end(archive.subarray(1));
   } else if (url.pathname.endsWith('.tar.gz')) {
     res.end(archive);
+  } else if (url.pathname === '/android-ndk-fixture.zip') {
+    res.end(ndkArchive);
   } else if (url.pathname === '/checksum') {
     res.end(createHash('sha256').update(archive).digest('hex') + '  tool.tar.gz\n');
   } else if (url.pathname === '/pnpm') {
@@ -127,6 +149,80 @@ try {
   assert.equal(android.size, 1);
   const licensed = parseAndroidRepository('<repository><license id="test-license">Terms\n  of use\n\nKeep  this.</license><remotePackage path="platforms;android-36"><uses-license ref="test-license"/><archives><archive><complete><url>platform.zip</url></complete></archive></archives></remotePackage></repository>');
   assert.equal(licensed.get('platforms;android-36').licenseHash, createHash('sha1').update('Terms of use\n\nKeep this.').digest('hex'), 'SDK license hashes must match the Android XML adapter');
+
+  const ndkXml = `<repository>
+    <remotePackage path="ndk;29.0.14206865"><channelRef ref="channel-0"/><archives><archive><host-os>linux</host-os><complete><url>ndk-r29-linux.zip</url><checksum type="sha1">${'b'.repeat(40)}</checksum></complete></archive></archives></remotePackage>
+    <remotePackage path="ndk;31.0.16996043"><channelRef ref="channel-1"/><archives>
+      <archive><host-os>linux</host-os><host-arch>x64</host-arch><complete><url>ndk-r31-x64.zip</url><checksum type="sha1">${'c'.repeat(40)}</checksum></complete></archive>
+      <archive><host-os>linux</host-os><host-arch>aarch64</host-arch><complete><url>ndk-r31-arm64.zip</url><checksum type="sha1">${'d'.repeat(40)}</checksum></complete></archive>
+    </archives></remotePackage></repository>`;
+  const stableRepo = parseAndroidRepository(ndkXml);
+  assert.ok(stableRepo.has('ndk;29.0.14206865'));
+  assert.equal(stableRepo.has('ndk;31.0.16996043'), false, 'Stable view must hide preview NDK packages');
+  const armRepo = parseAndroidRepository(ndkXml, {includePreview: true, hostArch: 'aarch64', requireExplicitNdkArch: true});
+  assert.equal(armRepo.has('ndk;29.0.14206865'), false, 'ARM64 must reject legacy NDK archives without host-arch');
+  assert.equal(armRepo.get('ndk;31.0.16996043').filename, 'ndk-r31-arm64.zip');
+  const x64Repo = parseAndroidRepository(ndkXml, {includePreview: true, hostArch: 'x64'});
+  assert.ok(x64Repo.has('ndk;29.0.14206865'), 'x64 accepts legacy Linux NDK packages');
+  assert.equal(x64Repo.get('ndk;31.0.16996043').filename, 'ndk-r31-x64.zip');
+
+  const prebuilt = process.arch === 'arm64' ? 'linux-arm64' : 'linux-x86_64';
+  const ndkZipPath = path.join(home, 'android-ndk-fixture.zip');
+  const zipScript = [
+    'import stat, sys, zipfile',
+    'out, prebuilt = sys.argv[1], sys.argv[2]',
+    "root = 'android-ndk-fixture'",
+    'files = {',
+    "  'source.properties': ('Pkg.Desc = Android NDK\\nPkg.Revision = 31.0.16996043-beta1\\nPkg.BaseRevision = 31.0.16996043\\nPkg.ReleaseName = r31-beta-fixture\\n', 0o644),",
+    "  'build/cmake/android.toolchain.cmake': ('# fixture\\n', 0o644),",
+    "  f'toolchains/llvm/prebuilt/{prebuilt}/bin/clang': (\"#!/bin/sh\\nprintf 'Android fixture clang version 99.0.0'\\n\", 0o755),",
+    '}',
+    "with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:",
+    '  for rel, (content, mode) in files.items():',
+    "    info = zipfile.ZipInfo(f'{root}/{rel}')",
+    '    info.external_attr = (stat.S_IFREG | mode) << 16',
+    '    info.compress_type = zipfile.ZIP_DEFLATED',
+    '    zf.writestr(info, content)',
+  ].join('\n');
+
+  const wrongPrebuilt = process.arch === 'arm64' ? 'linux-x86_64' : 'linux-arm64';
+  const wrongNdk = path.join(home, 'android-sdk', 'ndk', '29.0.14206865');
+  await fs.mkdir(path.join(wrongNdk, 'build', 'cmake'), {recursive: true});
+  await fs.mkdir(path.join(wrongNdk, 'toolchains', 'llvm', 'prebuilt', wrongPrebuilt, 'bin'), {recursive: true});
+  await fs.writeFile(path.join(wrongNdk, 'source.properties'), 'Pkg.BaseRevision = 29.0.14206865\nPkg.ReleaseName = r29-fixture\n');
+  await fs.writeFile(path.join(wrongNdk, 'build', 'cmake', 'android.toolchain.cmake'), '# fixture\n');
+  await fs.writeFile(path.join(wrongNdk, 'toolchains', 'llvm', 'prebuilt', wrongPrebuilt, 'bin', 'clang'), '#!/bin/sh\nprintf "clang version 0.0.0"\n', {mode: 0o755});
+
+  await exec(hostPython || 'python3', ['-c', zipScript, ndkZipPath, prebuilt], {env: process.env});
+  ndkArchive = await fs.readFile(ndkZipPath);
+  await fetchAvailableVersions({home, id: 'rust', refresh: true, env});
+  const ndkMeta = JSON.parse(await fs.readFile(path.join(cache, 'rust.json'), 'utf8'));
+  await fs.writeFile(path.join(cache, 'android-ndk.json'), JSON.stringify({...ndkMeta, versions: [{
+    version: '31.0.16996043', channel: 'beta', filename: 'android-ndk-fixture.zip',
+    url: local + '/android-ndk-fixture.zip', sha1: createHash('sha1').update(ndkArchive).digest('hex'),
+    sizeBytes: ndkArchive.length, licenseId: 'android-sdk-license', licenseHash: 'e'.repeat(40),
+  }]}));
+  const ndkInstalled = await installToolchain({home, id: 'android-ndk', version: '31.0.16996043', baseEnv: env});
+  assert.equal(ndkInstalled.ok, true);
+  const ndkDir = path.join(home, 'android-sdk', 'ndk', '31.0.16996043');
+  await fs.access(path.join(ndkDir, 'source.properties'));
+  const licenseFile = await fs.readFile(path.join(home, 'android-sdk', 'licenses', 'android-sdk-license'), 'utf8');
+  assert.ok(licenseFile.includes('e'.repeat(40)));
+  const ndkItem = ndkInstalled.status.toolchains.find(t => t.id === 'android-ndk');
+  assert.equal(ndkItem.installed, true);
+  assert.equal(ndkItem.activeVersion, '31.0.16996043');
+  assert.deepEqual(ndkItem.installedVersions, ['31.0.16996043']);
+  assert.ok(ndkItem.binPath.endsWith(path.join('bin', 'clang')));
+  const managed = buildManagedToolchainEnv(home, env);
+  assert.equal(managed.env.ANDROID_NDK_HOME, await fs.realpath(ndkDir));
+  assert.equal(managed.env.ANDROID_NDK_ROOT, await fs.realpath(ndkDir));
+  const clangResult = await exec('clang', ['--version'], {env: managed.env});
+  assert.match(clangResult.stdout, /clang version 99\.0\.0/);
+  await assert.rejects(uninstallToolchain({home, id: 'android-ndk', baseEnv: env}), /指定.*版本/);
+  await uninstallToolchain({home, id: 'android-ndk', version: '31.0.16996043', baseEnv: env});
+  await assert.rejects(fs.access(ndkDir), {code: 'ENOENT'});
+  const afterRemove = await listToolchains(home, {baseEnv: env, refresh: true});
+  assert.equal(afterRemove.toolchains.find(t => t.id === 'android-ndk').installed, false);
 
   const project = path.join(home, 'workspace');
   await fs.mkdir(project);

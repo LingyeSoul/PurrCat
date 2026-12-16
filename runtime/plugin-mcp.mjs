@@ -823,16 +823,16 @@ export const PLUGIN_MCP_TOOLS = [
   },
   {
     name: "galiais_toolchains",
-    description: "管理 Go、Zig、Rust、C/C++、Python 和 uv、Node、pnpm、Bun、OpenJDK、Android SDK、Gradle、Kotlin、Maven、.NET、Dart 和 WASI SDK。可查询历史版本、校验 SHA-256 或 SHA-512、切换或卸载版本、停止任务、更换镜像和清理缓存。",
+    description: "管理 Go、Zig、Rust、C/C++、Python 和 uv、Node、pnpm、Bun、OpenJDK、Android SDK、Android NDK、Gradle、Kotlin、Maven、.NET、Dart 和 WASI SDK。可查询历史版本、校验 SHA-256 或 SHA-512、切换或卸载版本、停止任务、更换镜像和清理缓存。",
     inputSchema: {
       type: "object",
       properties: {
         action: {type: "string", enum: ["list", "versions", "install", "use", "uninstall", "cancel", "mirror_preset", "caches", "clean_caches"], description: "操作类型"},
-        id: {type: "string", enum: ["go", "zig", "rust", "cpp-apt", "python", "node", "pnpm", "bun", "java", "android-sdk", "gradle", "kotlin", "maven", "dotnet", "dart", "wasi-sdk"], description: "目标编译器或 SDK ID"},
-        version: {type: "string", description: "安装、切换或卸载的版本号，如 1.23.6 或 android-36。留空使用推荐稳定版"},
+        id: {type: "string", enum: ["go", "zig", "rust", "cpp-apt", "python", "node", "pnpm", "bun", "java", "android-sdk", "android-ndk", "gradle", "kotlin", "maven", "dotnet", "dart", "wasi-sdk"], description: "目标编译器或 SDK ID"},
+        version: {type: "string", description: "安装、切换或卸载的版本号，如 1.23.6、android-36 或 31.0.16996043。留空使用推荐稳定版"},
         setDefault: {type: "boolean", description: "安装完成后是否设为默认激活版本，默认 true"},
         refresh: {type: "boolean", description: "versions 时是否强制跳过缓存刷新官方索引"},
-        extraTargets: {type: "array", items: {type: "string"}, description: "Rust 交叉编译目标或 Android SDK 组件，如 platform-tools、build-tools、arm64-aapt2 或 ndk;版本号"},
+        extraTargets: {type: "array", items: {type: "string"}, description: "Rust 交叉编译目标或 Android SDK 组件，如 build-tools、arm64-aapt2 或 ndk;版本号；独立 NDK 请使用 android-ndk"},
         aptComponents: {type: "array", items: {type: "string"}, description: "可选：cpp-apt 细选安装的 Ubuntu 软件包列表"},
         preset: {type: "string", enum: ["cn", "official"], description: "mirror_preset 可选 cn 国内镜像或 official 官方源"},
         ids: {type: "array", items: {type: "string"}, description: "clean_caches 要清理的缓存项 ID 列表"},

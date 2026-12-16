@@ -99,6 +99,7 @@ internal fun ToolchainInstallSheet(
         title = "${tc.name} · 版本与安装",
         subtitle = when (tc.id) {
             "android-sdk" -> "复用 ~/android-sdk，管理 cmdline-tools、API Platforms 与 ARM64 aapt2"
+            "android-ndk" -> "Google 官方 NDK 安装到 ~/android-sdk/ndk，ARM64 使用本机原生工具链"
             "cpp-apt" -> "通过 APT 安装到 Ubuntu 系统，需要 Root 写入权限"
             else -> "免 Root 隔离托管于 ~/.galiais/toolchains/${tc.id}/versions/"
         },
@@ -130,6 +131,11 @@ internal fun ToolchainInstallSheet(
                 }
             }
         }
+        if (tc.id == "android-ndk") {
+            CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
+                Text("仅显示当前架构可用的 Google 官方包；ARM64 使用原生工具链，可直接配合 Gradle、CMake 与 ndk-build。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            }
+        }
         if (tc.id == "dart") {
             CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
                 Text("ARM64 Linux 支持 Dart SDK。安装 Flutter 前请确认目标架构。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -137,7 +143,11 @@ internal fun ToolchainInstallSheet(
         }
         // 已安装版本管理（切换默认 / 移除单版本）
         if (tc.installedVersions.isNotEmpty()) {
-            Text(if (tc.id == "android-sdk") "已安装 API · 常用标记不影响项目 compileSdk" else "已安装版本 · 点按设为默认", style = SolTheme.typography.labelMedium, color = G.inkMuted)
+            Text(when (tc.id) {
+                "android-sdk" -> "已安装 API · 常用标记不影响项目 compileSdk"
+                "android-ndk" -> "已安装 NDK · 点按设为默认"
+                else -> "已安装版本 · 点按设为默认"
+            }, style = SolTheme.typography.labelMedium, color = G.inkMuted)
             CrispCard(padding = PaddingValues(0.dp)) {
                 tc.installedVersions.forEachIndexed { idx, ver ->
                     val isActive = ver == tc.activeVersion
@@ -252,7 +262,7 @@ internal fun ToolchainInstallSheet(
             }
 
             if (tc.id == "android-sdk" && tcSnap.arch == "arm64") {
-                Text("Google 的 NDK、CMake 和 Platform-Tools Linux 包仅支持 x86_64，未提供可在本机执行的 ARM64 版本。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                Text("Platform-Tools 与 SDK 内置 CMake 仅提供 x86_64 Linux 包；ARM64 请使用独立的 Android NDK 工具链卡片。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
             SettingsToggleRow(
                 title = if (tc.id == "android-sdk") "标记为常用 API，保留项目 compileSdk" else "安装后设为默认版本",
@@ -265,11 +275,16 @@ internal fun ToolchainInstallSheet(
             CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("安装信息", style = SolTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = G.ink)
-                    val targetDir = if (tc.id == "android-sdk") "~/android-sdk/platforms/${targetVer.ifBlank { "<api>" }}" else "~/.galiais/toolchains/${tc.id}/versions/${targetVer.ifBlank { "<ver>" }}"
+                    val targetDir = when (tc.id) {
+                        "android-sdk" -> "~/android-sdk/platforms/${targetVer.ifBlank { "<api>" }}"
+                        "android-ndk" -> "~/android-sdk/ndk/${targetVer.ifBlank { "<ver>" }}"
+                        else -> "~/.galiais/toolchains/${tc.id}/versions/${targetVer.ifBlank { "<ver>" }}"
+                    }
                     val verifyDesc = when {
                         selectedOption?.sha512?.isNotBlank() == true -> "SHA-512 校验 · ${selectedOption.sha512.take(12)}… · 验证可执行性"
                         selectedOption?.sha256?.isNotBlank() == true -> "SHA-256 校验 · ${selectedOption.sha256.take(12)}… · 验证可执行性"
                         selectedOption?.checksumUrl?.isNotBlank() == true -> "核对官方校验文件并验证程序能否运行"
+                        tc.id == "android-ndk" -> "使用 Google 官方 SHA-1 校验并验证本机 clang 可执行"
                         tc.id == "android-sdk" -> "使用 sdkmanager 安装所选组件"
                         else -> "按组件安装方式检查下载或安装结果"
                     }
