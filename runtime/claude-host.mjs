@@ -33,6 +33,7 @@ import {
   readGatewayRuntimeSync,
 } from "./agent-control.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
+// SSH uses the remote executable and does not require the phone SDK.
 let installation = null;
 let sdkDirectory = null;
 let executable = null;
@@ -57,8 +58,22 @@ async function ensureSdkLoaded() {
   executable = installation.binary;
   try {
     sdk = await loadSdkForInstallation(installation);
-  } catch (error) {
-    throw new Error(`Claude Code SDK 加载失败：${error?.message || error}`);
+  } catch (loadErr) {
+    if (!installation.bundled) {
+      const bundledInst = bundledCliInstallation("claude");
+      if (!bundledInst.bundled) throw new Error(`Claude Code SDK 加载失败：${loadErr?.message || loadErr}`);
+      fallbackWarning = `已更新的 Claude Code SDK · ${installation.version} 加载失败，已自动回退至内置版本 · ${bundledInst.version}：${loadErr?.message || loadErr}`;
+      installation = bundledInst;
+      sdkDirectory = installation.sdkDirectory;
+      executable = installation.binary;
+      try {
+        sdk = await loadSdkForInstallation(installation);
+      } catch (error) {
+        throw new Error(`Claude Code SDK 加载失败：${error?.message || error}`);
+      }
+    } else {
+      throw new Error(`Claude Code SDK 加载失败：${loadErr?.message || loadErr}`);
+    }
   }
 }
 const delegateTools = new Set([
@@ -687,6 +702,7 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
 
 async function openAccountClaudeSession(session, endpoint) {
   const id = session.id;
+  if (!sdkDirectory) throw new Error("云会话需要 Claude SDK，请先安装 Claude Code");
   const sdkFile = path.join(sdkDirectory, "browser-sdk.js");
   if (!(await fs.lstat(sdkFile).catch(() => null))?.isFile()) {
     throw new Error("当前 Claude SDK 缺少远控模块，请更新 Claude Code");
@@ -760,13 +776,15 @@ async function openAccountClaudeSession(session, endpoint) {
 async function openRemoteClaudeSession(id, params, endpoint) {
   const session = {
     id,
-    cwd: endpoint.remoteCwd || params.cwd || "/home/agent/workspace",
+    cwd: endpoint.remoteCwd || params.cwd || "",
     controller: new AbortController(),
     input: inputQueue(),
     closed: false,
     busy: false,
     isRemote: true,
     remoteEndpointId: endpoint.id,
+    remoteUpdatedAt: endpoint.updatedAt,
+    pinnedDesktop: params.remoteUpdatedAt != null,
     remoteKind: endpoint.kind,
     stderrTail: "",
     lastActivity: Date.now(),
@@ -803,6 +821,7 @@ async function openRemoteClaudeSession(id, params, endpoint) {
   let conn;
   try {
     conn = await tr.connect({
+      sessionId: id,
       resumeSessionId: params.resume || "",
       model: params.model || "",
       permissionMode: params.permissionMode || "",
@@ -841,11 +860,17 @@ async function openSession(params) {
     } catch {}
   }
   if (resolvedRemoteEp || remoteId) {
-    const ep = resolvedRemoteEp || await remoteEndpoints.get(remoteId);
+    let ep = resolvedRemoteEp || (params.remoteUpdatedAt != null
+      ? await remoteEndpoints.requireActive("claude", remoteId, params.remoteUpdatedAt)
+      : await remoteEndpoints.get(remoteId));
     if (!ep || ep.engine !== "claude") throw new Error(`找不到 Claude 远端端点：${remoteId || "inline"}`);
+    if (ep.kind === "claude_ssh" && typeof params.cwd === "string" && params.cwd) {
+      if (!path.isAbsolute(params.cwd) || /[\r\n\0]/.test(params.cwd)) throw new Error("请输入电脑上的绝对路径");
+      ep = {...ep, remoteCwd: params.cwd};
+    }
     if (sessions.has(id)) {
       const existing = sessions.get(id);
-      if (existing && !existing.closed && existing.isRemote && existing.remoteEndpointId === ep.id && params.reopen !== true) {
+      if (existing && !existing.closed && existing.isRemote && existing.remoteEndpointId === ep.id && existing.remoteUpdatedAt === ep.updatedAt && params.reopen !== true) {
         existing.lastActivity = Date.now();
         return {sessionId: id, cwd: existing.cwd, remote: true, reattached: true, endpointId: ep.id, busy: Boolean(existing.busy)};
       }
@@ -855,6 +880,7 @@ async function openSession(params) {
     try { return await openRemoteClaudeSession(id, params, ep); }
     finally { opening.delete(id); }
   }
+  if (!sdk) throw new Error("请先安装 Claude Code");
   const cwd = await directory(params.cwd);
   const userEnv = await loadEffectiveUserEnv(cwd, process.env.PATH || "").catch(() => ({}));
   const netCfg = await readDownloadNetwork(process.env.HOME || "/home/agent").catch(() => null);
@@ -1303,16 +1329,33 @@ function listActiveSessionsSnapshot() {
 
 async function verifyInstallationOrFallback() {
   await ensureSdkLoaded();
-  const packageInfo = JSON.parse(await fs.readFile(`${sdkDirectory}/package.json`, "utf8"));
-  if (packageInfo.version !== installation.sdkVersion || packageInfo.claudeCodeVersion !== installation.version) {
-    throw new Error(`Claude Code SDK version mismatch (${packageInfo.version}/${packageInfo.claudeCodeVersion} vs ${installation.sdkVersion}/${installation.version})`);
+  const verifyCurrent = async () => {
+    const packageInfo = JSON.parse(await fs.readFile(`${sdkDirectory}/package.json`, "utf8"));
+    if (packageInfo.version !== installation.sdkVersion || packageInfo.claudeCodeVersion !== installation.version) {
+      throw new Error(`Claude Code SDK version mismatch (${packageInfo.version}/${packageInfo.claudeCodeVersion} vs ${installation.sdkVersion}/${installation.version})`);
+    }
+    const {stdout} = await promisify(execFile)(executable, ["--version"], {timeout: 30000, maxBuffer: 8192});
+    const cliVer = stdout.trim();
+    if (cliVer !== `${installation.version} (Claude Code)`) {
+      throw new Error(`Claude Code executable version mismatch (${cliVer} vs ${installation.version})`);
+    }
+    return {sdkVersion: packageInfo.version, cliVersion: cliVer};
+  };
+  try {
+    return await verifyCurrent();
+  } catch (err) {
+    if (!installation.bundled) {
+      const bundledInst = bundledCliInstallation("claude");
+    if (!bundledInst.bundled) throw err;
+      fallbackWarning = `已更新的 Claude Code · ${installation.version} 自检失败，已自动回退至内置版本 · ${bundledInst.version}：${err?.message || err}`;
+      installation = bundledInst;
+      sdkDirectory = installation.sdkDirectory;
+      executable = installation.binary;
+      sdk = await loadSdkForInstallation(installation);
+      return await verifyCurrent();
+    }
+    throw err;
   }
-  const {stdout} = await promisify(execFile)(executable, ["--version"], {timeout: 30000, maxBuffer: 8192});
-  const cliVer = stdout.trim();
-  if (cliVer !== `${installation.version} (Claude Code)`) {
-    throw new Error(`Claude Code executable version mismatch (${cliVer} vs ${installation.version})`);
-  }
-  return {sdkVersion: packageInfo.version, cliVersion: cliVer};
 }
 
 function extractClaudeUserPromptText(m) {
@@ -1465,19 +1508,24 @@ async function dispatch(method, params) {
   if (method === "initialize") {
     if (initialized) throw new Error("Claude Code bridge has already initialized");
     try {
+      await ensureSdkLoaded();
       const info = await verifyInstallationOrFallback();
       initialized = true;
       return {...info, installed: true, ...(fallbackWarning ? {warning: fallbackWarning} : {})};
     } catch (error) {
       // Keep the bridge alive for the rest of the runtime; Claude requests report the missing install.
-      if (installation && (!installation.binary || !installation.sdkDirectory)) {
+      if (!installation || !installation.binary || !installation.sdkDirectory || !installation.version) {
         initialized = true;
-        return {installed: false, cliVersion: "", sdkVersion: "", warning: "Claude Code 未安装，请在应用内下载安装后再试"};
+        return {installed: false, remoteOnly: true, cliVersion: "", sdkVersion: "", warning: "Claude Code 未安装，请在应用内下载安装后再试"};
       }
       throw error;
     }
   }
   if (!initialized) throw new Error("Claude Code bridge has not initialized");
+  if (method === "turn/start" || method === "turn/steer") {
+    const session = getSession(params);
+    if (session.pinnedDesktop) await remoteEndpoints.requireActive("claude", session.remoteEndpointId, session.remoteUpdatedAt);
+  }
   switch(method) {
     case "session/open": return openSession(params);
     case "session/prewarm": return await prewarmClaudeSpare(params || {});
@@ -1512,7 +1560,7 @@ async function dispatch(method, params) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("Invalid session list limit");
       const offset=params.offset ?? 0;
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid session list offset");
-      const listed = await sdk.listSessions({...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)}),limit,offset});
+      const listed = !sdk ? [] : await sdk.listSessions({...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)}),limit,offset});
       return {
         sessions: pendingDeleteIds.size ? listed.filter(s => !pendingDeleteIds.has(s?.sessionId)) : listed,
         activeSessions: listActiveSessionsSnapshot(),
@@ -2132,8 +2180,16 @@ async function handle(packet) {
   operations.add(packet.id);
   try {
     const method = string(packet.method,"method",200);
-    if (!CLAUDE_SDK_FREE_METHODS.has(method)) await ensureSdkLoaded();
-    output({id:packet.id,result:await dispatch(method,object(packet.params ?? {},"RPC parameters"))});
+    const params = object(packet.params ?? {}, "RPC parameters");
+    if (!CLAUDE_SDK_FREE_METHODS.has(method)) {
+      try {
+        await ensureSdkLoaded();
+      } catch (error) {
+        const existing = typeof params.sessionId === "string" ? sessions.get(params.sessionId) : null;
+        if (method !== "session/open" && !existing?.isRemote) throw error;
+      }
+    }
+    output({id:packet.id,result:await dispatch(method,params)});
   }
   catch(error) {output({id:packet.id,error:{code:-32000,message:error.message}});}
   finally {operations.delete(packet.id);}

@@ -910,7 +910,10 @@ export class PiRpcDriver {
 
   handleMessageEnd(event, run) {
     const message = event.message && typeof event.message === "object" ? event.message : null;
-    if (!message || message.role !== "assistant" || !run) return;
+    if (!message || message.role !== "assistant") return;
+    this.emit({sessionUpdate: "agent_thought_complete"});
+    this.emit({sessionUpdate: "agent_message_complete"});
+    if (!run) return;
     const stepUsage = normalizePiUsage(message.usage) || normalizePiUsage(run.providerUsage);
     if (stepUsage) {
       addUsage(run.usage, stepUsage);
@@ -932,7 +935,7 @@ export class PiRpcDriver {
     }
     if (message.stopReason === "error") {
       run.lastError = String(message.errorMessage || "模型调用失败");
-    } else if (message.stopReason === "aborted") {
+    } else if (message.stopReason === "aborted" || message.stopReason === "cancelled" || message.stopReason === "canceled") {
       run.lastError = null;
       run.aborted = true;
     } else if (message.stopReason === "stop" || message.stopReason === "toolUse" || message.stopReason === "length") {

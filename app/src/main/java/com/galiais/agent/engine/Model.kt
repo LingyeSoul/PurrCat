@@ -1294,6 +1294,7 @@ data class ConversationState(
     val historyCursor: String? = null,
     val loadingEarlier: Boolean = false,
     val historyError: String? = null,
+    val desktop: DesktopTarget? = null,
     /** null 表示使用官方内置服务商；非 null 指向 [CustomProvider.id]。 */
     val providerId: String? = null,
     val model: String? = null,
@@ -1479,6 +1480,7 @@ internal data class ConversationOptions(
     val parent: ConversationKey? = null,
     val parentKind: ConversationParentKind? = null,
     val codexSandboxMode: String? = null,
+    val desktop: DesktopTarget? = null,
 ) {
     fun applyTo(state: ConversationState): ConversationState {
         // 旧版本未保存父子关系，不能因此抹掉引擎返回的原生关系；也不恢复自引用。
@@ -1490,6 +1492,7 @@ internal data class ConversationOptions(
             else -> parentKind ?: state.summary.parentKind
         }
         return state.copy(model = model, effort = effort, approvalPolicy = approvalPolicy,
+            desktop = desktop ?: state.desktop,
             codexSandboxMode = codexSandboxMode ?: state.codexSandboxMode,
             approvalsReviewer = approvalsReviewer, reasoningSummary = reasoningSummary, permissionMode = permissionMode,
             bypassPermissions = bypassPermissions,
@@ -1502,13 +1505,13 @@ internal data class ConversationOptions(
         "bypassPermissions" to bypassPermissions,
         "serviceTier" to serviceTier, "collaborationMode" to collaborationMode, "fastMode" to fastMode,
         "webSearch" to webSearch, "parent" to parent?.let { jsonOf("engine" to it.engine.id, "id" to it.id) },
-        "parentKind" to parentKind?.wire, "codexSandboxMode" to codexSandboxMode)
+        "parentKind" to parentKind?.wire, "codexSandboxMode" to codexSandboxMode, "desktop" to desktop?.toJson())
 
     companion object {
         fun from(state: ConversationState) = ConversationOptions(state.model, state.effort, state.approvalPolicy,
             state.approvalsReviewer, state.reasoningSummary, state.permissionMode, state.bypassPermissions, state.serviceTier,
             state.collaborationMode, state.fastMode, state.webSearch, state.summary.parent,
-            state.summary.parent?.let { state.summary.parentKind }, state.codexSandboxMode)
+            state.summary.parent?.let { state.summary.parentKind }, state.codexSandboxMode, state.desktop)
 
         fun fromJson(data: JSONObject, engine: EngineKind? = null): ConversationOptions {
             require(data.optInt("version") in 1..3) { "会话设置版本不受支持" }
@@ -1547,7 +1550,7 @@ internal data class ConversationOptions(
             }
             return ConversationOptions(text("model"), text("effort", 40), policy, reviewer, summary,
                 permission, bypass, text("serviceTier"), mode, fast,
-                search, parent, parentKind, sandbox)
+                search, parent, parentKind, sandbox, data.optJSONObject("desktop")?.let(DesktopTarget::fromJson))
         }
     }
 }
