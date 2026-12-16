@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -132,6 +133,11 @@ async function waitForNotification(notifications, predicate, label) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   throw new Error(`timeout waiting for ${label}`);
+}
+
+function jwtWithExp(expSeconds) {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return encode({alg: "HS256", typ: "JWT"}) + "." + encode({exp: expSeconds}) + ".signature";
 }
 
 function subscriptionManifest(id, name, command, packageName) {
@@ -475,17 +481,595 @@ globalThis.fetch = async (input, init = {}) => {
   });
 }
 
+async function kimiSessionExpiryFlow(home) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const accessExpSec = nowSec - 60;
+  const refreshExpSec = nowSec + 30 * 24 * 3600;
+  const credentials = path.join(home, ".kimi-code", "credentials", "kimi-code.json");
+  await fs.mkdir(path.dirname(credentials), {recursive: true});
+  const writeCredentials = async data => fs.writeFile(credentials, JSON.stringify(data));
+  await writeCredentials({
+    access_token: jwtWithExp(accessExpSec),
+    refresh_token: jwtWithExp(refreshExpSec),
+    expires_at: accessExpSec,
+    scope: "kimi-code",
+    token_type: "Bearer",
+    expires_in: 900,
+  });
+  await withHub(home, async rpc => {
+    const configured = await rpc("hub/configure", {manifests: [
+      subscriptionManifest("kimi", "Kimi Code", path.join(home, ".local", "bin", "kimi"), "@moonshot-ai/kimi-code@2.10.0"),
+    ]});
+    assert.deepEqual(configured, {ok: true, count: 1});
+
+    const status = await rpc("agents/authStatus", {agentId: "kimi"});
+    assert.equal(status.loggedIn, true);
+    assert.equal(status.tokenExpiresAt, refreshExpSec * 1000);
+    assert.equal(status.tokenExpired, false);
+
+    const pool = await rpc("accounts/list", {agentId: "kimi"});
+    assert.equal(pool.pool.live.tokenExpiresAt, refreshExpSec * 1000);
+    assert.equal(pool.pool.live.tokenExpired, false);
+
+    const bothExpired = nowSec - 120;
+    await writeCredentials({
+      access_token: jwtWithExp(bothExpired),
+      refresh_token: jwtWithExp(bothExpired),
+      expires_at: bothExpired,
+      scope: "kimi-code",
+      token_type: "Bearer",
+      expires_in: 900,
+    });
+    const expiredStatus = await rpc("agents/authStatus", {agentId: "kimi"});
+    assert.equal(expiredStatus.loggedIn, true);
+    assert.equal(expiredStatus.tokenExpiresAt, bothExpired * 1000);
+    assert.equal(expiredStatus.tokenExpired, true);
+  });
+}
+
+async function kimiQuotaRefreshFlow(home) {
+  const credentials = path.join(home, ".kimi-code", "credentials", "kimi-code.json");
+  await fs.mkdir(path.dirname(credentials), {recursive: true});
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expiredAccessSec = nowSec - 60;
+  const newAccessExpSec = nowSec + 900;
+  const rotatedRefreshExpSec = nowSec + 20 * 24 * 3600 + 3600;
+  const oldAccessToken = "kimi-expired-access-token";
+  const oldRefreshToken = jwtWithExp(nowSec + 20 * 24 * 3600);
+  const newAccessToken = jwtWithExp(newAccessExpSec);
+  const newRefreshToken = jwtWithExp(rotatedRefreshExpSec);
+  const staleOpaqueAccess = "kimi-stale-opaque-access";
+  const refreshFor401 = "kimi-refresh-for-401";
+  const newAccessToken2 = jwtWithExp(nowSec + 600);
+  const newRefreshToken2 = jwtWithExp(nowSec + 10 * 24 * 3600);
+  const invalidAccessToken = "kimi-expired-access-invalid-refresh";
+  const invalidRefreshToken = "kimi-invalid-refresh-token";
+  const writeCredentials = async (data, mode = 0o600) => {
+    await fs.writeFile(credentials, JSON.stringify(data), {mode});
+    await fs.chmod(credentials, mode);
+  };
+  await writeCredentials({
+    access_token: oldAccessToken,
+    refresh_token: oldRefreshToken,
+    expires_at: expiredAccessSec,
+    scope: "kimi-code",
+    token_type: "Bearer",
+    expires_in: 900,
+    email: "kimi@example.test",
+  });
+  const initialRaw = await fs.readFile(credentials, "utf8");
+  const initialCredHash = createHash("sha256").update(initialRaw.trim()).digest("hex");
+
+  const requestLog = path.join(home, "kimi-refresh-log.jsonl");
+  const mockFetchPath = path.join(home, "kimi-refresh-fetch.mjs");
+  const quote = JSON.stringify;
+  await fs.writeFile(mockFetchPath, `
+import {appendFileSync} from "node:fs";
+const logFile = ${quote(requestLog)};
+const reply = (body, status = 200) => new Response(JSON.stringify(body), {
+  status,
+  headers: {"content-type": "application/json"},
+});
+const json = (body, status = 200) => reply(body, status);
+const oldRefreshToken = ${quote(oldRefreshToken)};
+const newAccessToken = ${quote(newAccessToken)};
+const newRefreshToken = ${quote(newRefreshToken)};
+const refreshFor401 = ${quote(refreshFor401)};
+const newAccessToken2 = ${quote(newAccessToken2)};
+const newRefreshToken2 = ${quote(newRefreshToken2)};
+const invalidRefreshToken = ${quote(invalidRefreshToken)};
+globalThis.fetch = async (input, init = {}) => {
+  const url = typeof input === "string" ? input : input?.url ?? String(input);
+  const headers = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  const body = typeof init.body === "string" ? init.body : "";
+  appendFileSync(logFile, JSON.stringify({url, method: init.method ?? "GET", headers, body}) + "\\n");
+  if (url === "https://auth.kimi.com/api/oauth/token") {
+    const params = new URLSearchParams(body);
+    if (params.get("client_id") !== "17e5f671-d194-4dfb-9706-5516cb48c098") {
+      return json({error: "invalid_client"}, 400);
+    }
+    if (params.get("grant_type") !== "refresh_token") {
+      return json({error: "unsupported_grant_type"}, 400);
+    }
+    const refreshToken = params.get("refresh_token");
+    if (refreshToken === oldRefreshToken) {
+      return json({access_token: newAccessToken, refresh_token: newRefreshToken, expires_in: 900, scope: "kimi-code", token_type: "Bearer"});
+    }
+    if (refreshToken === refreshFor401) {
+      return json({access_token: newAccessToken2, refresh_token: newRefreshToken2, expires_in: 900, scope: "kimi-code", token_type: "Bearer"});
+    }
+    if (refreshToken === invalidRefreshToken) {
+      return json({error: "invalid_grant", error_description: "refresh token expired"}, 400);
+    }
+    return json({error: "invalid_grant"}, 400);
+  }
+  if (url === "https://api.kimi.com/coding/v1/usages") {
+    const auth = headers.authorization ?? "";
+    if (auth === "Bearer " + newAccessToken) {
+      return json({
+        usages: {
+          limit_5h: {used_ratio: 0.4, reset_time: "2026-12-16T12:00:00Z"},
+          limit_7d: {used_ratio: 0.125, reset_time: "2026-12-20T00:00:00Z"},
+          limit_month_total: {used_ratio: 0.375, reset_time: "2027-01-01T00:00:00Z"},
+        },
+        boosterWallet: {
+          balance: {type: "BOOSTER", amount: 200000000, amountLeft: 125000000},
+          monthlyChargeLimitEnabled: true,
+          monthlyChargeLimit: {priceInCents: 500, currency: "USD"},
+          monthlyUsed: {priceInCents: 120, currency: "USD"},
+        },
+      });
+    }
+    if (auth === "Bearer " + newAccessToken2) {
+      return json({
+        usages: {
+          limit_5h: {used_ratio: 0.25, reset_time: "2026-12-16T16:00:00Z"},
+          limit_7d: {used_ratio: 0.5, reset_time: "2026-12-23T00:00:00Z"},
+        },
+        boosterWallet: {balanceCents: 321, totalCents: 1000, currency: "CNY"},
+      });
+    }
+    return json({error: {message: "The API Key appears to be invalid or may have expired.", type: "invalid_authentication_error"}}, 401);
+  }
+  return json({error: "unexpected request", url}, 404);
+};
+`.trimStart());
+  const readLog = async () => {
+    try {
+      const raw = await fs.readFile(requestLog, "utf8");
+      return raw.trim() ? raw.trim().split("\n").map(line => JSON.parse(line)) : [];
+    } catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+  };
+  await withHub(home, async rpc => {
+    const configured = await rpc("hub/configure", {manifests: [
+      subscriptionManifest("kimi", "Kimi Code", path.join(home, ".local", "bin", "kimi"), "@moonshot-ai/kimi-code@2.10.0"),
+    ]});
+    assert.deepEqual(configured, {ok: true, count: 1});
+
+    // Phase A: expired access token is refreshed proactively before /usages, then rotated atomically.
+    const beforeA = Date.now();
+    const phaseA = await rpc("accounts/quotaRefresh", {agentId: "kimi", fast: false, force: true});
+    const afterA = Date.now();
+    const kq = phaseA.quotas?.kimi;
+    assert.ok(kq, "Kimi quota snapshot must be returned after token refresh");
+    assert.equal(kq.fiveHourUsedPercent, 40);
+    assert.equal(kq.weeklyUsedPercent, 13);
+    assert.equal(kq.windows?.length, 3);
+    assert.equal(kq.windows[0].label, "5 小时额度");
+    assert.equal(kq.windows[0].usedPercentPrecise, 40);
+    assert.equal(kq.windows[0].resetTime, "2026-12-16T12:00:00Z");
+    assert.equal(kq.windows[1].label, "7 天额度");
+    assert.equal(kq.windows[1].usedPercentPrecise, 12.5);
+    assert.equal(kq.windows[2].label, "月度额度");
+    assert.equal(kq.windows[2].usedPercentPrecise, 37.5);
+    assert.equal(kq.creditsSummary, "1.25 / 2.00 USD");
+    assert.equal(kq.tokenExpiresAt, rotatedRefreshExpSec * 1000);
+    assert.equal(kq.tokenExpired, false);
+    assert.equal(kq.credHash, phaseA.pools?.kimi?.live?.credHash);
+    assert.notEqual(kq.credHash, initialCredHash);
+    assert.ok(!JSON.stringify(phaseA).includes(newAccessToken));
+    assert.ok(!JSON.stringify(phaseA).includes(newRefreshToken));
+
+    const storedA = JSON.parse(await fs.readFile(credentials, "utf8"));
+    assert.equal(storedA.access_token, newAccessToken);
+    assert.equal(storedA.refresh_token, newRefreshToken);
+    assert.equal(storedA.email, "kimi@example.test");
+    assert.equal(storedA.token_type, "Bearer");
+    assert.equal(storedA.expires_in, 900);
+    assert.ok(storedA.expires_at >= Math.floor(beforeA / 1000) + 900);
+    assert.ok(storedA.expires_at <= Math.floor(afterA / 1000) + 901);
+    const rawA = await fs.readFile(credentials, "utf8");
+    assert.equal(kq.credHash, createHash("sha256").update(rawA.trim()).digest("hex"));
+    assert.equal((await fs.stat(credentials)).mode & 0o777, 0o600);
+    assert.deepEqual((await fs.readdir(path.dirname(credentials))).filter(name => name.endsWith(".tmp")), []);
+
+    const logA = (await readLog());
+    const tokenPostsA = logA.filter(entry => entry.url === "https://auth.kimi.com/api/oauth/token");
+    assert.equal(tokenPostsA.length, 1);
+    assert.equal(tokenPostsA[0].method, "POST");
+    assert.ok((tokenPostsA[0].headers["content-type"] ?? "").includes("application/x-www-form-urlencoded"));
+    const tokenBodyA = new URLSearchParams(tokenPostsA[0].body);
+    assert.equal(tokenBodyA.get("client_id"), "17e5f671-d194-4dfb-9706-5516cb48c098");
+    assert.equal(tokenBodyA.get("grant_type"), "refresh_token");
+    assert.equal(tokenBodyA.get("refresh_token"), oldRefreshToken);
+    assert.equal(logA.filter(entry => entry.url === "https://api.kimi.com/coding/v1/usages").length, 1);
+    assert.equal(logA.find(entry => entry.url === "https://api.kimi.com/coding/v1/usages").headers.authorization, `Bearer ${newAccessToken}`);
+
+    // Phase B: opaque unexpired token rejected with 401 triggers forced refresh and retry.
+    await writeCredentials({
+      access_token: staleOpaqueAccess,
+      refresh_token: refreshFor401,
+      expires_at: nowSec + 3600,
+      scope: "kimi-code",
+      token_type: "Bearer",
+      expires_in: 900,
+    });
+    const phaseBStart = (await readLog()).length;
+    const phaseB = await rpc("accounts/quotaRefresh", {agentId: "kimi", fast: false, force: true});
+    const bq = phaseB.quotas?.kimi;
+    assert.ok(bq);
+    assert.equal(bq.fiveHourUsedPercent, 25);
+    assert.equal(bq.weeklyUsedPercent, 50);
+    assert.equal(bq.creditsSummary, "3.21 / 10.00 CNY");
+    assert.equal(bq.windows?.length, 2);
+    assert.equal(bq.credHash, phaseB.pools?.kimi?.live?.credHash);
+    const storedB = JSON.parse(await fs.readFile(credentials, "utf8"));
+    assert.equal(storedB.access_token, newAccessToken2);
+    assert.equal(storedB.refresh_token, newRefreshToken2);
+    assert.equal((await fs.stat(credentials)).mode & 0o777, 0o600);
+    const logB = (await readLog()).slice(phaseBStart);
+    assert.equal(logB[0].url, "https://api.kimi.com/coding/v1/usages");
+    assert.equal(logB[0].headers.authorization, `Bearer ${staleOpaqueAccess}`);
+    assert.equal(logB[1].url, "https://auth.kimi.com/api/oauth/token");
+    assert.equal(new URLSearchParams(logB[1].body).get("refresh_token"), refreshFor401);
+    assert.equal(logB[2].url, "https://api.kimi.com/coding/v1/usages");
+    assert.equal(logB[2].headers.authorization, `Bearer ${newAccessToken2}`);
+
+    // Phase C: invalid refresh must leave the credential file untouched and return no quota windows.
+    await writeCredentials({
+      access_token: invalidAccessToken,
+      refresh_token: invalidRefreshToken,
+      expires_at: nowSec - 60,
+      scope: "kimi-code",
+      token_type: "Bearer",
+      expires_in: 900,
+    });
+    const beforeC = await fs.readFile(credentials, "utf8");
+    const phaseCStart = (await readLog()).length;
+    const phaseC = await rpc("accounts/quotaRefresh", {agentId: "kimi", fast: false, force: true});
+    const cq = phaseC.quotas?.kimi;
+    assert.ok(cq);
+    assert.ok(!Array.isArray(cq.windows) || cq.windows.length === 0);
+    assert.equal(cq.fiveHourUsedPercent ?? null, null);
+    assert.equal(await fs.readFile(credentials, "utf8"), beforeC);
+    assert.equal((await fs.stat(credentials)).mode & 0o777, 0o600);
+    const logC = (await readLog()).slice(phaseCStart);
+    assert.equal(logC.filter(entry => entry.url === "https://auth.kimi.com/api/oauth/token").length, 1);
+    const statusAfterC = await rpc("agents/authStatus", {agentId: "kimi"});
+    assert.equal(statusAfterC.loggedIn, true);
+    assert.equal(statusAfterC.tokenExpired, true);
+  }, {
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${pathToFileURL(mockFetchPath).href}`.trim(),
+  });
+}
+
+const providerFixtureSource = String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const kind = process.argv[3] || "kimi";
+const logFile = process.env.FIXTURE_LOG;
+function append(entry) {
+  fs.appendFileSync(logFile, JSON.stringify(entry) + "\n");
+}
+function configPath() {
+  const dataDir = kind === "kimi"
+    ? (process.env.KIMI_CODE_HOME || path.join(process.env.HOME || "", ".kimi-code"))
+    : (process.env.MINIMAX_DATA_DIR || path.join(process.env.HOME || "", ".minimax"));
+  return {dataDir, file: path.join(dataDir, kind === "kimi" ? "config.toml" : "config.yaml")};
+}
+function readConfigText(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+function defaultModel(text) {
+  if (kind === "kimi") {
+    const match = text && /default_model\s*=\s*"([^"]+)"/.exec(text);
+    return match ? match[1] : "kimi-code/kimi-for-coding";
+  }
+  const match = text && /defaultModel:\s*"([^"]+)"/.exec(text);
+  return match ? match[1] : "minimax/MiniMax-M4";
+}
+const initial = configPath();
+append({
+  event: "startup",
+  kind,
+  env: {
+    KIMI_CODE_HOME: process.env.KIMI_CODE_HOME || null,
+    KIMI_MODEL_NAME: process.env.KIMI_MODEL_NAME || null,
+    MINIMAX_DATA_DIR: process.env.MINIMAX_DATA_DIR || null,
+    MAVIS_DATA_DIR: process.env.MAVIS_DATA_DIR || null,
+    MINIMAX_PROFILE: process.env.MINIMAX_PROFILE || null,
+    MAVIS_PROFILE: process.env.MAVIS_PROFILE || null,
+    GALIAIS_GATEWAY_TOKEN: process.env.GALIAIS_GATEWAY_TOKEN || null,
+  },
+  configFile: initial.file,
+  configText: readConfigText(initial.file),
+});
+function configOptions(model) {
+  if (kind === "kimi") {
+    return [
+      {type: "select", id: "model", name: "Model", category: "model", currentValue: model, options: [
+        {value: model, name: model},
+        {value: "kimi-code/kimi-for-coding", name: "Subscription"},
+      ]},
+      {type: "select", id: "thinking", name: "Thinking", category: "thought_level", currentValue: "high", options: [
+        {value: "low", name: "Low"},
+        {value: "high", name: "High"},
+      ]},
+      {type: "select", id: "mode", name: "Mode", category: "mode", currentValue: "default", options: [
+        {value: "default", name: "Default"},
+        {value: "plan", name: "Plan"},
+      ]},
+    ];
+  }
+  return [
+    {type: "select", id: "permissionMode", name: "Permission mode", category: "_permission", currentValue: "auto", options: [
+      {value: "default", name: "Ask"},
+      {value: "auto", name: "Auto"},
+      {value: "bypassPermissions", name: "Full access"},
+    ]},
+    {type: "select", id: "model", name: "Model", category: "model", currentValue: model, options: [
+      {value: model, name: model},
+      {value: "minimax/MiniMax-M4", name: "M4"},
+    ]},
+    {type: "select", id: "thinkingEffort", name: "Thinking effort", category: "thought_level", currentValue: "high", options: [
+      {value: "low", name: "Low"},
+      {value: "high", name: "High"},
+    ]},
+  ];
+}
+function sessionResult() {
+  const cfg = configPath();
+  const model = defaultModel(readConfigText(cfg.file));
+  const sessionId = kind === "kimi" ? "kimi-native-session" : "minimax-native-session";
+  if (kind === "kimi") {
+    return {sessionId, configOptions: configOptions(model), modes: {currentModeId: "default", availableModes: [{id: "default"}, {id: "plan"}]}};
+  }
+  return {
+    sessionId,
+    models: {currentModelId: model, availableModels: [{modelId: model, name: model}, {modelId: "minimax/MiniMax-M4", name: "M4"}]},
+    configOptions: configOptions(model),
+    modes: {currentModeId: "default", availableModes: [{id: "default"}, {id: "plan"}]},
+  };
+}
+const rl = readline.createInterface({input: process.stdin});
+rl.on("line", line => {
+  let message;
+  try { message = JSON.parse(line); } catch { return; }
+  if (message.id === undefined) return;
+  const reply = result => process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: message.id, result}) + "\n");
+  if (message.method === "initialize") {
+    return reply({
+      protocolVersion: 1,
+      agentCapabilities: {loadSession: true, sessionCapabilities: {resume: {}, fork: {}}, promptCapabilities: {image: true}},
+      agentInfo: {name: kind, version: "fixture"},
+    });
+  }
+  if (message.method === "session/new") return reply(sessionResult());
+  if (message.method === "session/resume" || message.method === "session/load") return reply(sessionResult());
+  if (message.method === "session/set_model") {
+    append({event: "set_model", kind, modelId: message.params && message.params.modelId});
+    return reply({});
+  }
+  if (message.method === "session/set_config_option") {
+    const configId = message.params && message.params.configId;
+    const value = message.params && message.params.value;
+    append({event: "set_config_option", kind, configId, value});
+    if (configId === "model") {
+      const cfg = configPath();
+      const options = configOptions(value).map(option => option.id === "model"
+        ? {...option, currentValue: value, options: [{value, name: value}]}
+        : option);
+      return reply({configOptions: options});
+    }
+    return reply({configOptions: configOptions(defaultModel(readConfigText(cfg.file)))});
+  }
+  if (message.method === "session/prompt") {
+    append({event: "prompt", kind, sessionId: message.params && message.params.sessionId});
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {sessionId: message.params && message.params.sessionId, update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: "fixture-ok"}}},
+    }) + "\n");
+    return reply({stopReason: "end_turn"});
+  }
+  return reply({});
+});
+`;
+
+async function providerRoutingFlow(home) {
+  const fixturePath = path.join(home, "fixture-acp.cjs");
+  await fs.writeFile(fixturePath, providerFixtureSource, "utf8");
+  const logFile = path.join(home, "fixture.log");
+  const kimiBaseDir = path.join(home, ".kimi-code");
+  const minimaxBaseDir = path.join(home, ".minimax");
+  const baseKimiConfig = [
+    'default_model = "kimi-code/kimi-for-coding"',
+    "",
+    '[providers."managed:kimi-code"]',
+    'type = "kimi"',
+    'base_url = "https://api.kimi.com/coding/v1"',
+    'api_key_env = "KIMI_TEST_KEY"',
+    "",
+    '[models."kimi-code/kimi-for-coding"]',
+    'provider = "managed:kimi-code"',
+    'model = "kimi-for-coding"',
+    "max_context_size = 128000",
+    "",
+  ].join("\n");
+  await fs.mkdir(kimiBaseDir, {recursive: true});
+  await fs.writeFile(path.join(kimiBaseDir, "config.toml"), baseKimiConfig, {mode: 0o600});
+  await fs.writeFile(path.join(kimiBaseDir, "AGENTS.md"), "# kim fixture\n");
+  await fs.mkdir(minimaxBaseDir, {recursive: true});
+  await fs.writeFile(path.join(minimaxBaseDir, "config.yaml"), "logLevel: info\ndefaultModel: minimax/MiniMax-M4\n");
+  await fs.writeFile(path.join(minimaxBaseDir, "permission.json"), '{"allow":true}\n');
+
+  const kimiManifest = {
+    ...subscriptionManifest("kimi", "Kimi Code", process.execPath, "@moonshot-ai/kimi-code@2.10.0"),
+    launch: {command: process.execPath, args: [fixturePath, "acp", "kimi"], authLoginCommand: "kimi login"},
+  };
+  const minimaxManifest = {
+    ...subscriptionManifest("minimax", "MiniMax Code", process.execPath, "@minimax-ai/code@0.8.8"),
+    launch: {command: process.execPath, args: [fixturePath, "acp", "minimax"], authLoginCommand: "mcode login"},
+  };
+  const gatewayToken = "gw-fixture-token";
+  const kimiProvider = {
+    id: "relay",
+    name: "Relay",
+    protocol: "openai_chat",
+    model: "deepseek-v4",
+    models: ["deepseek-v4", "gemini-3-pro"],
+    modelMap: {"deepseek-v4": "deepseek-v4-upstream"},
+    modelCapabilities: {
+      "deepseek-v4": {contextWindow: 128000, maxOutputTokens: 16000, inputTypes: ["text", "image"], supportsReasoning: true},
+      "gemini-3-pro": {contextWindow: 1048576, inputTypes: ["text", "image"], supportsReasoning: false},
+    },
+    modelEfforts: {"deepseek-v4": ["low", "high"]},
+  };
+  const minimaxProvider = {
+    id: "relay",
+    name: "Relay",
+    protocol: "openai_chat",
+    model: "vendor/model:beta",
+    models: ["vendor/model:beta", "plain-model"],
+    modelCapabilities: {
+      "vendor/model:beta": {contextWindow: 64000, maxOutputTokens: 4096, inputTypes: ["text", "image"], supportsReasoning: true},
+      "plain-model": {contextWindow: 32000, inputTypes: ["text"], supportsReasoning: false},
+    },
+    modelEfforts: {"vendor/model:beta": ["low", "high"]},
+  };
+
+  const readEntries = async () => {
+    const raw = await fs.readFile(logFile, "utf8").catch(error => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    return raw.split("\n").filter(Boolean).map(line => JSON.parse(line));
+  };
+
+  await withHub(home, async rpc => {
+    await rpc("hub/configure", {gateway: {port: 18081, token: gatewayToken}, manifests: [kimiManifest, minimaxManifest]});
+
+    const kimiSession = (await rpc("sessions/create", {
+      agentId: "kimi", cwd: home, model: "deepseek-v4", provider: kimiProvider,
+    })).session;
+    assert.equal(kimiSession.providerId, "relay");
+    assert.equal(kimiSession.model, "deepseek-v4");
+    assert.equal(kimiSession.remoteSessionId, "kimi-native-session");
+    const kimiOverlay = path.join(kimiBaseDir, ".galiais-sessions", kimiSession.id);
+    const kimiConfigPath = path.join(kimiOverlay, "config.toml");
+    const kimiConfig = await fs.readFile(kimiConfigPath, "utf8");
+    assert.equal((await fs.stat(kimiConfigPath)).mode & 0o777, 0o600);
+    assert.match(kimiConfig, /default_model\s*=\s*"solbraid-relay\/deepseek-v4"/);
+    assert.match(kimiConfig, /api_key_env\s*=\s*"GALIAIS_GATEWAY_TOKEN"/);
+    assert.ok(kimiConfig.includes(`http://127.0.0.1:18081/openai-chat/relay/sid/${kimiSession.id}/profile/kimi`));
+    assert.ok(kimiConfig.includes("managed:kimi-code"));
+    assert.ok(!kimiConfig.includes(gatewayToken));
+    assert.equal(await fs.readlink(path.join(kimiOverlay, "AGENTS.md")), path.join(kimiBaseDir, "AGENTS.md"));
+    const kimiStartup = (await readEntries()).find(entry => entry.event === "startup" && entry.env.KIMI_CODE_HOME === kimiOverlay);
+    assert.ok(kimiStartup, "Kimi must launch with an isolated KIMI_CODE_HOME");
+    assert.equal(kimiStartup.env.GALIAIS_GATEWAY_TOKEN, gatewayToken);
+    assert.equal(kimiStartup.env.KIMI_MODEL_NAME, null);
+    assert.equal(kimiStartup.configText, kimiConfig);
+
+    const kimiChanged = await rpc("sessions/setModel", {agentId: "kimi", sessionId: kimiSession.id, model: "gemini-3-pro"});
+    assert.equal(kimiChanged.model, "gemini-3-pro");
+    const kimiSetModels = (await readEntries()).filter(entry => entry.event === "set_model" && entry.kind === "kimi");
+    assert.equal(kimiSetModels.at(-1).modelId, "solbraid-relay/gemini-3-pro");
+    const kimiPrompt = await rpc("sessions/prompt", {
+      agentId: "kimi", sessionId: kimiSession.id, text: "hello", provider: {...kimiProvider, model: "gemini-3-pro"},
+    });
+    assert.equal(kimiPrompt.stopReason, "end_turn");
+    const kimiStartups = (await readEntries()).filter(entry => entry.event === "startup" && entry.kind === "kimi" && entry.env.KIMI_CODE_HOME === kimiOverlay);
+    assert.ok(kimiStartups.length >= 2, "changing the model must respawn Kimi with a new overlay config");
+    assert.match(kimiStartups.at(-1).configText, /default_model\s*=\s*"solbraid-relay\/gemini-3-pro"/);
+
+    const minimaxSession = (await rpc("sessions/create", {
+      agentId: "minimax", cwd: home, model: "vendor/model:beta", provider: minimaxProvider,
+    })).session;
+    assert.equal(minimaxSession.providerId, "relay");
+    assert.equal(minimaxSession.model, "vendor/model:beta");
+    assert.equal(minimaxSession.remoteSessionId, "minimax-native-session");
+    const minimaxOverlay = path.join(minimaxBaseDir, ".galiais-sessions", minimaxSession.id);
+    const minimaxConfigPath = path.join(minimaxOverlay, "config.yaml");
+    const minimaxConfig = await fs.readFile(minimaxConfigPath, "utf8");
+    assert.equal((await fs.stat(minimaxConfigPath)).mode & 0o777, 0o600);
+    assert.ok(minimaxConfig.includes('defaultModel: "custom_provider:solbraid-relay/vendor/model:beta"'));
+    assert.ok(minimaxConfig.includes('apiKey: "${GALIAIS_GATEWAY_TOKEN}"'));
+    assert.ok(minimaxConfig.includes(`baseURL: "http://127.0.0.1:18081/openai-chat/relay/sid/${minimaxSession.id}/profile/minimax"`));
+    assert.ok(minimaxConfig.includes('    api: openai-completions'));
+    assert.ok(!minimaxConfig.includes(gatewayToken));
+    assert.equal(await fs.readlink(path.join(minimaxOverlay, "permission.json")), path.join(minimaxBaseDir, "permission.json"));
+    const minimaxStartup = (await readEntries()).find(entry => entry.event === "startup" && entry.env.MINIMAX_DATA_DIR === minimaxOverlay);
+    assert.ok(minimaxStartup, "MiniMax must launch with an isolated MINIMAX_DATA_DIR");
+    assert.equal(minimaxStartup.env.MAVIS_DATA_DIR, minimaxOverlay);
+    assert.equal(minimaxStartup.env.MINIMAX_PROFILE, null);
+    assert.equal(minimaxStartup.env.GALIAIS_GATEWAY_TOKEN, gatewayToken);
+    assert.equal(minimaxStartup.configText, minimaxConfig);
+
+    const minimaxChanged = await rpc("sessions/setModel", {agentId: "minimax", sessionId: minimaxSession.id, model: "plain-model"});
+    assert.equal(minimaxChanged.model, "plain-model");
+    const minimaxSetModel = (await readEntries()).find(entry => entry.event === "set_model" && entry.kind === "minimax");
+    assert.equal(minimaxSetModel.modelId, "custom_provider:solbraid-relay/plain-model");
+    const minimaxPrompt = await rpc("sessions/prompt", {
+      agentId: "minimax", sessionId: minimaxSession.id, text: "hello", provider: {...minimaxProvider, model: "plain-model"},
+    });
+    assert.equal(minimaxPrompt.stopReason, "end_turn");
+    const minimaxStartups = (await readEntries()).filter(entry => entry.event === "startup" && entry.kind === "minimax" && entry.env.MINIMAX_DATA_DIR === minimaxOverlay);
+    assert.ok(minimaxStartups.length >= 2, "changing the model must respawn MiniMax with a new overlay config");
+    assert.ok(minimaxStartups.at(-1).configText.includes('defaultModel: "custom_provider:solbraid-relay/plain-model"'));
+
+    const officialKimi = (await rpc("sessions/create", {
+      agentId: "kimi", cwd: home, model: "kimi-code/kimi-for-coding",
+    })).session;
+    assert.equal(officialKimi.providerId, null);
+    const officialKimiStartup = (await readEntries()).filter(entry => entry.event === "startup" && entry.kind === "kimi" && !entry.env.KIMI_CODE_HOME).at(-1);
+    assert.equal(officialKimiStartup.configFile, path.join(kimiBaseDir, "config.toml"));
+    const officialMinimax = (await rpc("sessions/create", {
+      agentId: "minimax", cwd: home, model: "minimax/MiniMax-M4",
+    })).session;
+    assert.equal(officialMinimax.providerId, null);
+    const officialMinimaxStartup = (await readEntries()).filter(entry => entry.event === "startup" && entry.kind === "minimax" && !entry.env.MINIMAX_DATA_DIR).at(-1);
+    assert.equal(officialMinimaxStartup.configFile, path.join(minimaxBaseDir, "config.yaml"));
+    assert.equal(await fs.readFile(path.join(kimiBaseDir, "config.toml"), "utf8"), baseKimiConfig);
+  }, {FIXTURE_LOG: logFile});
+}
+
 const first = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 const second = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 const third = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 const fourth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 const fifth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
+const sixth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
+const seventh = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
+const eighth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 try {
   await uninstalledConfiguration(first);
   await installedConfiguration(second);
   await configurationEndpoints(third);
   await subscriptionAuthFlow(fourth);
   await subscriptionQuotaFlow(fifth);
+  await kimiSessionExpiryFlow(sixth);
+  await kimiQuotaRefreshFlow(seventh);
+  await providerRoutingFlow(eighth);
   console.log("AGENT_HUB_CONFIGURE_TESTS_PASSED");
 } finally {
   await fs.rm(first, {recursive: true, force: true});
@@ -493,4 +1077,7 @@ try {
   await fs.rm(third, {recursive: true, force: true});
   await fs.rm(fourth, {recursive: true, force: true});
   await fs.rm(fifth, {recursive: true, force: true});
+  await fs.rm(sixth, {recursive: true, force: true});
+  await fs.rm(seventh, {recursive: true, force: true});
+  await fs.rm(eighth, {recursive: true, force: true});
 }

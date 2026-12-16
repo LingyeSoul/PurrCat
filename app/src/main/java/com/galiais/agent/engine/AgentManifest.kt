@@ -581,11 +581,12 @@ object BuiltInAgents {
             args = listOf("acp"),
             authLoginCommand = "kimi login",
         ),
+        providerBridge = UNIFIED_GATEWAY,
         capabilities = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
-            mcp = true, skills = true, delegation = false, customProvider = false,
+            mcp = true, skills = true, delegation = false, customProvider = true,
         ),
     )
 
@@ -610,11 +611,12 @@ object BuiltInAgents {
             args = listOf("acp"),
             authLoginCommand = "mcode login",
         ),
+        providerBridge = UNIFIED_GATEWAY,
         capabilities = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
-            mcp = true, skills = true, delegation = true, customProvider = false,
+            mcp = true, skills = true, delegation = true, customProvider = true,
         ),
     )
 

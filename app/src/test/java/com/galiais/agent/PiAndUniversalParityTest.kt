@@ -78,6 +78,9 @@ class PiAndUniversalParityTest {
             assertTrue("${agent.id} must support modes", agent.capabilities.modes)
             assertTrue("${agent.id} must support steer", agent.capabilities.steer)
             assertTrue("${agent.id} must support effort", agent.capabilities.effort)
+            assertTrue("${agent.id} must support custom providers", agent.capabilities.customProvider)
+            assertNotNull("${agent.id} must bridge custom providers through the local gateway", agent.providerBridge)
+            assertEquals("openai-chat", agent.providerBridge?.gatewayRoute)
         }
         assertEquals("@moonshot-ai/kimi-code@2.10.0", kimi.install.packageName)
         assertEquals("kimi", kimi.launch.command)
@@ -122,6 +125,8 @@ class PiAndUniversalParityTest {
         val kimiWindows = parseAntigravityUsageWindows(kimiQuota)
         assertEquals(listOf("5 小时额度", "7 天额度"), kimiWindows.map { it.label })
         assertEquals(listOf(25, 50), kimiWindows.map { it.usedPercent })
+        assertEquals("已用 25% · 剩余 75%", kimiWindows[0].formattedUsage())
+        assertEquals("已用 50% · 剩余 50%", kimiWindows[1].formattedUsage())
         assertEquals(listOf("2026-12-15 10:00", "2026-12-20 00:00"), kimiWindows.map { it.resetsAt })
 
         val minimaxQuota = JSONObject()

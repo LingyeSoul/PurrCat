@@ -10,8 +10,21 @@
 
 MiniMax 登录态按真实目录与区域偏好读取并兼容旧路径，Kimi 读取凭证有效期与区域配置；两者按官方接口解析 5 小时、7 天、月度或视频窗口、重置时间和套餐过期时间，配额缓存按凭据哈希隔离且不输出密钥。Android 认证卡、Agent 额度卡、用量中心和会话用量面板展示窗口、重置与过期时间，账号池操作只对支持的 Agent 显示。回归覆盖真实目录登录态、配额刷新、请求签名、凭据脱敏和窗口渲染。
 
-- JVM `PiAndUniversalParityTest.subscriptionQuotaWindowsExposeUsageResetAndExpiry`
+2026-12-16 对照 Kimi CLI 2.10 凭据文件与 JWT 声明复现。Kimi 凭据的 `expires_at`/`expires_in` 记录 15 分钟 access token 有效期，登录会话由 30 天 refresh token 维持并由 CLI 自动刷新；旧实现把 access token 过期时间显示为登录信息有效期并据此标记过期，登录后立即显示有效期很短或已过期。Kimi 认证状态改为优先读取 access/refresh JWT 的 `exp` 并取较晚者，refresh token 仍有效时不再标记登录过期；凭据缺少 JWT 声明时保留 `expires_at` 兼容。回归覆盖 access 已过期但 refresh 有效与两者都过期两种输入。
+
+2026-12-16 复查 Kimi 官方订阅用量时再次独立复现：真实凭据的 access token 已过期，直接 `GET https://api.kimi.com/coding/v1/usages` 返回 HTTP 401 `invalid_authentication_error`，而 refresh token 仍有效；旧 `fetchKimiQuota` 从不按 CLI 的 `POST ${oauthHost}/api/oauth/token` 表单协议刷新，也未在 401 时强制刷新重试，导致官方套餐窗口始终为空并退回「仅显示本地用量」。同时旧解析只认已归一化的 `boosterWallet.balanceCents/totalCents`，与 CLI 真实返回的 `balance.{type,amount,amountLeft}`（微美分除以 1e6）及 `monthlyChargeLimit/monthlyUsed` 不兼容；Android 各处额度窗口只显示裸 `formattedPercent()`，没有同时显示已用和剩余。修复为凭据刷新使用官方 client_id 与设备头、`oauth/<storageName>.lock` 互斥、同进程去重、0600 临时文件原子写回并在失败时保留原凭据，主动刷新或 401 重试后回填新凭据哈希；解析兼容原始与归一化钱包；所有额度窗口统一显示「已用 X% · 剩余 Y%」，重置时间独立成行以适配窄屏与大字号。回归覆盖过期后主动刷新、401 强刷重试、轮换写回权限、刷新失败保护、原始钱包解析及 UI 展示。
+
+- JVM `PiAndUniversalParityTest.subscriptionQuotaWindowsExposeUsageResetAndExpiry` `AgentProtocolAdaptationTest.rateLimitSummaryFormatsUsedAndRemainingPercent` `ChatInteractionSuiteTest.quotaWindowsRenderUsedAndRemainingAcrossSurfaces`
 - Node `tools/test-agent-hub-configure.mjs`
+
+## Kimi Code 与 MiniMax Code 选择自定义服务商后仍调用官方订阅
+
+2026-12-16 对照真实 Kimi Code 2.10 与 MiniMax Code 0.8.8 CLI 复现。两个内置清单缺少 `providerBridge` 与 `customProvider` 能力，会话模型抽屉和 Agent 详情不展示自定义服务商；即使应用提交了服务商与模型，Hub 的 ACP 启动逻辑也只给 Pi、OpenCode、OMP 注入网关配置，Kimi 与 MiniMax 进程仍按自身默认配置使用已登录的官方订阅。旧测试只覆盖凭据读取、登录退出与套餐额度，没有从会话创建、模型切换和实际请求入口验证服务商选择。
+
+两个内置清单开放自定义服务商桥接。Hub 为 Kimi 以 `KIMI_CODE_HOME` 指向会话隔离目录，克隆用户 `config.toml` 后写入本地网关 OpenAI 兼容服务商、`api_key_env=GALIAIS_GATEWAY_TOKEN`、模型能力/推理档位与 `solbraid-<providerId>/<model>` 别名；为 MiniMax 以 `MINIMAX_DATA_DIR` 指向会话隔离目录，写入 `custom_provider` 与 `${GALIAIS_GATEWAY_TOKEN}`，模型线名为 `custom_provider:solbraid-<providerId>/<model>`，同时保留用户共享指令、权限、插件与偏好链接并保持 0600 权限。Hub 对两者的 ACP 模型选项和模型目录双向映射并过滤官方订阅模型，模型切换会按新模型重写隔离配置；未选择服务商时不改动原有官方订阅启动路径。真实 CLI 已核对配置可被 `kimi doctor`、`mcode provider list` 解析，会话提示与请求路径均带网关地址与占位令牌而非官方订阅；回归覆盖清单能力、配置生成、隔离与权限、模型双向映射、流式请求和未选择服务商的负例。
+
+- JVM `PiAndUniversalParityTest.kimiAndMinimaxUseOfficialAcpSubscriptionClients`
+- Node `tools/test-agent-hub-configure.mjs` `tools/test-unified-gateway-models.mjs`
 
 ## Kimi Code 与 MiniMax Code 图标未使用官方图片
 
@@ -52,6 +65,12 @@ MiniMax 登录态按真实目录与区域偏好读取并兼容旧路径，Kimi �
 
 - Node `tools/test-live-context-usage.mjs` `tools/self-test.mjs`
 - JVM `PiAndUniversalParityTest.liveUsageUpdatePreservesContextAndTokenBreakdown`
+
+## Kimi Code 与 MiniMax Code 轮内上下文用量不刷新
+
+2026-12-16 对照真实会话落盘结构复现。MiniMax Code 把每次模型请求的用量写入 `~/.minimax/v2/sessions/<日期>/<时间>-session_<base64url(sessionId)>/messages.jsonl` 的 assistant 消息，Kimi Code 把每次请求写入 `~/.kimi-code/sessions/<工作目录>/<sessionId>/agents/main/wire.jsonl` 的 `usage.record`；两者 ACP 都只在整轮结束（或压缩结束）时发送 `usage_update`。Hub 实时探针只接入 OMP 与 OpenCode，Kimi 与 MiniMax 长轮次开头的多步请求期间上下文用量、本轮输入、未缓存输入、缓存读写和输出都停留在上一轮或空值，Kimi 结束时缺少请求级 usage 还会用文本长度估算覆盖明细。两者接入原生存储实时探针，按 sessionId 解析工作目录或编码日期目录并缓存路径，从文件尾解析最新模型步骤的归一化明细，只追加不改写时按文件大小与 mtime 缓存结果；Hub 在事件期间节流采样并发送 `contextOnly` `usage_update`，轮末缺少原生 usage 时回落到同源最新明细，应用沿用现有合并逻辑实时展示。回归覆盖 Kimi/MiniMax 轮内采样、明细字段与轮末回落。
+
+- Node `tools/test-live-context-usage.mjs`
 
 ## 主分支混入临时补丁和合并记录
 

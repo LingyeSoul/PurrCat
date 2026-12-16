@@ -1291,7 +1291,7 @@ fun CodexSettingsScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(rl.label, style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                                 Text(
-                                    rl.formattedPercent() + (rl.resetsAt?.let { " · 重置 $it" } ?: ""),
+                                    rl.formattedUsage(),
                                     style = SolTextRole.Code.style(),
                                     color = if (rl.usedPercent >= 85) G.danger else G.inkMuted,
                                 )
@@ -1304,6 +1304,9 @@ fun CodexSettingsScreen(
                                 height = 5.dp,
                                 shape = CircleShape,
                             )
+                            rl.resetsAt?.let { rst ->
+                                Text("重置时间：$rst", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+                            }
                         }
                     }
                 }

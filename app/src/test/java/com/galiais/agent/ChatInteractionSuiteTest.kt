@@ -3,6 +3,8 @@ package com.galiais.agent
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.Decision
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.EngineUsageReport
+import com.galiais.agent.engine.RateLimitSummary
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.PermissionOption
@@ -15,6 +17,8 @@ import com.galiais.agent.engine.parseElicitationSchema
 import com.galiais.agent.engine.parseRecommendedLabel
 import com.galiais.agent.ui.ToolCallKind
 import com.galiais.agent.ui.approvalScopeOptions
+import com.galiais.agent.ui.buildSubscriptionQuotaDisplay
+import com.galiais.agent.ui.isSessionSubscriptionQuotaAgent
 import com.galiais.agent.ui.isFailedExecution
 import com.galiais.agent.ui.describeToolCall
 import com.galiais.agent.ui.extractTaskListMarker
@@ -32,6 +36,107 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatInteractionSuiteTest {
+
+    @Test
+    fun sessionInfoExposesSubscriptionQuotaForSupportedAgents() {
+        val report = EngineUsageReport(
+            engine = EngineKind.of("minimax"),
+            planLabel = "M Plan",
+            accountLabel = "dev@example.test",
+            rateLimitsAvailable = true,
+            windows = listOf(
+                RateLimitSummary("5 小时额度", 30, "2027-01-15 08:00", 30.0),
+                RateLimitSummary("7 天额度", 60, null, 60.0),
+            ),
+            creditsSummary = "12.50 / 20.00 USD",
+            planExpiresAt = "2027-01-01T00:00:00.000Z",
+            note = "窗口存在时不展示说明",
+        )
+        val display = buildSubscriptionQuotaDisplay(report)
+        assertEquals("MiniMax Code 订阅套餐用量", display.title)
+        assertEquals("M Plan", display.planLabel)
+        assertEquals("dev@example.test", display.accountLabel)
+        assertEquals(listOf("5 小时额度", "7 天额度"), display.windows.map { it.label })
+        assertEquals("2027-01-01 00:00", display.planExpiresAtLabel)
+        assertEquals(listOf("积分余额：12.50 / 20.00 USD"), display.creditLines)
+        assertNull(display.statusLine)
+        assertFalse(display.warningStatus)
+
+        val kimi = report.copy(
+            engine = EngineKind.of("kimi"),
+            planLabel = "Kimi Code",
+            windows = emptyList(),
+            creditsSummary = null,
+            planExpiresAt = null,
+            note = "仅显示本地用量。未获取到官方套餐额度，请确认登录状态或套餐。",
+        )
+        val kimiDisplay = buildSubscriptionQuotaDisplay(kimi)
+        assertEquals("Kimi Code 订阅套餐用量", kimiDisplay.title)
+        assertEquals("Kimi Code", kimiDisplay.planLabel)
+        assertEquals("仅显示本地用量。未获取到官方套餐额度，请确认登录状态或套餐。", kimiDisplay.statusLine)
+
+        val g1 = EngineUsageReport(
+            engine = EngineKind.of("antigravity"),
+            planLabel = "Pro",
+            g1PromptCredits = 120.0,
+            g1FlowCredits = 30.0,
+            spendControlReached = true,
+        )
+        val g1Display = buildSubscriptionQuotaDisplay(g1)
+        assertTrue(g1Display.creditLines.any { it.contains("Prompt 120") && it.contains("Flow 30") })
+        assertTrue(g1Display.warningStatus)
+        assertEquals("已触达组织消费上限，请联系管理员或切换账号", g1Display.statusLine)
+
+        val restricted = report.copy(ordinaryUsageAllowed = false)
+        assertTrue(buildSubscriptionQuotaDisplay(restricted).warningStatus)
+        assertEquals("常规额度状态：已触顶或受限", buildSubscriptionQuotaDisplay(restricted).statusLine)
+
+        for (id in listOf("antigravity", "claude", "codex", "kimi", "minimax")) {
+            assertTrue("$id must show subscription quota", isSessionSubscriptionQuotaAgent(EngineKind.of(id)))
+        }
+        for (id in listOf("pi", "omp", "opencode2", "custom_acp")) {
+            assertFalse("$id must not show subscription quota", isSessionSubscriptionQuotaAgent(EngineKind.of(id)))
+        }
+    }
+
+    @Test
+    fun sessionInfoSheetMountsSubscriptionQuotaCard() {
+        val candidates = listOf(
+            java.io.File("src/main/java/com/galiais/agent/ui/ChatSheets.kt"),
+            java.io.File("app/src/main/java/com/galiais/agent/ui/ChatSheets.kt"),
+        )
+        val source = candidates.firstOrNull { it.isFile }?.readText()
+            ?: error("Could not locate ui/ChatSheets.kt from ${java.io.File("").absolutePath}")
+        assertTrue(source.contains("if (isSessionSubscriptionQuotaAgent(key.engine))"))
+        assertTrue(source.contains("SessionSubscriptionQuotaCard(app, key)"))
+        assertTrue(source.contains("app.conversations.usageReport(key)"))
+        assertTrue(source.contains("订阅套餐用量"))
+    }
+
+    @Test
+    fun quotaWindowsRenderUsedAndRemainingAcrossSurfaces() {
+        val root = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
+            .firstOrNull { java.io.File(it, "app/src/main/java").isDirectory }
+            ?: error("Could not locate repository root from ${java.io.File("").absolutePath}")
+        val surfaces = listOf(
+            "app/src/main/java/com/galiais/agent/ui/AgentParitySheets.kt",
+            "app/src/main/java/com/galiais/agent/ui/ChatSheets.kt",
+            "app/src/main/java/com/galiais/agent/ui/ProviderUiComponents.kt",
+            "app/src/main/java/com/galiais/agent/ui/UsageScreen.kt",
+            "app/src/main/java/com/galiais/agent/ui/SettingsEngineScreens.kt",
+        )
+        for (relative in surfaces) {
+            val file = java.io.File(root, relative)
+            assertTrue("$relative must exist", file.isFile)
+            val source = file.readText()
+            assertTrue("$relative must render used and remaining quota percentages", source.contains("formattedUsage()"))
+        }
+        val provider = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/ProviderUiComponents.kt").readText()
+        assertTrue(provider.contains("剩余 \${100 - fiveUsed}%"))
+        assertTrue(provider.contains("剩余 \${100 - sevenUsed}%"))
+        val usage = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/UsageScreen.kt").readText()
+        assertTrue(usage.contains("已用 \$pct% · 剩余 \${100 - pct}%"))
+    }
 
     @Test
     fun executionDetailsIdentifyFailedCommandsAndTools() {

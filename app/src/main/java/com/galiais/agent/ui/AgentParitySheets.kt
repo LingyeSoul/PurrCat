@@ -160,7 +160,7 @@ fun EngineUsageSheet(
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                             Text(w.label, style = SolTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f))
                                             Text(
-                                                w.formattedPercent(),
+                                                w.formattedUsage(),
                                                 style = SolTextRole.Code.style(),
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = if (w.usedPercent >= 85) G.danger else G.accent,

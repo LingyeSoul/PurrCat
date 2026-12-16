@@ -1138,7 +1138,7 @@ private fun LazyListScope.usageOverview(
                                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(rl.label, style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
-                                            Text(rl.formattedPercent() + (rl.resetsAt?.let { " · 重置 $it" } ?: ""), style = SolTextRole.CodeCaption.style(), color = if (rl.usedPercent >= 85) G.danger else G.inkMuted)
+                                            Text(rl.formattedUsage(), style = SolTextRole.CodeCaption.style(), color = if (rl.usedPercent >= 85) G.danger else G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         }
                                         SolLinearProgress(
                                             progress = rl.progressFraction(),
@@ -1148,6 +1148,9 @@ private fun LazyListScope.usageOverview(
                                             height = 5.dp,
                                             shape = CircleShape,
                                         )
+                                        rl.resetsAt?.let { rst ->
+                                            Text("重置时间：$rst", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+                                        }
                                     }
                                 }
                             } else if (quotaWindows.isNotEmpty()) {
@@ -1156,9 +1159,11 @@ private fun LazyListScope.usageOverview(
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(rl.label, style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                                             Text(
-                                                rl.formattedPercent() + (rl.resetsAt?.let { " · 重置 $it" } ?: ""),
+                                                rl.formattedUsage(),
                                                 style = SolTextRole.CodeCaption.style(),
                                                 color = if (rl.usedPercent >= 85) G.danger else G.inkMuted,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         SolLinearProgress(
@@ -1169,13 +1174,16 @@ private fun LazyListScope.usageOverview(
                                             height = 5.dp,
                                             shape = CircleShape,
                                         )
+                                        rl.resetsAt?.let { rst ->
+                                            Text("重置时间：$rst", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+                                        }
                                     }
                                 }
                             } else if (fivePct >= 0 || weekPct >= 0) {
-                                val pct = if (fivePct >= 0) fivePct else weekPct
+                                val pct = (if (fivePct >= 0) fivePct else weekPct).coerceIn(0, 100)
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(if (fivePct >= 0) "5h 实时配额已用" else "周配额已用", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
-                                    Text("$pct% · 剩余 ${100 - pct}%", style = SolTextRole.CodeCaption.style(), color = if (pct >= 85) G.danger else G.inkMuted)
+                                    Text(if (fivePct >= 0) "5h 实时配额" else "周配额", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                                    Text("已用 $pct% · 剩余 ${100 - pct}%", style = SolTextRole.CodeCaption.style(), color = if (pct >= 85) G.danger else G.inkMuted)
                                 }
                                 SolLinearProgress(
                                     progress = (pct / 100f).coerceIn(0f, 1f),

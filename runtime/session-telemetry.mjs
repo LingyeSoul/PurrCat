@@ -1031,6 +1031,231 @@ export async function readOpenCodeSessionContextUsage(opts) {
   }
 }
 
+function nonNegativeTokenCount(value) {
+  const count = Number(value);
+  return Number.isFinite(count) && count > 0 ? count : 0;
+}
+
+async function readTailText(filePath, stat, maxBytes) {
+  const start = Math.max(0, stat.size - maxBytes);
+  const buffer = Buffer.allocUnsafe(stat.size - start);
+  const handle = await fsp.open(filePath, "r");
+  try {
+    await handle.read(buffer, 0, buffer.length, start);
+  } finally {
+    await handle.close();
+  }
+  return buffer.toString("utf8");
+}
+
+function rememberContextUsage(cache, key, value, maxSize) {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > maxSize) cache.delete(cache.keys().next().value);
+  return value;
+}
+
+const LIVE_USAGE_TAIL_BYTES = 512 * 1024;
+const LIVE_USAGE_CACHE_MAX = 32;
+const kimiWirePathCache = new Map();
+const kimiContextUsageCache = new Map();
+const minimaxSessionDirCache = new Map();
+const minimaxContextUsageCache = new Map();
+
+async function resolveKimiWirePath(sessionsDir, remoteSessionId) {
+  const cacheKey = `${sessionsDir}\0${remoteSessionId}`;
+  const cached = kimiWirePathCache.get(cacheKey);
+  if (cached) {
+    const stat = await fsp.stat(cached).catch(() => null);
+    if (stat?.isFile()) return cached;
+    kimiWirePathCache.delete(cacheKey);
+  }
+  const direct = path.join(sessionsDir, remoteSessionId, "agents", "main", "wire.jsonl");
+  if ((await fsp.stat(direct).catch(() => null))?.isFile()) {
+    kimiWirePathCache.set(cacheKey, direct);
+    return direct;
+  }
+  const workdirs = await fsp.readdir(sessionsDir, {withFileTypes: true}).catch(() => []);
+  for (const entry of workdirs) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const candidate = path.join(sessionsDir, entry.name, remoteSessionId, "agents", "main", "wire.jsonl");
+    if ((await fsp.stat(candidate).catch(() => null))?.isFile()) {
+      kimiWirePathCache.set(cacheKey, candidate);
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function latestKimiWireUsage(text) {
+  let measuredTokens = 0;
+  const lines = text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!line.startsWith("{") || line.length > 64 * 1024) continue;
+    if (!line.includes("usage.record") && !line.includes("token_counting.measured")) continue;
+    let record;
+    try { record = JSON.parse(line); } catch { continue; }
+    if (record?.type === "usage.record" && record.usage && typeof record.usage === "object") {
+      const usage = record.usage;
+      const cacheRead = nonNegativeTokenCount(usage.inputCacheRead);
+      const cacheWrite = nonNegativeTokenCount(usage.inputCacheCreation);
+      const inputTokens = nonNegativeTokenCount(usage.inputOther) + cacheRead + cacheWrite;
+      const outputTokens = nonNegativeTokenCount(usage.output);
+      const used = inputTokens + outputTokens;
+      if (used > 0) {
+        return {
+          used,
+          inputTokens,
+          cachedInputTokens: cacheRead,
+          cacheWriteTokens: cacheWrite,
+          outputTokens,
+          reasoningTokens: 0,
+        };
+      }
+    } else if (record?.type === "token_counting.measured" && measuredTokens <= 0) {
+      measuredTokens = nonNegativeTokenCount(record.tokens);
+    }
+  }
+  return measuredTokens > 0 ? {used: measuredTokens} : null;
+}
+
+/**
+ * Live context usage from Kimi Code's append-only agent wire log
+ * (`sessions/<workspace>/<sessionId>/agents/main/wire.jsonl`). Each completed model
+ * request appends a `usage.record`; ACP only emits `usage_update` when the turn ends.
+ */
+export async function readKimiSessionContextUsage(opts = {}) {
+  const sessionsDir = String(opts.sessionsDir || "");
+  const remoteSessionId = String(opts.remoteSessionId || opts.sessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!sessionsDir || !/^[a-zA-Z0-9._-]{4,128}$/.test(remoteSessionId)) return null;
+  const filePath = await resolveKimiWirePath(sessionsDir, remoteSessionId);
+  if (!filePath) return null;
+  const stat = await fsp.stat(filePath).catch(() => null);
+  if (!stat?.isFile() || stat.size <= 0) return null;
+  const stamp = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  const cached = kimiContextUsageCache.get(filePath);
+  let usage = null;
+  if (cached && cached.stamp === stamp) {
+    usage = cached.usage;
+  } else {
+    const text = await readTailText(filePath, stat, LIVE_USAGE_TAIL_BYTES);
+    usage = latestKimiWireUsage(text);
+    rememberContextUsage(kimiContextUsageCache, filePath, {stamp, usage}, LIVE_USAGE_CACHE_MAX);
+  }
+  if (!usage) return null;
+  return {...usage, size: fallbackContextWindow};
+}
+
+async function findMiniMaxSessionDir(sessionsDir, sessionId) {
+  const rawId = Buffer.from(sessionId, "utf8");
+  const encodedVariants = new Set([
+    rawId.toString("base64url"),
+    rawId.toString("base64").replace(/=+$/g, ""),
+    rawId.toString("base64"),
+  ]);
+  const suffixes = [...encodedVariants].flatMap(encoded => [`-session_${encoded}`, `session_${encoded}`]).concat(sessionId);
+  async function walk(dir, depth) {
+    if (depth > 4) return null;
+    const entries = (await fsp.readdir(dir, {withFileTypes: true}).catch(() => [])).sort((a, b) => b.name.localeCompare(a.name));
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(dir, entry.name);
+      if (suffixes.some(suffix => entry.name.endsWith(suffix))) return full;
+      if (depth < 3) {
+        const found = await walk(full, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  return await walk(sessionsDir, 0);
+}
+
+async function resolveMiniMaxMessagesPath(dataDirs, sessionId) {
+  for (const dataDir of dataDirs) {
+    const sessionsDir = path.join(String(dataDir || ""), "v2", "sessions");
+    const cacheKey = `${sessionsDir}\0${sessionId}`;
+    let sessionDir = minimaxSessionDirCache.get(cacheKey);
+    if (sessionDir) {
+      const stat = await fsp.stat(sessionDir).catch(() => null);
+      if (!stat?.isDirectory()) {
+        minimaxSessionDirCache.delete(cacheKey);
+        sessionDir = null;
+      }
+    }
+    if (!sessionDir) {
+      sessionDir = await findMiniMaxSessionDir(sessionsDir, sessionId);
+      if (sessionDir) minimaxSessionDirCache.set(cacheKey, sessionDir);
+    }
+    if (sessionDir) return path.join(sessionDir, "messages.jsonl");
+  }
+  return null;
+}
+
+
+function latestMiniMaxMessageUsage(text) {
+  const lines = text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!line.startsWith("{") || !line.includes('"usage"')) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    const message = entry?.message;
+    if (!message || message.role !== "assistant") continue;
+    if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+    if (!message.usage || typeof message.usage !== "object") continue;
+    const usage = message.usage;
+    const cacheRead = nonNegativeTokenCount(usage.cacheRead);
+    const cacheWrite = nonNegativeTokenCount(usage.cacheWrite);
+    const inputTokens = nonNegativeTokenCount(usage.input) + cacheRead + cacheWrite;
+    const outputTokens = nonNegativeTokenCount(usage.output);
+    const used = inputTokens + outputTokens;
+    if (used <= 0) continue;
+    return {
+      used,
+      inputTokens,
+      cachedInputTokens: cacheRead,
+      cacheWriteTokens: cacheWrite,
+      outputTokens,
+      reasoningTokens: 0,
+    };
+  }
+  return null;
+}
+
+/**
+ * Live context usage from MiniMax Code's canonical v2 session history
+ * (`<dataDir>/v2/sessions/<date>/<time>-session_<base64url(sessionId)>/messages.jsonl`).
+ * Every assistant message stores that model request's usage, while ACP reports it only
+ * after the turn (or compaction) settles.
+ */
+export async function readMiniMaxSessionContextUsage(opts = {}) {
+  const dataDirs = (Array.isArray(opts.dataDirs) ? opts.dataDirs : [])
+    .map(dir => String(dir || "").trim())
+    .filter(Boolean);
+  const remoteSessionId = String(opts.remoteSessionId || opts.sessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!dataDirs.length || !/^[a-zA-Z0-9._-]{4,128}$/.test(remoteSessionId)) return null;
+  const messagesPath = await resolveMiniMaxMessagesPath(dataDirs, remoteSessionId);
+  if (!messagesPath) return null;
+  const stat = await fsp.stat(messagesPath).catch(() => null);
+  if (!stat?.isFile() || stat.size <= 0) return null;
+  const stamp = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  const cached = minimaxContextUsageCache.get(messagesPath);
+  let usage = null;
+  if (cached && cached.stamp === stamp) {
+    usage = cached.usage;
+  } else {
+    const text = await readTailText(messagesPath, stat, LIVE_USAGE_TAIL_BYTES);
+    usage = latestMiniMaxMessageUsage(text);
+    rememberContextUsage(minimaxContextUsageCache, messagesPath, {stamp, usage}, LIVE_USAGE_CACHE_MAX);
+  }
+  if (!usage) return null;
+  return {...usage, size: fallbackContextWindow};
+}
+
 /** Full-session telemetry from Pi or OMP JSONL transcript (`type: "message"`, `role: "assistant"`). */
 async function readPiOrOmpJsonlTelemetry({agentId, filePath, fallbackModel = "", fallbackContextWindow = 0}) {
   if (!filePath || !fs.existsSync(filePath)) return null;

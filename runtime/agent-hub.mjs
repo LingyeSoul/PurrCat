@@ -2,12 +2,14 @@ import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import {existsSync, mkdirSync, watch as watchFileSync} from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import {createHash, randomBytes, randomUUID} from "node:crypto";
 import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {createInterface} from "node:readline";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
+import toml from "./vendor-smol-toml.cjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "./plan-progress.mjs";
 import {agyModelOptions} from "./agent-model-options.mjs";
 import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts} from "./tool-details.mjs";
@@ -16,6 +18,9 @@ import {
   openCodeNativeModelEntry,
   ompModelLines,
   mergeOmpGatewayProvider,
+  buildKimiGatewayConfig,
+  renderMiniMaxGatewayConfig,
+  MINIMAX_CUSTOM_PROVIDER_PREFIX,
 } from "./unified-gateway-models.mjs";
 import {createAgentConfigStore, listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
 import {
@@ -96,6 +101,8 @@ import {
   readCodexSessionTelemetry,
   readClaudeSessionTelemetry,
   readOmpSessionContextUsage,
+  readKimiSessionContextUsage,
+  readMiniMaxSessionContextUsage,
   readOpenCodeSessionContextUsage,
   reconcileSessionTelemetryToLedger,
 } from "./session-telemetry.mjs";
@@ -422,6 +429,27 @@ function isOmpEngine(idOrManifest) {
 
 function isUnifiedGatewayEngine(idOrManifest) {
   return isOpenCodeEngine(idOrManifest) || isOmpEngine(idOrManifest);
+}
+
+function isKimiEngine(idOrManifest) {
+  if (!idOrManifest) return false;
+  if (typeof idOrManifest === "string") {
+    return idOrManifest === "kimi" || manifests.get(idOrManifest)?.baseEngineId === "kimi";
+  }
+  return idOrManifest.id === "kimi" || idOrManifest.baseEngineId === "kimi";
+}
+
+function isMiniMaxEngine(idOrManifest) {
+  if (!idOrManifest) return false;
+  if (typeof idOrManifest === "string") {
+    return idOrManifest === "minimax" || manifests.get(idOrManifest)?.baseEngineId === "minimax";
+  }
+  return idOrManifest.id === "minimax" || idOrManifest.baseEngineId === "minimax";
+}
+
+/** Engines whose app-facing model ids are rewritten for a provider-qualified wire model. */
+function supportsGatewayProviderModels(idOrManifest) {
+  return isUnifiedGatewayEngine(idOrManifest) || isKimiEngine(idOrManifest) || isMiniMaxEngine(idOrManifest);
 }
 
 function isAgyEngine(idOrManifest) {
@@ -1363,7 +1391,11 @@ const MINIMAX_QUOTA_HOSTS = Object.freeze({
   en: {dev: "https://platform.minimax.io", test: "https://platform.minimax.io", staging: "https://platform.minimax.io", prod: "https://platform.minimax.io"},
 });
 const SUBSCRIPTION_QUOTA_TTL_MS = 60_000;
+const KIMI_OAUTH_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
+const KIMI_ACCESS_TOKEN_MIN_REFRESH_SECONDS = 300;
+const KIMI_ACCESS_TOKEN_REFRESH_RATIO = 0.5;
 const subscriptionQuotaCache = new Map();
+const kimiCredentialRefreshInFlight = new Map();
 
 function cleanOptionalText(value) {
   return typeof value === "string" && value.trim() ? value.trim() : "";
@@ -1381,6 +1413,17 @@ function parseTimestampMs(value) {
   if (Number.isFinite(numeric) && numeric > 0) return numeric < 1e12 ? Math.round(numeric * 1000) : Math.round(numeric);
   const parsed = Date.parse(text);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function jwtExpiryMs(token) {
+  const parts = cleanOptionalText(token).split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
+    return parseTimestampMs(payload?.exp);
+  } catch {
+    return null;
+  }
 }
 
 function scalarNumber(value) {
@@ -1555,11 +1598,21 @@ async function resolveKimiAuthInfo() {
       oauthHost,
       region,
       credHash: "",
+      credentialFile: "",
+      credentialName: "",
+      accessTokenExpiresAt: null,
+      accessTokenExpiresIn: null,
     };
   }
   const accessToken = cleanOptionalText(chosen.data.access_token ?? chosen.data.accessToken);
   const refreshToken = cleanOptionalText(chosen.data.refresh_token ?? chosen.data.refreshToken);
-  const tokenExpiresAt = parseTimestampMs(chosen.data.expires_at ?? chosen.data.expiresAt ?? chosen.data.expiry);
+  const storedExpiresAt = parseTimestampMs(chosen.data.expires_at ?? chosen.data.expiresAt ?? chosen.data.expiry);
+  const storedExpiresIn = scalarNumber(chosen.data.expires_in ?? chosen.data.expiresIn);
+  const accessExpiresAt = jwtExpiryMs(accessToken) ?? storedExpiresAt;
+  const refreshExpiresAt = jwtExpiryMs(refreshToken);
+  const tokenExpiresAt = [accessExpiresAt, refreshExpiresAt].reduce((latest, value) => (
+    value && value > latest ? value : latest
+  ), 0) || null;
   const candidateEmail = [chosen.data.email, chosen.data.account?.email, chosen.data.user?.email].find(value => typeof value === "string" && value.includes("@"));
   const info = {
     agentId: "kimi",
@@ -1576,8 +1629,253 @@ async function resolveKimiAuthInfo() {
     oauthHost: chosenOAuthHost,
     region: chosenRegion,
     credHash: sha256Text(chosen.raw.trim()),
+    credentialFile: chosen.file,
+    credentialName: chosen.name,
+    accessTokenExpiresAt: accessExpiresAt,
+    accessTokenExpiresIn: storedExpiresIn && storedExpiresIn > 0 ? storedExpiresIn : null,
   };
   return info;
+}
+
+function kimiAccessTokenNeedsRefresh(info, nowMs = Date.now()) {
+  if (!cleanOptionalText(info?.accessToken)) return true;
+  const expiresAt = info?.accessTokenExpiresAt;
+  if (!expiresAt) return false;
+  const lifetime = scalarNumber(info?.accessTokenExpiresIn);
+  const thresholdSec = lifetime && lifetime > 0
+    ? Math.max(KIMI_ACCESS_TOKEN_MIN_REFRESH_SECONDS, lifetime * KIMI_ACCESS_TOKEN_REFRESH_RATIO)
+    : KIMI_ACCESS_TOKEN_MIN_REFRESH_SECONDS;
+  return expiresAt - nowMs <= thresholdSec * 1000;
+}
+
+function kimiCredentialSnapshot(data, raw, fallback = {}) {
+  const accessToken = cleanOptionalText(data?.access_token ?? data?.accessToken) || cleanOptionalText(fallback.accessToken);
+  const refreshToken = cleanOptionalText(data?.refresh_token ?? data?.refreshToken) || cleanOptionalText(fallback.refreshToken);
+  const storedExpiresAt = parseTimestampMs(data?.expires_at ?? data?.expiresAt ?? data?.expiry);
+  const storedExpiresIn = scalarNumber(data?.expires_in ?? data?.expiresIn);
+  const accessExpiresAt = jwtExpiryMs(accessToken) ?? storedExpiresAt ?? fallback.accessTokenExpiresAt ?? null;
+  const refreshExpiresAt = jwtExpiryMs(refreshToken);
+  const tokenExpiresAt = [accessExpiresAt, refreshExpiresAt].reduce((latest, value) => (
+    value && value > latest ? value : latest
+  ), 0) || null;
+  return {
+    accessToken,
+    refreshToken,
+    accessTokenExpiresAt: accessExpiresAt,
+    accessTokenExpiresIn: storedExpiresIn && storedExpiresIn > 0 ? storedExpiresIn : (fallback.accessTokenExpiresIn ?? null),
+    tokenExpiresAt,
+    tokenExpired: Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now()),
+    credHash: sha256Text(String(raw ?? "").trim()),
+  };
+}
+
+function applyKimiCredentialSnapshot(info, snapshot) {
+  if (!info || !snapshot) return false;
+  info.accessToken = snapshot.accessToken;
+  info.refreshToken = snapshot.refreshToken;
+  info.accessTokenExpiresAt = snapshot.accessTokenExpiresAt;
+  info.accessTokenExpiresIn = snapshot.accessTokenExpiresIn;
+  info.tokenExpiresAt = snapshot.tokenExpiresAt;
+  info.tokenExpired = snapshot.tokenExpired;
+  info.credHash = snapshot.credHash;
+  return true;
+}
+
+async function withKimiRefreshLock(lockDir, fn) {
+  const deadline = Date.now() + 8_000;
+  let acquired = false;
+  while (Date.now() <= deadline) {
+    try {
+      await fs.mkdir(path.dirname(lockDir), {recursive: true, mode: 0o700});
+      await fs.mkdir(lockDir, {mode: 0o700});
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") return null;
+      const stat = await fs.stat(lockDir).catch(() => null);
+      if (!stat) continue;
+      if (Date.now() - stat.mtimeMs > 5_000) {
+        await fs.rm(lockDir, {recursive: true, force: true}).catch(() => {});
+        continue;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  if (!acquired) return null;
+  const touch = setInterval(() => {
+    const now = new Date();
+    fs.utimes(lockDir, now, now).catch(() => {});
+  }, 2_000);
+  touch.unref?.();
+  try {
+    return await fn();
+  } finally {
+    clearInterval(touch);
+    await fs.rm(lockDir, {recursive: true, force: true}).catch(() => {});
+  }
+}
+
+async function writeFileAtomicPrivate(file, text) {
+  const dir = path.dirname(file);
+  await fs.mkdir(dir, {recursive: true, mode: 0o700});
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  let pending = false;
+  try {
+    await fs.writeFile(tmp, text, {encoding: "utf8", mode: 0o600, flag: "wx"});
+    pending = true;
+    await fs.chmod(tmp, 0o600);
+    await fs.rename(tmp, file);
+    pending = false;
+  } finally {
+    if (pending) await fs.rm(tmp, {force: true}).catch(() => {});
+  }
+}
+
+function kimiAsciiHeader(value, fallback = "unknown") {
+  const cleaned = String(value ?? "").replace(/[^\x20-\x7E]/g, "").trim();
+  return cleaned || fallback;
+}
+
+function kimiCliVersion() {
+  const manifest = manifests.get("kimi");
+  const packageName = cleanOptionalText(manifest?.install?.package);
+  const match = /@moonshot-ai\/kimi-code@([^@\s]+)/.exec(packageName);
+  return match?.[1] || "2.10.0";
+}
+
+async function kimiDeviceHeaders() {
+  const version = kimiCliVersion();
+  const headers = {
+    "User-Agent": `kimi-code-cli/${version}`,
+    "X-Msh-Platform": "kimi_code_cli",
+    "X-Msh-Version": version,
+    "X-Msh-Device-Name": kimiAsciiHeader(os.hostname()),
+    "X-Msh-Device-Model": kimiAsciiHeader(`${os.type()} ${os.release()} ${os.arch()}`.trim()),
+    "X-Msh-Os-Version": kimiAsciiHeader(os.release()),
+  };
+  let deviceId = "";
+  try {
+    deviceId = (await fs.readFile(path.join(kimiCodeHome(), "device_id"), "utf8")).trim();
+  } catch {}
+  if (deviceId) headers["X-Msh-Device-Id"] = kimiAsciiHeader(deviceId);
+  return headers;
+}
+
+async function requestKimiTokenRefresh(info, refreshToken) {
+  const oauthHost = String(info.oauthHost || KIMI_REGION_PROFILES["mainland-cn"].oauthHost).replace(/\/+$/, "");
+  const body = new URLSearchParams({
+    client_id: KIMI_OAUTH_CLIENT_ID,
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+  }).toString();
+  const response = await fetchJsonResponseWithTimeout(`${oauthHost}/api/oauth/token`, {
+    method: "POST",
+    headers: {
+      ...(await kimiDeviceHeaders()),
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body,
+  }, 10_000);
+  if (!response.ok || !response.payload) return null;
+  const accessToken = cleanOptionalText(response.payload.access_token);
+  const expiresIn = scalarNumber(response.payload.expires_in);
+  if (!accessToken || !expiresIn || expiresIn <= 0) return null;
+  const nextRefreshToken = cleanOptionalText(response.payload.refresh_token) || refreshToken;
+  return {
+    accessToken,
+    refreshToken: nextRefreshToken,
+    expiresIn,
+    scope: cleanOptionalText(response.payload.scope),
+    tokenType: cleanOptionalText(response.payload.token_type),
+  };
+}
+
+async function performKimiAccessTokenRefresh(info, {force = false, failedAccessToken = ""} = {}) {
+  const file = cleanOptionalText(info?.credentialFile);
+  if (!file) return null;
+  const home = kimiCodeHome();
+  const storageName = (cleanOptionalText(info.credentialName) || path.basename(file) || "kimi-code").replace(/\.json$/i, "");
+  const lockDir = path.join(home, "oauth", `${storageName}.lock`);
+  return await withKimiRefreshLock(lockDir, async () => {
+    let raw = "";
+    let data = null;
+    try {
+      raw = await fs.readFile(file, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed;
+    } catch {}
+    if (!data) return null;
+    const diskSnapshot = kimiCredentialSnapshot(data, raw, info);
+    const diskToken = diskSnapshot.accessToken;
+    const failedToken = cleanOptionalText(failedAccessToken);
+    const diskChanged = Boolean(diskToken) && diskToken !== cleanOptionalText(info.accessToken) && diskToken !== failedToken;
+    const diskUsable = diskSnapshot.accessTokenExpiresAt
+      ? diskSnapshot.accessTokenExpiresAt > Date.now() + 1_000
+      : Boolean(diskToken);
+    if (diskChanged && diskUsable) return diskSnapshot;
+    if (!force && diskToken === cleanOptionalText(info.accessToken) && !kimiAccessTokenNeedsRefresh({
+      accessToken: diskToken,
+      accessTokenExpiresAt: diskSnapshot.accessTokenExpiresAt,
+      accessTokenExpiresIn: diskSnapshot.accessTokenExpiresIn,
+    })) {
+      return diskSnapshot;
+    }
+    const currentRefresh = cleanOptionalText(data.refresh_token ?? data.refreshToken) || cleanOptionalText(info.refreshToken);
+    if (!currentRefresh) return null;
+    const refreshed = await requestKimiTokenRefresh(info, currentRefresh);
+    if (!refreshed) return null;
+    const expiresAtSec = Math.floor(Date.now() / 1000) + refreshed.expiresIn;
+    const nextData = {...data};
+    const camelCase = data.access_token === undefined && data.accessToken !== undefined;
+    if (camelCase) {
+      nextData.accessToken = refreshed.accessToken;
+      nextData.refreshToken = refreshed.refreshToken;
+      nextData.expiresAt = expiresAtSec;
+      nextData.expiresIn = refreshed.expiresIn;
+      if (refreshed.scope) nextData.scope = refreshed.scope;
+      if (refreshed.tokenType) nextData.tokenType = refreshed.tokenType;
+      delete nextData.revokedReasonCode;
+    } else {
+      nextData.access_token = refreshed.accessToken;
+      nextData.refresh_token = refreshed.refreshToken;
+      nextData.expires_at = expiresAtSec;
+      nextData.expires_in = refreshed.expiresIn;
+      if (refreshed.scope) nextData.scope = refreshed.scope;
+      nextData.token_type = refreshed.tokenType || cleanOptionalText(data.token_type) || "Bearer";
+      delete nextData.revoked_reason_code;
+    }
+    const nextRaw = JSON.stringify(nextData, null, 2) + "\n";
+    await writeFileAtomicPrivate(file, nextRaw);
+    return kimiCredentialSnapshot(nextData, nextRaw, {
+      ...info,
+      accessToken: refreshed.accessToken,
+      refreshToken: refreshed.refreshToken,
+      accessTokenExpiresAt: jwtExpiryMs(refreshed.accessToken) ?? expiresAtSec * 1000,
+      accessTokenExpiresIn: refreshed.expiresIn,
+    });
+  });
+}
+
+async function refreshKimiAccessToken(info, options = {}) {
+  if (!info?.loggedIn) return null;
+  const file = cleanOptionalText(info?.credentialFile);
+  if (!file) return null;
+  const existing = kimiCredentialRefreshInFlight.get(file);
+  if (existing) {
+    const shared = await existing.catch(() => null);
+    if (shared) applyKimiCredentialSnapshot(info, shared);
+    return shared;
+  }
+  const task = performKimiAccessTokenRefresh(info, options).catch(() => null);
+  kimiCredentialRefreshInFlight.set(file, task);
+  try {
+    const snapshot = await task;
+    if (snapshot) applyKimiCredentialSnapshot(info, snapshot);
+    return snapshot;
+  } finally {
+    if (kimiCredentialRefreshInFlight.get(file) === task) kimiCredentialRefreshInFlight.delete(file);
+  }
 }
 
 function minimaxRegionLabel(region) {
@@ -1737,19 +2035,28 @@ async function resolveMiniMaxAuthInfo() {
   return chosen;
 }
 
-async function fetchJsonWithTimeout(url, options, timeoutMs) {
+async function fetchJsonResponseWithTimeout(url, options, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {...options, signal: controller.signal});
-    if (!response.ok) return null;
+    if (!response.ok) return {ok: false, status: Number(response.status) || 0, payload: null};
     const payload = await response.json().catch(() => null);
-    return payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
+    return {
+      ok: true,
+      status: Number(response.status) || 0,
+      payload: payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null,
+    };
   } catch {
-    return null;
+    return {ok: false, status: 0, payload: null};
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchJsonWithTimeout(url, options, timeoutMs) {
+  const response = await fetchJsonResponseWithTimeout(url, options, timeoutMs);
+  return response.ok ? response.payload : null;
 }
 
 function assertMinimaxPayload(payload, label) {
@@ -1901,12 +2208,35 @@ function parseKimiUsagePayload(payload, context) {
   const wallet = payload.boosterWallet && typeof payload.boosterWallet === "object" && !Array.isArray(payload.boosterWallet) ? payload.boosterWallet : null;
   let creditsSummary = null;
   if (wallet) {
-    const balanceCents = scalarNumber(wallet.balanceCents ?? wallet.balance_cents);
-    const totalCents = scalarNumber(wallet.totalCents ?? wallet.total_cents);
-    const currency = cleanOptionalText(wallet.currency) || "USD";
+    let balanceCents = scalarNumber(wallet.balanceCents ?? wallet.balance_cents);
+    let totalCents = scalarNumber(wallet.totalCents ?? wallet.total_cents);
+    let currency = cleanOptionalText(wallet.currency);
+    const legacyBalance = wallet.balance && typeof wallet.balance === "object" && !Array.isArray(wallet.balance) ? wallet.balance : null;
+    if (balanceCents === null && legacyBalance && cleanOptionalText(legacyBalance.type) === "BOOSTER") {
+      const amountRaw = scalarNumber(legacyBalance.amount);
+      if (amountRaw !== null && amountRaw > 0) {
+        const toCents = value => {
+          const cents = Math.trunc(value) / 1_000_000;
+          return cents > 0 && cents < 1 ? 1 : Math.round(cents);
+        };
+        totalCents = toCents(amountRaw);
+        const amountLeftRaw = scalarNumber(legacyBalance.amountLeft ?? legacyBalance.amount_left);
+        balanceCents = amountLeftRaw !== null ? toCents(amountLeftRaw) : 0;
+      }
+    }
+    if (!currency) {
+      const moneyCurrency = rawMoney => (
+        rawMoney && typeof rawMoney === "object" && !Array.isArray(rawMoney)
+          ? cleanOptionalText(rawMoney.currency)
+          : ""
+      );
+      currency = moneyCurrency(wallet.monthlyChargeLimit ?? wallet.monthly_charge_limit)
+        || moneyCurrency(wallet.monthlyUsed ?? wallet.monthly_used);
+    }
     if (balanceCents !== null) {
       const balance = (balanceCents / 100).toFixed(2);
-      creditsSummary = totalCents !== null ? `${balance} / ${(totalCents / 100).toFixed(2)} ${currency}` : `${balance} ${currency}`;
+      const finalCurrency = currency || "USD";
+      creditsSummary = totalCents !== null ? `${balance} / ${(totalCents / 100).toFixed(2)} ${finalCurrency}` : `${balance} ${finalCurrency}`;
     }
   }
   const tokenExpiresAt = context?.tokenExpiresAt || null;
@@ -2000,17 +2330,35 @@ function parseMinimaxQuotaPayload(payload, context) {
 }
 
 async function fetchKimiQuota(info) {
-  if (!info?.loggedIn || !info.accessToken) return null;
+  if (!info?.loggedIn || (!info.accessToken && !info.refreshToken)) return null;
   const baseUrl = String(info.baseUrl || KIMI_REGION_PROFILES["mainland-cn"].baseUrl).replace(/\/+$/, "");
-  const payload = await fetchJsonWithTimeout(`${baseUrl}/usages`, {
+  let refreshAttempted = false;
+  if (info.refreshToken && kimiAccessTokenNeedsRefresh(info)) {
+    refreshAttempted = true;
+    await refreshKimiAccessToken(info);
+  }
+  if (!info.accessToken) return null;
+  const usageHeaders = {
+    ...(await kimiDeviceHeaders()),
+    Accept: "application/json",
+  };
+  const request = () => fetchJsonResponseWithTimeout(`${baseUrl}/usages`, {
     method: "GET",
     headers: {
-      Accept: "application/json",
+      ...usageHeaders,
       Authorization: `Bearer ${info.accessToken}`,
     },
   }, 10_000);
-  if (!payload) return null;
-  return parseKimiUsagePayload(payload, {
+  let response = await request();
+  if (response.status === 401 && info.refreshToken && !refreshAttempted) {
+    const failedToken = info.accessToken;
+    refreshAttempted = true;
+    const refreshed = await refreshKimiAccessToken(info, {force: true, failedAccessToken: failedToken});
+    if (!refreshed) return null;
+    response = await request();
+  }
+  if (!response.ok || !response.payload) return null;
+  return parseKimiUsagePayload(response.payload, {
     tier: "Kimi Code",
     email: info.email,
     region: info.region,
@@ -2604,37 +2952,50 @@ function usesSessionProtocol(protocol) {
 const UNIFIED_GATEWAY_PROVIDER_PREFIX = "solbraid";
 const UNIFIED_GATEWAY_REF_RE = new RegExp(`^${UNIFIED_GATEWAY_PROVIDER_PREFIX}-[a-z0-9][a-z0-9_-]*/`);
 
+function gatewayProviderPrefix(agentId, providerId) {
+  const key = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}`;
+  return isMiniMaxEngine(agentId) ? `${MINIMAX_CUSTOM_PROVIDER_PREFIX}${key}/` : `${key}/`;
+}
+
 /** Map an app-facing model id to the provider-qualified id these ACP agents advertise. */
 function toWireModel(agentId, providerId, model) {
-  if (!isUnifiedGatewayEngine(agentId) || typeof model !== "string" || !model) return model;
-  if (UNIFIED_GATEWAY_REF_RE.test(model) || !providerId) return model;
-  return `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}/${model}`;
+  if (!supportsGatewayProviderModels(agentId) || typeof model !== "string" || !model || !providerId) return model;
+  const prefix = gatewayProviderPrefix(agentId, providerId);
+  if (model.startsWith(prefix)) return model;
+  if ((isUnifiedGatewayEngine(agentId) || isKimiEngine(agentId)) && UNIFIED_GATEWAY_REF_RE.test(model)) return model;
+  return `${prefix}${model}`;
 }
 
 /** Map a provider-qualified model id from these ACP agents back to the app-facing id. */
 function toAppModel(agentId, providerId, model) {
-  if (!isUnifiedGatewayEngine(agentId) || !providerId || typeof model !== "string") return model;
-  const prefix = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}/`;
+  if (!supportsGatewayProviderModels(agentId) || !providerId || typeof model !== "string") return model;
+  const prefix = gatewayProviderPrefix(agentId, providerId);
   return model.startsWith(prefix) ? model.slice(prefix.length) : model;
 }
 
 function normalizeGatewayConfigOptions(agentId, providerId, configOptions) {
-  if (!isUnifiedGatewayEngine(agentId) || !providerId || !Array.isArray(configOptions)) return configOptions;
+  if (!supportsGatewayProviderModels(agentId) || !providerId || !Array.isArray(configOptions)) return configOptions;
+  const prefix = gatewayProviderPrefix(agentId, providerId);
+  const providerScoped = isKimiEngine(agentId) || isMiniMaxEngine(agentId);
   return configOptions.map(option => {
     if (option?.id !== "model") return option;
-    return {
-      ...option,
-      currentValue: toAppModel(agentId, providerId, option.currentValue),
-      options: Array.isArray(option.options)
-        ? option.options.map(item => ({...item, value: toAppModel(agentId, providerId, item.value)}))
-        : option.options,
-    };
+    const options = Array.isArray(option.options)
+      ? option.options
+          .filter(item => !providerScoped || typeof item?.value !== "string"
+            || item.value.startsWith(prefix) || item.value === option.currentValue)
+          .map(item => ({...item, value: toAppModel(agentId, providerId, item.value)}))
+      : option.options;
+    return {...option, currentValue: toAppModel(agentId, providerId, option.currentValue), options};
   });
 }
 
 function normalizeGatewayModels(agentId, providerId, models) {
-  if (!isUnifiedGatewayEngine(agentId) || !providerId || !Array.isArray(models)) return models;
-  return models.map(item => ({...item, modelId: toAppModel(agentId, providerId, item.modelId)}));
+  if (!supportsGatewayProviderModels(agentId) || !providerId || !Array.isArray(models)) return models;
+  const prefix = gatewayProviderPrefix(agentId, providerId);
+  const providerScoped = isKimiEngine(agentId) || isMiniMaxEngine(agentId);
+  return models
+    .filter(item => !providerScoped || typeof item?.modelId !== "string" || item.modelId.startsWith(prefix))
+    .map(item => ({...item, modelId: toAppModel(agentId, providerId, item.modelId)}));
 }
 
 function normalizeConfigOptionsForAgent(agentId, providerId, configOptions) {
@@ -2819,6 +3180,7 @@ function buildOpenCodeGatewayConfig(providerInfo, agentId = "opencode2", session
  * - Pi uses PiRpcDriver's isolated PI_CODING_AGENT_DIR overlay ($GALIAIS_GATEWAY_TOKEN).
  * - OpenCode injects provider definitions via per-process OPENCODE_CONFIG_CONTENT + GALIAIS_GATEWAY_TOKEN.
  * - OMP references env var name GALIAIS_GATEWAY_TOKEN in models.yml (no plaintext secret on disk).
+ * - Kimi and MiniMax use per-session isolated homes with env-referenced gateway credentials.
  */
 async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
   if (!isOmpEngine(agentId)) return;
@@ -2834,7 +3196,128 @@ async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
   await writeTextAtomic(file, next, 0o600);
 }
 
+function safeOverlaySessionSegment(sessionId) {
+  const value = String(sessionId || "session").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  return value || "session";
+}
+
+async function linkSharedAgentEntries(baseDir, overlayDir, names) {
+  for (const name of names) {
+    const source = path.join(baseDir, name);
+    const sourceStat = await fs.lstat(source).catch(error => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
+    });
+    if (!sourceStat) continue;
+    const destination = path.join(overlayDir, name);
+    const existing = await fs.lstat(destination).catch(error => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
+    });
+    if (existing) {
+      if (!existing.isSymbolicLink()) continue;
+      const target = await fs.readlink(destination).catch(() => null);
+      if (target === source) continue;
+      await fs.unlink(destination);
+    }
+    try {
+      await fs.symlink(source, destination);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+  }
+}
+
+async function readKimiBaseConfig(baseHome) {
+  const file = path.join(baseHome, "config.toml");
+  let raw;
+  try {
+    raw = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return {};
+    throw new Error(`读取 Kimi 配置失败：${error.message}`, {cause: error});
+  }
+  if (!raw.trim()) return {};
+  let parsed;
+  try {
+    parsed = toml.parse(raw);
+  } catch (error) {
+    throw new Error(`Kimi 配置 config.toml 无法解析：${error.message}`, {cause: error});
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Kimi 配置 config.toml 必须为 TOML 表");
+  }
+  return parsed;
+}
+
+async function prepareKimiGatewayConfig(providerInfo, sessionId) {
+  const baseHome = kimiCodeHome();
+  const overlayDir = path.join(baseHome, ".galiais-sessions", safeOverlaySessionSegment(sessionId));
+  await fs.mkdir(overlayDir, {recursive: true, mode: 0o700});
+  const providerKey = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerInfo.id}`;
+  const baseUrl = unifiedGatewayBaseUrl(providerInfo, "kimi", sessionId);
+  const baseConfig = await readKimiBaseConfig(baseHome);
+  const config = buildKimiGatewayConfig(baseConfig, {
+    providerInfo,
+    providerKey,
+    baseUrl,
+    selectedModel: providerInfo.model || (Array.isArray(providerInfo.models) ? providerInfo.models[0] : null) || null,
+  });
+  const text = toml.stringify(config);
+  await writeTextAtomic(
+    path.join(overlayDir, "config.toml"),
+    text.endsWith("\n") ? text : text + "\n",
+    0o600,
+  );
+  await linkSharedAgentEntries(baseHome, overlayDir, ["tui.toml", "AGENTS.md", "mcp.json", "skills", "agents", "plugins"]);
+  return {overlayDir, providerKey};
+}
+
+async function minimaxBaseDataDirectory() {
+  const directories = minimaxDataDirectories();
+  for (const directory of directories) {
+    const stat = await fs.stat(directory).catch(error => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
+    });
+    if (stat?.isDirectory()) return directory;
+  }
+  return directories[0] || path.join(HOME, ".minimax");
+}
+
+async function prepareMiniMaxGatewayConfig(providerInfo, sessionId) {
+  const baseDir = await minimaxBaseDataDirectory();
+  const overlayDir = path.join(baseDir, ".galiais-sessions", safeOverlaySessionSegment(sessionId));
+  await fs.mkdir(overlayDir, {recursive: true, mode: 0o700});
+  const providerKey = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerInfo.id}`;
+  const baseUrl = unifiedGatewayBaseUrl(providerInfo, "minimax", sessionId);
+  const text = renderMiniMaxGatewayConfig({
+    providerInfo,
+    providerKey,
+    baseUrl,
+    selectedModel: providerInfo.model || (Array.isArray(providerInfo.models) ? providerInfo.models[0] : null) || null,
+    providerName: providerInfo.name || "Solbraid",
+  });
+  await writeTextAtomic(path.join(overlayDir, "config.yaml"), text, 0o600);
+  await linkSharedAgentEntries(
+    baseDir,
+    overlayDir,
+    [".builtin-skills", "agents", "integrations", "plugins", "preferences", "permission.json", "AGENTS.md", "PERSONA.md"],
+  );
+  return {overlayDir, providerKey};
+}
+
 const LIVE_CONTEXT_SAMPLE_MS = 900;
+
+/** Resolve which native session store backs live context sampling for an agent. */
+function liveContextBackendForAgent(agentId) {
+  if (isOmpEngine(agentId)) return "omp";
+  if (isOpenCodeEngine(agentId)) return "opencode2";
+  const baseId = manifests.get(agentId)?.baseEngineId || agentId;
+  if (baseId === "kimi") return "kimi";
+  if (baseId === "minimax") return "minimax";
+  return "";
+}
 
 /** Read the newest model-step context footprint from each CLI's own on-disk session store. */
 function readLiveContextUsage({backend, agentId, remoteSessionId, fallbackContextWindow}) {
@@ -2849,6 +3332,20 @@ function readLiveContextUsage({backend, agentId, remoteSessionId, fallbackContex
     const databaseFile = openCodeDatabaseForAgent(agentId);
     if (!databaseFile) return Promise.resolve(null);
     return readOpenCodeSessionContextUsage({databaseFile, sessionId: remoteSessionId, fallbackContextWindow});
+  }
+  if (backend === "kimi") {
+    return readKimiSessionContextUsage({
+      sessionsDir: path.join(kimiCodeHome(), "sessions"),
+      remoteSessionId,
+      fallbackContextWindow,
+    });
+  }
+  if (backend === "minimax") {
+    return readMiniMaxSessionContextUsage({
+      dataDirs: minimaxDataDirectories(),
+      remoteSessionId,
+      fallbackContextWindow,
+    });
   }
   return Promise.resolve(null);
 }
@@ -2866,10 +3363,10 @@ function liveContextUsageFields(usage) {
 }
 
 /**
- * OMP and OpenCode report context usage only once per ACP turn (`usage_update` when the turn
- * finishes), so a long multi-step turn leaves the chat header on the previous turn's numbers.
- * Sample their own session stores instead and stream each model step's context footprint and
- * token breakdown.
+ * ACP agents under Kimi Code, MiniMax Code, OMP and OpenCode report context usage only once
+ * per turn (`usage_update` when the turn finishes), so long multi-step turns leave the chat
+ * header on the previous turn's numbers. Sample their native session stores and stream each
+ * model step's context footprint and token breakdown.
  */
 function createLiveContextProbe({agentId, backend, sessionId, sessionKey}) {
   let lastSampleAt = 0;
@@ -2892,6 +3389,7 @@ function createLiveContextProbe({agentId, backend, sessionId, sessionKey}) {
       fallbackContextWindow: turn.contextWindow || record?.lastContextWindow || 0,
     }).then(usage => {
       if (!usage || turn.cancelled || turn.finished) return;
+      turn.liveContextUsage = usage;
       const signature = [
         usage.used,
         usage.size,
@@ -3004,6 +3502,21 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   }
   if (activeAgyRemote && activeAgyRemote.localOnlyGuard !== false) {
     env.GALIAIS_REMOTE_SESSION = "1";
+  }
+  if (providerInfo?.id && isKimiEngine(id)) {
+    const prepared = await prepareKimiGatewayConfig(providerInfo, sessionId);
+    env.KIMI_CODE_HOME = prepared.overlayDir;
+    for (const keyName of Object.keys(env)) {
+      if (keyName.startsWith("KIMI_MODEL_")) delete env[keyName];
+    }
+    env.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
+  } else if (providerInfo?.id && isMiniMaxEngine(id)) {
+    const prepared = await prepareMiniMaxGatewayConfig(providerInfo, sessionId);
+    env.MINIMAX_DATA_DIR = prepared.overlayDir;
+    env.MAVIS_DATA_DIR = prepared.overlayDir;
+    delete env.MINIMAX_PROFILE;
+    delete env.MAVIS_PROFILE;
+    env.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
   }
   await syncUnifiedGatewayConfig(id, providerInfo);
   let effectiveManifest = manifest;
@@ -3125,7 +3638,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   }
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const driverGeneration = ++nextDriverGeneration;
-  const liveContextBackend = isOmpAgent ? "omp" : (isOpenCodeAgent ? "opencode2" : "");
+  const liveContextBackend = liveContextBackendForAgent(id);
+  const hasLiveContextProbe = liveContextBackend !== "";
   const probeLiveContextUsage = createLiveContextProbe({agentId: id, backend: liveContextBackend, sessionId, sessionKey: key});
   const onEvent = (turn, evt) => {
     // 恢复历史会话期间抑制 ACP 历史重放，防止前端重复拼接整段聊天记录
@@ -3385,7 +3899,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.awaitingNextStepStart = true;
         }
       }
-      if (isOmpAgent || isOpenCodeAgent) probeLiveContextUsage(turn);
+      if (hasLiveContextProbe) probeLiveContextUsage(turn);
     }
     // Keep the persisted session metadata in sync so reopening a session still
     // exposes available commands, title, or post-compaction context without waiting.
@@ -3404,7 +3918,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       }
     }
     if (upd?.sessionUpdate === "compaction_update" || upd?.sessionUpdate === "compaction_summary_chunk" || upd?._meta?.["opencode/compaction"]) {
-      if (turn && (isOmpAgent || isOpenCodeAgent)) probeLiveContextUsage(turn);
+      if (turn && hasLiveContextProbe) probeLiveContextUsage(turn);
       const compactUsed = Number(upd?.used ?? upd?._meta?.["opencode/compaction"]?.used ?? -1);
       if (compactUsed >= 0) {
         const liveRecord = sessions.get(key);
@@ -8984,6 +9498,28 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               }
             }
           }
+          if (liveContextBackendForAgent(m.id) && !exactUsage && record.remoteSessionId) {
+            const backend = liveContextBackendForAgent(m.id);
+            const sampled = await readLiveContextUsage({
+              backend,
+              agentId: m.id,
+              remoteSessionId: record.remoteSessionId,
+              fallbackContextWindow: turn.contextWindow || record.lastContextWindow || 0,
+            }).catch(() => null);
+            const latest = sampled?.used > 0 ? sampled : turn.liveContextUsage;
+            if (latest?.used > 0) {
+              turn.usageEnd = latest.used;
+              if (latest.size > 0) turn.contextWindow = latest.size;
+              exactUsage = {
+                input_tokens: latest.inputTokens ?? 0,
+                output_tokens: latest.outputTokens ?? 0,
+                cache_read_tokens: latest.cachedInputTokens ?? 0,
+                cache_write_tokens: latest.cacheWriteTokens ?? 0,
+                thinking_tokens: latest.reasoningTokens ?? 0,
+                total_tokens: latest.used,
+              };
+            }
+          }
           turn.finished = true;
           if (turn.currentThought && !turn.currentThought.completedAtMs) {
             turn.currentThought.completedAtMs = Date.now();
@@ -10719,6 +11255,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           liveQuota = fastMode
             ? cachedSubscriptionQuota(ag, startCredHash)
             : await fetchSubscriptionLiveQuota(ag, authInfo, {force: forceLive});
+          if (authInfo.loggedIn) {
+            const refreshedHash = authInfo.credHash || "";
+            if (refreshedHash && refreshedHash !== startCredHash) {
+              startCredHash = refreshedHash;
+              startActiveKey = authInfo.email || `${ag}-${refreshedHash.slice(0, 8)}`;
+            }
+            startEmail = authInfo.email || startEmail;
+          }
           pools[ag] = subscriptionPool(ag, authInfo, liveQuota);
         } else {
           const pool = accountPoolStore.reconcileAgent(ag);

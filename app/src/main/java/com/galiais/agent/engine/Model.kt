@@ -370,23 +370,32 @@ data class RateLimitSummary(
     val resetsAt: String? = null,
     val usedPercentPrecise: Double? = null,
 ) {
-    fun formattedPercent(): String {
-        val p = usedPercentPrecise
-        return if (p != null && !p.isNaN()) {
-            val clamped = p.coerceIn(0.0, 100.0)
-            val rounded = kotlin.math.round(clamped)
-            if (kotlin.math.abs(clamped - rounded) < 0.05) {
-                "${rounded.toInt()}%"
-            } else {
-                String.format(java.util.Locale.ROOT, "%.1f%%", clamped)
-            }
+    private fun effectiveUsedPercent(): Double {
+        val precise = usedPercentPrecise
+        return if (precise != null && !precise.isNaN()) {
+            precise.coerceIn(0.0, 100.0)
         } else {
-            "${usedPercent.coerceIn(0, 100)}%"
+            usedPercent.coerceIn(0, 100).toDouble()
         }
     }
 
-    fun progressFraction(): Float =
-        ((usedPercentPrecise ?: usedPercent.toDouble()) / 100.0).toFloat().coerceIn(0f, 1f)
+    private fun formatPercentValue(percent: Double): String {
+        val clamped = percent.coerceIn(0.0, 100.0)
+        val rounded = kotlin.math.round(clamped)
+        return if (kotlin.math.abs(clamped - rounded) < 0.05) {
+            "${rounded.toInt()}%"
+        } else {
+            String.format(java.util.Locale.ROOT, "%.1f%%", clamped)
+        }
+    }
+
+    fun formattedPercent(): String = formatPercentValue(effectiveUsedPercent())
+
+    fun formattedRemainingPercent(): String = formatPercentValue(100.0 - effectiveUsedPercent())
+
+    fun formattedUsage(): String = "已用 ${formattedPercent()} · 剩余 ${formattedRemainingPercent()}"
+
+    fun progressFraction(): Float = (effectiveUsedPercent() / 100.0).toFloat().coerceIn(0f, 1f)
 }
 
 /** 三端统一的 `/usage` 实时配额与会话用量报告。 */

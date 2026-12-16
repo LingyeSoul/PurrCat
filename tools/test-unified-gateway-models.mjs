@@ -10,6 +10,11 @@ import {
   piModelEntry,
   ompModelLines,
   mergeOmpGatewayProvider,
+  buildKimiGatewayConfig,
+  renderMiniMaxGatewayConfig,
+  MINIMAX_CUSTOM_PROVIDER_PREFIX,
+  KIMI_GATEWAY_API_KEY_ENV,
+  MINIMAX_GATEWAY_API_KEY_PLACEHOLDER,
 } from "../runtime/unified-gateway-models.mjs";
 import {preparePiGatewayAgentDir} from "../runtime/pi-rpc-driver.mjs";
 import * as profileMgr from "../runtime/profile-manager.mjs";
@@ -239,6 +244,84 @@ try {
 } finally {
   await fs.rm(tmpParity, {recursive: true, force: true});
 }
+
+// Kimi Code and MiniMax Code route custom providers through isolated config overlays.
+const kimiBase = {
+  default_model: "managed/old",
+  providers: {managed: {type: "kimi"}},
+  models: {
+    "solbraid-relay/old-model": {provider: "solbraid-relay", model: "old-model"},
+    "managed/model": {provider: "managed", model: "model"},
+  },
+};
+const kimiGateway = buildKimiGatewayConfig(kimiBase, {
+  providerInfo: provider,
+  providerKey: "solbraid-relay",
+  baseUrl: "http://127.0.0.1:18080/openai-chat/relay/sid/s1/profile/kimi",
+  selectedModel: "deepseek-v4",
+});
+assert.equal(kimiBase.default_model, "managed/old");
+assert.ok("solbraid-relay/old-model" in kimiBase.models, "build must not mutate the base config");
+assert.equal(kimiGateway.default_model, "solbraid-relay/deepseek-v4");
+assert.equal(kimiGateway.providers["solbraid-relay"].type, "openai");
+assert.equal(kimiGateway.providers["solbraid-relay"].api_key_env, KIMI_GATEWAY_API_KEY_ENV);
+assert.equal(kimiGateway.providers["solbraid-relay"].base_url, "http://127.0.0.1:18080/openai-chat/relay/sid/s1/profile/kimi");
+assert.equal(kimiGateway.providers.managed.type, "kimi");
+assert.ok(!("solbraid-relay/old-model" in kimiGateway.models));
+assert.ok("managed/model" in kimiGateway.models);
+assert.deepEqual(kimiGateway.models["solbraid-relay/deepseek-v4"], {
+  provider: "solbraid-relay",
+  model: "deepseek-v4",
+  max_context_size: 128000,
+  capabilities: ["tool_use", "image_in", "thinking"],
+  display_name: "deepseek-v4",
+  max_output_size: 16000,
+  support_efforts: ["low", "high", "max"],
+  default_effort: "high",
+});
+assert.deepEqual(kimiGateway.models["solbraid-relay/gemini-3-pro"].capabilities, ["tool_use", "image_in", "thinking"]);
+assert.throws(() => buildKimiGatewayConfig({}, {
+  providerInfo: provider,
+  providerKey: "bad key",
+  baseUrl: "http://127.0.0.1:1",
+  selectedModel: "deepseek-v4",
+}), /标识无效/);
+assert.throws(() => buildKimiGatewayConfig({}, {
+  providerInfo: provider,
+  providerKey: "solbraid-relay",
+  baseUrl: "http://127.0.0.1:1",
+  selectedModel: "missing-model",
+}), /未包含模型/);
+
+const slashProvider = {
+  id: "relay",
+  name: 'Relay "Quoted"',
+  models: ["vendor/model:beta"],
+  modelCapabilities: {
+    "vendor/model:beta": {contextWindow: 64000, maxOutputTokens: 4096, inputTypes: ["text", "image"], supportsReasoning: true},
+  },
+  modelEfforts: {"vendor/model:beta": ["low", "high"]},
+};
+const miniMaxYaml = renderMiniMaxGatewayConfig({
+  providerInfo: slashProvider,
+  providerKey: "solbraid-relay",
+  baseUrl: "http://127.0.0.1:18080/openai-chat/relay/sid/s1/profile/minimax",
+  selectedModel: "vendor/model:beta",
+  providerName: slashProvider.name,
+});
+assert.ok(miniMaxYaml.includes(`defaultModel: "${MINIMAX_CUSTOM_PROVIDER_PREFIX}solbraid-relay/vendor/model:beta"`));
+assert.ok(miniMaxYaml.includes(`apiKey: "${MINIMAX_GATEWAY_API_KEY_PLACEHOLDER}"`));
+assert.ok(miniMaxYaml.includes('\n  "solbraid-relay":\n'));
+assert.ok(miniMaxYaml.includes('\n      "vendor/model:beta":\n'));
+assert.ok(miniMaxYaml.includes('\n    name: "Relay \\"Quoted\\""\n'));
+assert.ok(miniMaxYaml.includes("\n          context: 64000\n"));
+assert.ok(miniMaxYaml.includes("\n          output: 4096\n"));
+assert.ok(miniMaxYaml.includes("\n        reasoning: true\n"));
+assert.ok(miniMaxYaml.includes("\n        attachment: true\n"));
+assert.ok(miniMaxYaml.includes('\n            - "high"\n'));
+assert.ok(miniMaxYaml.includes('\n          defaultEffort: "high"\n'));
+assert.ok(miniMaxYaml.includes("\n    api: openai-completions\n"));
+assert.ok(!miniMaxYaml.includes("gw-secret-do-not-write"));
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   console.log("UNIFIED_GATEWAY_MODELS_TESTS_PASSED");

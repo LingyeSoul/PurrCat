@@ -229,3 +229,133 @@ export function ompModelLines(spec, indent) {
   if (openCodeInputs(spec)) lines.push(`${child}input: [text, image]`);
   return lines;
 }
+
+const GATEWAY_PROVIDER_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const KIMI_GATEWAY_DEFAULT_MAX_CONTEXT = 131072;
+const MINIMAX_GATEWAY_DEFAULT_CONTEXT = 128000;
+const MINIMAX_GATEWAY_DEFAULT_OUTPUT = 16384;
+export const KIMI_GATEWAY_API_KEY_ENV = "GALIAIS_GATEWAY_TOKEN";
+export const MINIMAX_GATEWAY_API_KEY_PLACEHOLDER = "${GALIAIS_GATEWAY_TOKEN}";
+export const MINIMAX_CUSTOM_PROVIDER_PREFIX = "custom_provider:";
+
+function requireGatewayProviderKey(providerKey) {
+  const key = String(providerKey || "").trim();
+  if (!GATEWAY_PROVIDER_KEY_RE.test(key)) throw new Error(`网关服务商标识无效：${key || "(empty)"}`);
+  return key;
+}
+
+function selectedGatewaySpec(providerInfo, providerKey, selectedModel) {
+  const specs = unifiedGatewayModelSpecs(providerInfo);
+  const selected = typeof selectedModel === "string" && selectedModel.trim()
+    ? selectedModel.trim()
+    : (typeof providerInfo?.model === "string" && providerInfo.model.trim() ? providerInfo.model.trim() : specs[0].id);
+  if (!specs.some(spec => spec.id === selected)) {
+    throw new Error(`服务商 ${providerInfo?.name || providerInfo?.id || ""} 未包含模型 ${selected}`);
+  }
+  return {specs, selected, providerKey: requireGatewayProviderKey(providerKey)};
+}
+
+/** Kimi Code config.toml object for a custom provider routed through the local gateway. */
+export function buildKimiGatewayConfig(baseConfig, {providerInfo, providerKey, baseUrl, selectedModel}) {
+  const base = baseConfig && typeof baseConfig === "object" && !Array.isArray(baseConfig) ? baseConfig : {};
+  const resolved = selectedGatewaySpec(providerInfo, providerKey, selectedModel);
+  const gatewayKey = resolved.providerKey;
+  const aliasFor = model => `${gatewayKey}/${model}`;
+  const priorModels = base.models && typeof base.models === "object" && !Array.isArray(base.models) ? base.models : {};
+  const models = Object.fromEntries(Object.entries(priorModels).filter(([, entry]) => (
+    !entry || typeof entry !== "object" || Array.isArray(entry) || entry.provider !== gatewayKey
+  )));
+  for (const spec of resolved.specs) {
+    const capabilities = ["tool_use"];
+    if (spec.inputTypes.includes("image")) capabilities.push("image_in");
+    if (spec.supportsReasoning) capabilities.push("thinking");
+    const efforts = spec.efforts.filter(level => level !== "off" && level !== "none");
+    const entry = {
+      provider: gatewayKey,
+      model: spec.id,
+      max_context_size: spec.contextWindow || KIMI_GATEWAY_DEFAULT_MAX_CONTEXT,
+      capabilities,
+      ...(spec.name ? {display_name: spec.name} : {}),
+    };
+    if (spec.maxOutputTokens) entry.max_output_size = spec.maxOutputTokens;
+    if (spec.supportsReasoning && efforts.length) {
+      entry.support_efforts = efforts;
+      entry.default_effort = efforts.includes("high") ? "high" : efforts[0];
+    }
+    models[aliasFor(spec.id)] = entry;
+  }
+  const priorProviders = base.providers && typeof base.providers === "object" && !Array.isArray(base.providers)
+    ? base.providers
+    : {};
+  return {
+    ...base,
+    providers: {
+      ...priorProviders,
+      [gatewayKey]: {
+        ...(providerInfo?.name ? {display_name: String(providerInfo.name)} : {}),
+        type: "openai",
+        base_url: String(baseUrl),
+        api_key_env: KIMI_GATEWAY_API_KEY_ENV,
+      },
+    },
+    models,
+    default_model: aliasFor(resolved.selected),
+  };
+}
+
+function yamlQuoted(value) {
+  return JSON.stringify(String(value ?? ""));
+}
+
+/** MiniMax Code config.yaml text for a custom provider routed through the local gateway. */
+export function renderMiniMaxGatewayConfig({providerInfo, providerKey, baseUrl, selectedModel, providerName}) {
+  const resolved = selectedGatewaySpec(providerInfo, providerKey, selectedModel);
+  const gatewayKey = resolved.providerKey;
+  const lines = [
+    "logLevel: info",
+    `defaultModel: ${yamlQuoted(`${MINIMAX_CUSTOM_PROVIDER_PREFIX}${gatewayKey}/${resolved.selected}`)}`,
+    "custom_provider:",
+    `  ${yamlQuoted(gatewayKey)}:`,
+    `    name: ${yamlQuoted(providerName || providerInfo?.name || "Solbraid")}`,
+    "    kind: custom",
+    "    enabled: true",
+    "    api: openai-completions",
+    "    options:",
+    `      apiKey: ${yamlQuoted(MINIMAX_GATEWAY_API_KEY_PLACEHOLDER)}`,
+    `      baseURL: ${yamlQuoted(baseUrl)}`,
+    "      authMode: api-key",
+    "    models:",
+  ];
+  for (const spec of resolved.specs) {
+    const inputs = spec.inputTypes.length > 0 ? spec.inputTypes : ["text"];
+    const efforts = spec.efforts.filter(level => level !== "none");
+    lines.push(
+      `      ${yamlQuoted(spec.id)}:`,
+      `        name: ${yamlQuoted(spec.name || spec.id)}`,
+      `        reasoning: ${spec.supportsReasoning ? "true" : "false"}`,
+      "        tool_call: true",
+      `        attachment: ${inputs.includes("image") ? "true" : "false"}`,
+      "        limit:",
+      `          context: ${spec.contextWindow || MINIMAX_GATEWAY_DEFAULT_CONTEXT}`,
+      `          output: ${spec.maxOutputTokens || MINIMAX_GATEWAY_DEFAULT_OUTPUT}`,
+      "        modalities:",
+      "          input:",
+    );
+    for (const kind of inputs) lines.push(`            - ${yamlQuoted(kind)}`);
+    if (spec.supportsReasoning && efforts.length > 0) {
+      lines.push(
+        "        thinking:",
+        "          effortOptions:",
+      );
+      for (const level of efforts) lines.push(`            - ${yamlQuoted(level)}`);
+      lines.push(`          defaultEffort: ${yamlQuoted(efforts.includes("high") ? "high" : efforts[0])}`);
+    } else if (spec.supportsReasoning) {
+      lines.push(
+        "        thinking_config:",
+        "          mode: switchable",
+        `          default_value: ${yamlQuoted("true")}`,
+      );
+    }
+  }
+  return lines.join("\n") + "\n";
+}

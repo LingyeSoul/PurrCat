@@ -6,10 +6,13 @@ import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {PiRpcDriver} from "../runtime/pi-rpc-driver.mjs";
+import {readKimiSessionContextUsage, readMiniMaxSessionContextUsage} from "../runtime/session-telemetry.mjs";
 
 const HUB = fileURLToPath(new URL("../runtime/agent-hub.mjs", import.meta.url));
 const OMP_SID = "01a27642-b22b-75a9-8241-82adfa8c6101";
 const OPENCODE_SID = "ses_live_context_fixture";
+const KIMI_SID = "session_live_context_fixture";
+const MINIMAX_SID = "mvs_live_context_fixture";
 
 const piFixtureSource = String.raw`
 let buffer = Buffer.alloc(0);
@@ -67,9 +70,17 @@ process.stdin.on("data", chunk => {
 `;
 
 const acpFixtureSource = String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
 const readline = require("node:readline");
 const kind = process.argv[2];
-const sessionId = kind === "omp" ? "01a27642-b22b-75a9-8241-82adfa8c6101" : "ses_live_context_fixture";
+const sessionId = kind === "omp"
+  ? "01a27642-b22b-75a9-8241-82adfa8c6101"
+  : kind === "kimi"
+    ? "session_live_context_fixture"
+    : kind === "minimax"
+      ? "mvs_live_context_fixture"
+      : "ses_live_context_fixture";
 const send = value => process.stdout.write(JSON.stringify(value) + "\n");
 const update = payload => send({jsonrpc: "2.0", method: "session/update", params: {sessionId, update: payload}});
 const rl = readline.createInterface({input: process.stdin});
@@ -87,16 +98,63 @@ rl.on("line", line => {
   } else if (message.method === "session/set_mode") {
     send({jsonrpc:"2.0", id:message.id, error:{code:-32602, message:"mode refused"}});
   } else if (message.method === "session/set_config_option") {
-    const changed = require("node:fs").existsSync(process.env.HOME + "/mode-changed");
+    const changed = fs.existsSync(process.env.HOME + "/mode-changed");
     send({jsonrpc:"2.0", id:message.id, result:{configOptions:[{id:"mode", currentValue:changed ? "build" : message.params.value}]}});
   } else if (message.method === "session/prompt") {
-    require("node:fs").appendFileSync(process.env.HOME + "/dispatches", kind + "\n");
+    fs.appendFileSync(process.env.HOME + "/dispatches", kind + "\n");
+    if (kind === "kimi") {
+      const wire = path.join(process.env.HOME, ".kimi-code", "sessions", "wd_fixture", sessionId, "agents", "main", "wire.jsonl");
+      fs.mkdirSync(path.dirname(wire), {recursive: true});
+      fs.writeFileSync(wire, [
+        JSON.stringify({type: "metadata", protocol_version: "1.5"}),
+        JSON.stringify({
+          type: "usage.record",
+          agentId: "main",
+          model: "kimi-code/kimi-for-coding",
+          usage: {inputOther: 300, inputCacheRead: 900, inputCacheCreation: 50, output: 10},
+          usageScope: "turn",
+          time: Date.now(),
+        }),
+        JSON.stringify({type: "token_counting.measured", agentId: "main", tokens: 1260, time: Date.now()}),
+      ].join("\n") + "\n");
+    } else if (kind === "minimax") {
+      const sessionDir = path.join(
+        process.env.HOME,
+        ".minimax",
+        "v2",
+        "sessions",
+        "2026",
+        "12",
+        "16",
+        "12-00-00-000-session_" + Buffer.from(sessionId, "utf8").toString("base64url"),
+      );
+      fs.mkdirSync(sessionDir, {recursive: true});
+      fs.writeFileSync(path.join(sessionDir, "messages.jsonl"), JSON.stringify({
+        message_id: "msg-1",
+        turn_id: "turn-1",
+        message: {
+          role: "assistant",
+          provider: "minimax",
+          model: "MiniMax-M3.1-Flash",
+          stopReason: "toolUse",
+          timestamp: Date.now(),
+          usage: {input: 300, output: 10, cacheRead: 900, cacheWrite: 50, totalTokens: 1260},
+        },
+      }) + "\n");
+    }
     update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "live-" + kind}});
     setTimeout(() => {
-      const usage = kind === "omp"
-        ? {inputTokens: 300, outputTokens: 10, totalTokens: 1210, cachedReadTokens: 900}
-        : {inputTokens: 300, outputTokens: 10, totalTokens: 1214, cachedReadTokens: 900, thoughtTokens: 4};
-      send({jsonrpc: "2.0", id: message.id, result: {stopReason: "end_turn", usage}});
+      const result = kind === "kimi"
+        ? {stopReason: "end_turn"}
+        : {
+          stopReason: "end_turn",
+          usage: kind === "omp"
+            ? {inputTokens: 300, outputTokens: 10, totalTokens: 1210, cachedReadTokens: 900}
+            : kind === "opencode2"
+              ? {inputTokens: 300, outputTokens: 10, totalTokens: 1214, cachedReadTokens: 900, thoughtTokens: 4}
+              : {inputTokens: 300, outputTokens: 10, totalTokens: 1260, cachedReadTokens: 900, cachedWriteTokens: 50},
+        };
+      send({jsonrpc: "2.0", id: message.id, result});
     }, 700);
   } else if (message.id !== undefined) {
     send({jsonrpc: "2.0", id: message.id, result: {}});
@@ -113,7 +171,7 @@ function liveUsageEvent(frames, agentId, sessionId) {
 
 function startHub(home) {
   const env = {...process.env, HOME: home, USERPROFILE: home, SOLBRAID_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock"), GALIAIS_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock")};
-  for (const key of ["PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DB"]) delete env[key];
+  for (const key of ["PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DB", "KIMI_CODE_HOME", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"]) delete env[key];
   const child = spawn(process.execPath, [HUB], {env, stdio: ["pipe", "pipe", "pipe"]});
   const frames = [];
   const pending = new Map();
@@ -239,6 +297,8 @@ async function testHubLiveUsage() {
       manifests: [
         {id: "omp", name: "OMP Fixture", protocol: "acp", launch: {command: process.execPath, args: [agentScript, "omp"]}},
         {id: "opencode2", name: "OpenCode Fixture", protocol: "acp", launch: {command: process.execPath, args: [agentScript, "opencode2"]}},
+        {id: "kimi", name: "Kimi Fixture", protocol: "acp", launch: {command: process.execPath, args: [agentScript, "kimi"]}},
+        {id: "minimax", name: "MiniMax Fixture", protocol: "acp", launch: {command: process.execPath, args: [agentScript, "minimax"]}},
       ],
     });
 
@@ -278,6 +338,42 @@ async function testHubLiveUsage() {
     assert.equal(openCodeResult.usage.outputTokens, 10);
     assert.equal(openCodeResult.usage.thoughtTokens, 4);
     assert.equal(openCodeResult.contextUsage.used, 1214);
+
+    const kimi = await hub.rpc("sessions/create", {agentId: "kimi", cwd});
+    assert.equal(kimi.session.remoteSessionId, KIMI_SID);
+    const kimiResult = await hub.rpc("sessions/prompt", {agentId: "kimi", sessionId: kimi.session.id, text: "probe"});
+    assert.equal(kimiResult.text, "live-kimi");
+    const kimiLive = liveUsageEvent(hub.frames, "kimi", kimi.session.id);
+    assert.ok(kimiLive, "Kimi hub must stream live usage_update with token breakdown");
+    assert.equal(kimiLive.used, 1260);
+    assert.equal(kimiLive.inputTokens, 1250);
+    assert.equal(kimiLive.cachedReadTokens, 900);
+    assert.equal(kimiLive.cachedWriteTokens, 50);
+    assert.equal(kimiLive.outputTokens, 10);
+    assert.equal(kimiLive.thoughtTokens, 0);
+    assert.equal(kimiResult.usage.inputTokens, 1250);
+    assert.equal(kimiResult.usage.cachedReadTokens, 900);
+    assert.equal(kimiResult.usage.cachedWriteTokens, 50);
+    assert.equal(kimiResult.usage.outputTokens, 10);
+    assert.equal(kimiResult.contextUsage.used, 1260);
+
+    const minimax = await hub.rpc("sessions/create", {agentId: "minimax", cwd});
+    assert.equal(minimax.session.remoteSessionId, MINIMAX_SID);
+    const minimaxResult = await hub.rpc("sessions/prompt", {agentId: "minimax", sessionId: minimax.session.id, text: "probe"});
+    assert.equal(minimaxResult.text, "live-minimax");
+    const minimaxLive = liveUsageEvent(hub.frames, "minimax", minimax.session.id);
+    assert.ok(minimaxLive, "MiniMax hub must stream live usage_update with token breakdown");
+    assert.equal(minimaxLive.used, 1260);
+    assert.equal(minimaxLive.inputTokens, 1250);
+    assert.equal(minimaxLive.cachedReadTokens, 900);
+    assert.equal(minimaxLive.cachedWriteTokens, 50);
+    assert.equal(minimaxLive.outputTokens, 10);
+    assert.equal(minimaxLive.thoughtTokens, 0);
+    assert.equal(minimaxResult.usage.inputTokens, 1250);
+    assert.equal(minimaxResult.usage.cachedReadTokens, 900);
+    assert.equal(minimaxResult.usage.cachedWriteTokens, 50);
+    assert.equal(minimaxResult.usage.outputTokens, 10);
+    assert.equal(minimaxResult.contextUsage.used, 1260);
     const bot = {cwd, botSession: true, mode: "plan"};
     const planned = (await hub.rpc("sessions/create", {...bot, agentId:"opencode2"})).session;
     assert.equal(planned.mode, "plan");
@@ -309,6 +405,129 @@ async function testHubLiveUsage() {
   }
 }
 
+async function testNativeContextReaders() {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-native-live-"));
+  try {
+    const kimiSid = "session_reader_fixture";
+    const kimiSessionsDir = path.join(home, ".kimi-code", "sessions");
+    const kimiWire = path.join(kimiSessionsDir, "wd_fixture", kimiSid, "agents", "main", "wire.jsonl");
+    await fs.mkdir(path.dirname(kimiWire), {recursive: true});
+    await fs.writeFile(kimiWire, [
+      JSON.stringify({type: "metadata", protocol_version: "1.5"}),
+      JSON.stringify({
+        type: "usage.record",
+        agentId: "main",
+        model: "kimi-code/kimi-for-coding",
+        usage: {inputOther: 100, inputCacheRead: 200, inputCacheCreation: 25, output: 5},
+        usageScope: "turn",
+        time: 1,
+      }),
+      JSON.stringify({type: "token_counting.measured", agentId: "main", tokens: 330, time: 2}),
+    ].join("\n") + "\n", "utf8");
+    const kimiFirst = await readKimiSessionContextUsage({
+      sessionsDir: kimiSessionsDir,
+      remoteSessionId: kimiSid,
+      fallbackContextWindow: 1_000_000,
+    });
+    assert.deepEqual(kimiFirst, {
+      used: 330, size: 1_000_000,
+      inputTokens: 325, cachedInputTokens: 200, cacheWriteTokens: 25, outputTokens: 5, reasoningTokens: 0,
+    });
+    await fs.appendFile(kimiWire, JSON.stringify({
+      type: "usage.record",
+      agentId: "main",
+      model: "kimi-code/kimi-for-coding",
+      usage: {inputOther: 150, inputCacheRead: 300, inputCacheCreation: 0, output: 50},
+      usageScope: "turn",
+      time: 3,
+    }) + "\n", "utf8");
+    const kimiSecond = await readKimiSessionContextUsage({
+      sessionsDir: kimiSessionsDir,
+      remoteSessionId: kimiSid,
+      fallbackContextWindow: 1_000_000,
+    });
+    assert.deepEqual(kimiSecond, {
+      used: 500, size: 1_000_000,
+      inputTokens: 450, cachedInputTokens: 300, cacheWriteTokens: 0, outputTokens: 50, reasoningTokens: 0,
+    });
+    assert.equal(await readKimiSessionContextUsage({
+      sessionsDir: kimiSessionsDir,
+      remoteSessionId: "../escape",
+      fallbackContextWindow: 1_000_000,
+    }), null);
+
+    const minimaxSid = "mvs_reader_fixture";
+    const minimaxDataDir = path.join(home, ".minimax");
+    const sessionDir = path.join(
+      minimaxDataDir,
+      "v2",
+      "sessions",
+      "2026",
+      "12",
+      "16",
+      "10-00-00-000-session_" + Buffer.from(minimaxSid, "utf8").toString("base64url"),
+    );
+    await fs.mkdir(sessionDir, {recursive: true});
+    const messagesFile = path.join(sessionDir, "messages.jsonl");
+    const assistantLine = usage => JSON.stringify({
+      message_id: "msg-" + usage.totalTokens,
+      turn_id: "turn-1",
+      message: {
+        role: "assistant",
+        provider: "minimax",
+        model: "MiniMax-M3.1-Flash",
+        stopReason: "toolUse",
+        timestamp: 1,
+        usage,
+      },
+    });
+    await fs.writeFile(messagesFile, [
+      assistantLine({input: 100, output: 5, cacheRead: 200, cacheWrite: 25, totalTokens: 330}),
+      JSON.stringify({
+        message_id: "msg-error",
+        turn_id: "turn-1",
+        message: {
+          role: "assistant",
+          provider: "minimax",
+          model: "MiniMax-M3.1-Flash",
+          stopReason: "error",
+          timestamp: 2,
+          usage: {input: 9000, output: 900, cacheRead: 0, cacheWrite: 0, totalTokens: 9900},
+        },
+      }),
+    ].join("\n") + "\n", "utf8");
+    const minimaxFirst = await readMiniMaxSessionContextUsage({
+      dataDirs: [minimaxDataDir],
+      remoteSessionId: minimaxSid,
+      fallbackContextWindow: 512_000,
+    });
+    assert.deepEqual(minimaxFirst, {
+      used: 330, size: 512_000,
+      inputTokens: 325, cachedInputTokens: 200, cacheWriteTokens: 25, outputTokens: 5, reasoningTokens: 0,
+    });
+    await fs.appendFile(messagesFile, assistantLine({
+      input: 150, output: 50, cacheRead: 300, cacheWrite: 0, totalTokens: 500,
+    }) + "\n", "utf8");
+    const minimaxSecond = await readMiniMaxSessionContextUsage({
+      dataDirs: [minimaxDataDir],
+      remoteSessionId: minimaxSid,
+      fallbackContextWindow: 512_000,
+    });
+    assert.deepEqual(minimaxSecond, {
+      used: 500, size: 512_000,
+      inputTokens: 450, cachedInputTokens: 300, cacheWriteTokens: 0, outputTokens: 50, reasoningTokens: 0,
+    });
+    assert.equal(await readMiniMaxSessionContextUsage({
+      dataDirs: [minimaxDataDir],
+      remoteSessionId: "",
+      fallbackContextWindow: 512_000,
+    }), null);
+  } finally {
+    await fs.rm(home, {recursive: true, force: true}).catch(() => {});
+  }
+}
+
+await testNativeContextReaders();
 await testPiLiveUsage();
 await testHubLiveUsage();
 console.log("LIVE_CONTEXT_USAGE_TESTS_PASSED");

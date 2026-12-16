@@ -773,11 +773,13 @@ internal fun AgentMultiAccountPoolCard(
                                         val subLine = buildList {
                                             if (email != null && !email.equals(alias, ignoreCase = true)) add(email)
                                             if (note != null) add(note)
-                                            if (slot5h >= 0) add("5h 已用 $slot5h%")
-                                            if (slot7d >= 0) add("7d 已用 $slot7d%")
+                                            val fiveUsed = slot5h.coerceIn(0, 100)
+                                            val sevenUsed = slot7d.coerceIn(0, 100)
+                                            if (slot5h >= 0) add("5h 已用 $fiveUsed% · 剩余 ${100 - fiveUsed}%")
+                                            if (slot7d >= 0) add("7d 已用 $sevenUsed% · 剩余 ${100 - sevenUsed}%")
                                         }.joinToString(" · ")
                                         if (subLine.isNotBlank()) {
-                                            Text(subLine, style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(subLine, style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
                                     if (!isActive && !disabled && !needsReauth && hasBundle) {
@@ -883,9 +885,11 @@ internal fun AgentMultiAccountPoolCard(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(rl.label, style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                                     Text(
-                                        rl.formattedPercent() + (rl.resetsAt?.let { " · 重置 $it" } ?: ""),
+                                        rl.formattedUsage(),
                                         style = SolTextRole.CodeCaption.style(),
                                         color = if (rl.usedPercent >= 85) G.danger else G.inkMuted,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                                 SolLinearProgress(
@@ -896,6 +900,9 @@ internal fun AgentMultiAccountPoolCard(
                                     height = 5.dp,
                                     shape = CircleShape,
                                 )
+                                rl.resetsAt?.let { rst ->
+                                    Text("重置时间：$rst", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+                                }
                             }
                         }
                     }

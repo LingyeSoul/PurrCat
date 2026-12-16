@@ -115,6 +115,8 @@ fun UniversalAgentDetailScreen(
     val isPi = manifest.engineKind.isPiFamily
     val isOpenCode = manifest.engineKind.isOpenCodeFamily
     val isOmp = manifest.engineKind.isOmpFamily
+    val isKimi = manifest.engineKind.isKimiFamily
+    val isMiniMax = manifest.engineKind.isMiniMaxFamily
     val selectedProviderId = settings.defaultProviderIdFor(manifest.engineKind)
     val selectedProvider = settings.provider(selectedProviderId)
     val selectedModel = settings.defaultModelFor(manifest.engineKind).orEmpty()
@@ -984,6 +986,8 @@ fun UniversalAgentDetailScreen(
                                         isPi -> "Pi 官方 / 多服务商凭据"
                                         isOpenCode -> "OpenCode 官方 / 多服务商凭据"
                                         isOmp -> "OMP 官方 / 多服务商凭据"
+                                        isKimi -> "Kimi 官方账号 / 套餐订阅"
+                                        isMiniMax -> "MiniMax 官方账号 / 套餐订阅"
                                         else -> "使用 Agent 自带配置"
                                     },
                                     style = SolTheme.typography.bodySmall,
@@ -1000,6 +1004,8 @@ fun UniversalAgentDetailScreen(
                                         isPi -> "Pi 官方 / 多服务商凭据"
                                         isOpenCode -> "OpenCode 官方 / 多服务商凭据"
                                         isOmp -> "OMP 官方 / 多服务商凭据"
+                                        isKimi -> "Kimi 官方账号 / 套餐订阅"
+                                        isMiniMax -> "MiniMax 官方账号 / 套餐订阅"
                                         else -> "使用 Agent 自带配置"
                                     },
                                     selected = selectedProviderId == null,

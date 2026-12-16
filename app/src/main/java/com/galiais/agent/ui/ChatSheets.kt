@@ -69,8 +69,10 @@ import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.ConversationSummary
 import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.EngineUsageReport
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.FuzzyMatch
+import com.galiais.agent.engine.RateLimitSummary
 import com.galiais.agent.engine.ImageAttachment
 import com.galiais.agent.engine.McpServerSummary
 import com.galiais.agent.engine.ModelOption
@@ -313,6 +315,9 @@ fun SessionInfoSheet(
             }
 
             state?.tokenUsage?.let { usage -> TokenUsageCard(usage) }
+            if (isSessionSubscriptionQuotaAgent(key.engine)) {
+                SessionSubscriptionQuotaCard(app, key)
+            }
 
             CrispCard(padding = PaddingValues(14.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -892,6 +897,199 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
             },
             onDismiss = { showCustomTierDialog = false },
         )
+    }
+}
+
+private val SESSION_SUBSCRIPTION_QUOTA_AGENTS = setOf("antigravity", "claude", "codex", "kimi", "minimax")
+
+internal fun isSessionSubscriptionQuotaAgent(engine: EngineKind): Boolean =
+    engine.baseEngineId in SESSION_SUBSCRIPTION_QUOTA_AGENTS
+
+internal data class SubscriptionQuotaDisplay(
+    val title: String,
+    val planLabel: String,
+    val accountLabel: String?,
+    val windows: List<RateLimitSummary>,
+    val planExpiresAtLabel: String?,
+    val creditLines: List<String>,
+    val statusLine: String?,
+    val warningStatus: Boolean,
+)
+
+internal fun buildSubscriptionQuotaDisplay(report: EngineUsageReport): SubscriptionQuotaDisplay {
+    val planExpiresAtLabel = report.planExpiresAt?.trim()?.takeIf { it.isNotEmpty() }
+        ?.let { formatQuotaTimestamp(it) ?: it }
+    val creditLines = buildList {
+        report.creditsSummary?.trim()?.takeIf { it.isNotEmpty() }?.let { add("积分余额：$it") }
+        val g1 = buildList {
+            report.g1PromptCredits?.let { add("Prompt ${String.format(java.util.Locale.ROOT, "%.0f", it)}") }
+            report.g1FlowCredits?.let { add("Flow ${String.format(java.util.Locale.ROOT, "%.0f", it)}") }
+            report.g1FlexCredits?.let { add("Flex ${String.format(java.util.Locale.ROOT, "%.0f", it)}") }
+        }
+        if (g1.isNotEmpty()) add("Google One AI 积分：${g1.joinToString(" · ")}")
+    }
+    val statusLine: String?
+    val warningStatus: Boolean
+    when {
+        report.spendControlReached -> {
+            statusLine = "已触达组织消费上限，请联系管理员或切换账号"
+            warningStatus = true
+        }
+        report.ordinaryUsageAllowed == false -> {
+            statusLine = "常规额度状态：已触顶或受限"
+            warningStatus = true
+        }
+        report.windows.isEmpty() -> {
+            statusLine = report.note?.trim()?.takeIf { it.isNotEmpty() } ?: "暂无官方订阅套餐用量数据"
+            warningStatus = false
+        }
+        else -> {
+            statusLine = null
+            warningStatus = false
+        }
+    }
+    return SubscriptionQuotaDisplay(
+        title = "${report.engine.label} 订阅套餐用量",
+        planLabel = accountTierLabel(report.planLabel),
+        accountLabel = report.accountLabel?.trim()?.takeIf { it.isNotEmpty() },
+        windows = report.windows,
+        planExpiresAtLabel = planExpiresAtLabel,
+        creditLines = creditLines,
+        statusLine = statusLine,
+        warningStatus = warningStatus,
+    )
+}
+
+@Composable
+private fun SessionSubscriptionQuotaCard(app: GaliaisApplication, key: ConversationKey) {
+    val runtime by app.runtime.snapshot.collectAsState()
+    val accountVersion by app.conversations.hub.accountSwitchVersion.collectAsState()
+    var report by remember(key) { mutableStateOf<EngineUsageReport?>(null) }
+    var loading by remember(key) { mutableStateOf(false) }
+    var error by remember(key) { mutableStateOf<String?>(null) }
+    var refreshTick by remember(key) { mutableStateOf(0) }
+
+    LaunchedEffect(key, refreshTick, runtime.ready, accountVersion) {
+        if (!runtime.ready) {
+            report = null
+            error = null
+            loading = false
+            return@LaunchedEffect
+        }
+        loading = true
+        try {
+            report = app.conversations.usageReport(key)
+            error = null
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            error = e.message?.takeIf { it.isNotBlank() } ?: "读取订阅套餐用量失败"
+        } finally {
+            loading = false
+        }
+    }
+    val display = remember(report, key.engine.id) { report?.let(::buildSubscriptionQuotaDisplay) }
+
+    CrispCard(padding = PaddingValues(14.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "${key.engine.label} 订阅套餐用量",
+                    style = SolTheme.typography.titleSmall,
+                    color = G.ink,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                display?.planLabel?.takeIf { it.isNotBlank() }?.let { tier ->
+                    val (tierFg, tierBg) = when (accountTierTone(tier)) {
+                        AccountTierTone.PREMIUM -> G.warning to G.warningTint
+                        AccountTierTone.PAID -> G.accent to G.accentContainer
+                        AccountTierTone.STANDARD -> G.inkMuted to G.surfaceSubtle
+                    }
+                    TagPill(tier, fg = tierFg, bg = tierBg)
+                }
+                TagPill(
+                    text = if (loading) "同步中…" else "刷新",
+                    fg = G.accent,
+                    bg = G.accentContainer,
+                    onClick = if (!loading) ({ refreshTick++ }) else null,
+                )
+            }
+            when {
+                !runtime.ready -> Text("运行环境未就绪", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                loading && display == null && error == null ->
+                    Text("正在查询官方订阅套餐用量…", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                display == null && error != null ->
+                    Text("读取订阅套餐用量失败：$error", style = SolTheme.typography.labelSmall, color = G.danger)
+                display != null -> {
+                    error?.let {
+                        Text("刷新失败，显示上次结果：$it", style = SolTheme.typography.labelSmall, color = G.warning)
+                    }
+                    display.accountLabel?.let { account ->
+                        Text(
+                            "当前账号：$account",
+                            style = SolTheme.typography.labelSmall,
+                            color = G.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    display.windows.forEach { window ->
+                        val used = window.usedPercent.coerceIn(0, 100)
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    window.label,
+                                    style = SolTheme.typography.labelSmall,
+                                    color = G.inkMuted,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    window.formattedUsage(),
+                                    style = SolTextRole.CodeCaption.style(),
+                                    color = if (used >= 85) G.danger else G.inkMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            SolLinearProgress(
+                                progress = window.progressFraction(),
+                                modifier = Modifier.fillMaxWidth(),
+                                color = if (used >= 85) G.danger else if (used >= 65) G.warning else G.accent,
+                                trackColor = G.surfaceSubtle,
+                                height = 5.dp,
+                                shape = CircleShape,
+                            )
+                            window.resetsAt?.let { rst ->
+                                Text("重置时间：$rst", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+                            }
+                        }
+                    }
+                    display.planExpiresAtLabel?.let {
+                        Text("套餐过期时间：$it", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                    }
+                    display.creditLines.forEach {
+                        Text(it, style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                    }
+                    display.statusLine?.let { line ->
+                        Text(line, style = SolTheme.typography.labelSmall, color = if (display.warningStatus) G.danger else G.inkMuted)
+                    }
+                }
+                loading -> Text("正在查询官方订阅套餐用量…", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                else -> Text("暂无官方订阅套餐用量数据", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            }
+        }
     }
 }
 

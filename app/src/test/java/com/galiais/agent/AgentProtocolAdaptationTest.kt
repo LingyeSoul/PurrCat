@@ -258,6 +258,27 @@ class AgentProtocolAdaptationTest {
     }
 
     @Test
+    fun rateLimitSummaryFormatsUsedAndRemainingPercent() {
+        val exact = RateLimitSummary("5 小时额度", 25, null, 25.0)
+        assertEquals("25%", exact.formattedPercent())
+        assertEquals("75%", exact.formattedRemainingPercent())
+        assertEquals("已用 25% · 剩余 75%", exact.formattedUsage())
+
+        val precise = RateLimitSummary("7 天额度", 18, null, 17.6)
+        assertEquals("17.6%", precise.formattedPercent())
+        assertEquals("已用 17.6% · 剩余 82.4%", precise.formattedUsage())
+
+        val wholePrecise = RateLimitSummary("月度额度", 20, null, 20.0)
+        assertEquals("已用 20% · 剩余 80%", wholePrecise.formattedUsage())
+
+        val clampedHigh = RateLimitSummary("超额", 120, null, 120.0)
+        assertEquals("已用 100% · 剩余 0%", clampedHigh.formattedUsage())
+
+        val clampedLow = RateLimitSummary("负值", -5)
+        assertEquals("已用 0% · 剩余 100%", clampedLow.formattedUsage())
+    }
+
+    @Test
     fun antigravityUsageWindowsFilterEpochResetsAndKeepPrecisePercent() {
         val quota = JSONObject().put(
             "windows",
