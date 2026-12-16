@@ -106,6 +106,9 @@ exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/androi
 EOF
 chmod 755 "$resources/galiais"
 /system/bin/sh "$source/prepare-installer-tools.sh" "$root" "$nlib" "$source"
+if [ -f "$source/prepare-timezone.sh" ]; then
+    /system/bin/sh "$source/prepare-timezone.sh" "$root" >/dev/null || true
+fi
 
 echo "GALIAIS_PROGRESS 85 正在配置本地运行服务"
 plan="$root/opt/galiais-codex/official-plan-$PLAN_VERSION"

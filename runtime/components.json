@@ -42,8 +42,9 @@
           "libatomic1": "14.2.0-4ubuntu2~24.04.1",
           "libbz2-1.0": "1.0.8-5.1ubuntu0.1",
           "libcurl4t64": "8.5.0-2ubuntu10.16",
-          "libicu74": "74.2-1ubuntu3.1",
+          "libicu74": "74.2-1ubuntu3.3",
           "liblzma5": "5.6.1+really5.4.5-1ubuntu0.4",
+          "tzdata": "2026f-0ubuntu0.24.04.1",
           "unzip": "6.0-28ubuntu4.1",
           "xz-utils": "5.6.1+really5.4.5-1ubuntu0.4"
         }
@@ -139,6 +140,7 @@
     "runtime-migration.sh",
     "prepare-proot-runtime.sh",
     "prepare-installer-tools.sh",
+    "prepare-timezone.sh",
     "installer-tool.sh",
     "sync-hot-runtime.sh",
     "sync-hot-runtime-proot.sh",
@@ -250,8 +252,8 @@
       },
       {
         "name": "libpayload_tools.so",
-        "size": 15846118,
-        "sha256": "a24eb19501c3aae32e71ab70bd73bf05fb4100eae6d050999e542998c0ec3469",
+        "size": 16272264,
+        "sha256": "7f1fa37a30d069ebb8f00e8c6e6fc0cf1c71c23720a443609424cedd62a973b1",
         "source": "offline"
       },
       {

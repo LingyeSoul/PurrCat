@@ -4,6 +4,14 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 容器时区补丁未生效且失败时假报同步
+
+2026-12-16 检查 ffebcc0 与当前容器复现。提交只新增 runtime/prepare-timezone.sh，未登记到 runtime/components.json 的 runtimeFiles，装配与启动脚本都没有调用；离线安装工具包与基础 rootfs 也没有 tzdata，脚本只能输出主机时区后退出 0。失败路径仍把主机时区写到 stdout，警告却声称回退 UTC；has_zone 用 -L 把悬空符号链接视为存在，zoneinfo 为悬空链接时同样假报成功。旧测试未覆盖清单注册、装配调用和失败分支。
+
+脚本加入运行时清单，分别在 Root/PRoot 装配的安装工具解包后和每次启动前执行；arm64 离线安装工具包固定并携带 tzdata，同时更新因软件源漂移失效的 libicu74 固定版本和工具包摘要。脚本改用 -f 校验时区文件，悬空 zone 先清理再复制，拒绝悬空 zoneinfo 链接；写入采用临时文件原子替换，失败时实际清理 localtime 并记录 UTC，stdout 只输出实际生效时区。回归覆盖正常同步、主机时区切换、无时区库、悬空 zone/zoneinfo 链接和有效链接。
+
+- Node `tools/self-test.mjs`
+
 ## Kimi Code 与 MiniMax Code 登录态和套餐额度缺失
 
 2026-12-15 对照真实 CLI 凭据目录结构复现。MiniMax Code 的登录态保存在 `~/.minimax/auth/<buildEnv>/<region>/mcode-public/auth.json`、`auth-state.json` 与 `preferences/mcode-region.json`，旧实现只扫描猜测的 `local-runtime.auth.json` 与 `cli-auth`，登录后始终显示未登录；两个新 Agent 也没有接入额度刷新，5 小时与 7 天套餐窗口、重置时间和套餐过期时间不可见。旧测试固化了错误的文件布局，没有覆盖真实凭据结构和官方额度接口。

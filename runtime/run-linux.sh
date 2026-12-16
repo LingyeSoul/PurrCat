@@ -121,6 +121,14 @@ if test "$env_id" = default && test -s "$base/workspace-mounts.list"; then
     generation="$generation:${digest%% *}"
 fi
 
+if test -f "$script_dir/prepare-timezone.sh"; then
+    if test -x /system/bin/sh; then
+        /system/bin/sh "$script_dir/prepare-timezone.sh" "$root" >/dev/null 2>&1 || true
+    else
+        sh "$script_dir/prepare-timezone.sh" "$root" >/dev/null 2>&1 || true
+    fi
+fi
+
 run_user="${GALIAIS_TARGET_USER:-${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}}"
 case "$run_user" in
     ''|[!a-z_]*|*[!a-z0-9_-]*) echo "非法 Linux 登录名" >&2; exit 126 ;;

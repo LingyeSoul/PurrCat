@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # 非 Root PRoot 原生直跑入口：支持主环境与独立环境的 PRoot，零拷贝直跑原生 CLI。
 set -eu
+script_dir=$(cd "$(dirname "$0")" && pwd)
 base="${GALIAIS_APP_FILES:?缺少应用目录}"
 cache="${GALIAIS_APP_CACHE:?缺少缓存目录}"
 nlib="${GALIAIS_NATIVE_LIB:?missing GALIAIS_NATIVE_LIB}"
@@ -49,6 +50,14 @@ if test "$env_id" != default; then
     done
 fi
 mkdir -p "$cache/proot-tmp" "$root/opt/galiais-native" "$root/opt/galiais-profiles" "$root/home/$run_user/workspace"
+
+if test -f "$script_dir/prepare-timezone.sh"; then
+    if test -x /system/bin/sh; then
+        /system/bin/sh "$script_dir/prepare-timezone.sh" "$root" >/dev/null 2>&1 || true
+    else
+        sh "$script_dir/prepare-timezone.sh" "$root" >/dev/null 2>&1 || true
+    fi
+fi
 
 resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
 mkdir -p "$resources"
