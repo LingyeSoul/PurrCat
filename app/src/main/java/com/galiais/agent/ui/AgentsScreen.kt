@@ -153,7 +153,10 @@ fun AgentsScreen(
         }
 
         SectionHeader(
-            title = "Agent · 已安装 ${agents.count { statuses[AgentCatalog.baseEngineOf(it.id)]?.installed == true || cliStates.value[AgentCatalog.baseEngineOf(it.id)]?.installedVersion?.isNotBlank() == true }}/${agents.size}",
+            title = "Agent · 已安装 ${agents.count { a ->
+                val base = AgentCatalog.baseEngineOf(a.id)
+                statuses[base]?.installed == true || (a.managedCli && !cliStates.value[base]?.installedVersion.isNullOrBlank())
+            }}/${agents.size}",
             trailing = {
                 CompactActionButton("网页搜索", onClick = { showWebSearch = true })
                 CompactActionButton("镜像与代理", onClick = { showAcceleration = true })
@@ -161,19 +164,19 @@ fun AgentsScreen(
         )
         CrispCard(padding = PaddingValues(0.dp)) {
             agents.forEachIndexed { idx, agent ->
-                val cliStateId = AgentCatalog.baseEngineOf(agent.id)
-                val status = statuses[cliStateId]
-                val cliState = cliStates.value[cliStateId]
+                val base = AgentCatalog.baseEngineOf(agent.id)
+                val status = statuses[base]
+                val cliState = cliStates.value[base]
                 val cliVer = cliState?.currentVersion?.takeIf { it.isNotBlank() }
-                val cliInstalled = cliState?.installedVersion?.isNotBlank() == true
+                val cliInstalledVer = cliState?.installedVersion?.takeIf { it.isNotBlank() }
                 val provName = settings.provider(settings.defaultProviderIdFor(agent.engineKind))?.name
                 val modelName = settings.defaultModelFor(agent.engineKind)
                 InstalledAgentRow(
                     app = app,
                     manifest = agent,
                     status = status,
-                    cliInstalled = cliInstalled,
-                    versionFallback = cliVer,
+                    versionFallback = cliVer ?: cliInstalledVer,
+                    managedCliInstalled = agent.managedCli && cliInstalledVer != null,
                     runtimeReady = runtime.ready,
                     providerSummary = buildString {
                         append(provName ?: when (AgentCatalog.baseEngineOf(agent.id)) {
@@ -243,32 +246,34 @@ private fun InstalledAgentRow(
     app: GaliaisApplication,
     manifest: AgentManifest,
     status: AgentRuntimeStatus?,
-    cliInstalled: Boolean,
     versionFallback: String?,
+    managedCliInstalled: Boolean = false,
     runtimeReady: Boolean,
     providerSummary: String,
     onOpenDetail: () -> Unit,
 ) {
     val accent = agentAccent(manifest.engineKind)
     val tint = agentTint(manifest.engineKind)
-    val isReady = status?.installed == true || cliInstalled || manifest.preinstalled
+    val isReady = status?.installed == true || manifest.preinstalled
+    val disconnectedManaged = runtimeReady && managedCliInstalled && !isReady && status?.installing != true && status?.error == null
     val stateLabel = when {
         !runtimeReady -> "待启动"
         status?.installing == true -> "安装中"
         status?.error != null -> "启动失败"
+        disconnectedManaged -> "未连接"
         !isReady -> "未安装"
         manifest.protocol.isNative || manifest.engineKind.isAntigravityFamily -> if (status?.running == true) "运行中" else "已连接"
         status?.running == true -> "运行中"
         else -> "就绪"
     }
     val stateFg = when {
-        status?.error != null -> G.danger
+        status?.error != null || disconnectedManaged -> G.danger
         status?.installing == true -> G.warning
         runtimeReady && isReady -> G.success
         else -> G.inkMuted
     }
     val stateBg = when {
-        status?.error != null -> G.dangerTint
+        status?.error != null || disconnectedManaged -> G.dangerTint
         status?.installing == true -> G.warningTint
         runtimeReady && isReady -> G.successTint
         else -> G.surfaceSubtle
