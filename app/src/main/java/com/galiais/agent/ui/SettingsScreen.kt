@@ -52,7 +52,7 @@ private val settingsSearchCatalog = listOf(
         "island", "dynamic", "live", "update", "capsule", "灵动岛", "超级岛", "流体云", "原子岛", "实况通知", "焦点通知", "胶囊", "悬浮", "Now Bar", "Flyme", "HyperOS", "ColorOS", "OriginOS",
     )),
     SettingsSearchEntry("settings/agents", "Agent 管理", "模型与 Agent", listOf(
-        "agent", "智能体", "安装", "更新", "Codex", "Claude Code", "Gemini", "Antigravity", "Kimi Code", "MiniMax Code", "模型", "默认",
+        "agent", "智能体", "安装", "更新", "Codex", "Claude Code", "Gemini", "Antigravity", "Kimi Code", "MiniMax Code", "Pi", "OpenCode", "OMP", "oh-my-pi", "网页搜索", "web search", "模型", "默认",
     )),
     SettingsSearchEntry("settings/remote", "连接电脑桌面端", "模型与 Agent", listOf(
         "桌面", "电脑", "远连", "扫码", "二维码", "QR", "remote", "CCR", "WebSocket", "Codex", "Claude", "Antigravity", "同账号",
@@ -73,10 +73,10 @@ private val settingsSearchCatalog = listOf(
         "superagent", "orchestration", "worker", "多智能体", "并行", "任务", "委派", "协作", "编排",
     )),
     SettingsSearchEntry("settings/clones", "Agent 克隆分身", "模型与 Agent", listOf(
-        "clone", "profile", "克隆", "分身", "隔离", "套装", "跨环境会话", "复制会话", "Codex", "Claude", "Antigravity", "沙箱",
+        "clone", "profile", "克隆", "分身", "隔离", "套装", "跨环境会话", "复制会话", "Codex", "Claude", "Antigravity", "Pi", "OpenCode", "OMP", "沙箱",
     )),
-    SettingsSearchEntry("settings/linux-envs", "多 Linux 环境", "协作与环境", listOf(
-        "linux", "distro", "发行版", "多Linux", "Ubuntu", "Debian", "Alpine", "musl", "Arch", "Fedora", "Kali", "openSUSE", "Void",
+    SettingsSearchEntry("settings/linux-envs", LINUX_MANAGEMENT_TITLE, "协作与环境", listOf(
+        "linux", "distro", "发行版", "环境配方", "存储空间", "Ubuntu", "Debian", "Alpine", "musl", "Arch", "Fedora", "Kali", "openSUSE", "Void",
         "OCI", "Docker", "Tar", "RootFS", "快照", "备份", "挂载", "Bind Mount", "sdcard", "shared", "换源", "TUNA", "包管理", "apt", "apk", "pacman", "dnf", "cgroup", "USB", "GPU", "PRoot", "chroot",
     )),
     SettingsSearchEntry("settings/env", "环境中心", "协作与环境", listOf(
@@ -120,8 +120,11 @@ private val settingsSearchCatalog = listOf(
 internal fun searchSettingsDestinations(query: String): List<SettingsSearchEntry> {
     val term = query.trim()
     if (term.isEmpty()) return emptyList()
+    val compact = term.filterNot(Char::isWhitespace).lowercase()
+    val linuxAlias = compact in setOf("linux管理", "linux环境", "多linux", "多linux环境", "多发行版管理", "切换发行版", "发行版管理")
     return settingsSearchCatalog.filter { entry ->
-        entry.title.contains(term, ignoreCase = true) ||
+        (linuxAlias && entry.route == "settings/linux-envs") ||
+            entry.title.contains(term, ignoreCase = true) ||
             entry.keywords.any { it.contains(term, ignoreCase = true) } ||
             entry.section.contains(term, ignoreCase = true)
     }.sortedBy { entry ->
@@ -170,7 +173,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
 
     val cliStates by app.conversations.cliUpdates.states.collectAsState()
     val installedAgents = remember(hubStatuses, cliStates) {
-        AgentCatalog.all().filter { agent ->
+        AgentCatalog.baseOnly().filter { agent ->
             agent.preinstalled || hubStatuses[agent.id]?.installed == true ||
                 cliStates[agent.baseEngineId ?: agent.id]?.installedVersion?.isNotBlank() == true
         }
@@ -325,9 +328,9 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                     .mapNotNull { id -> remoteConnState.endpoints.firstOrNull { it.id == id }?.name }
                     .take(2)
                     .joinToString("、")
-                "已连 $activeDesktopCount 台桌面" + if (activeNames.isNotBlank()) " · $activeNames" else ""
+                "已选用 $activeDesktopCount 个桌面配置" + if (activeNames.isNotBlank()) " · $activeNames" else ""
             }
-            remoteConnState.endpoints.isNotEmpty() -> "已保存 ${remoteConnState.endpoints.size} 个桌面端点 · 扫码 / 同账号发现"
+            remoteConnState.endpoints.isNotEmpty() -> "已保存 ${remoteConnState.endpoints.size} 个桌面连接"
             else -> "扫码或同账号连接电脑版 Codex / Claude / Antigravity"
         }
     }
@@ -401,7 +404,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/island" -> islandSummary
                                 "settings/agents" -> agentsSummary
                                 "settings/clones" -> if (settings.agentProfiles.isEmpty()) "独立隔离配置与会话" else "已创建 ${settings.agentProfiles.size} 个克隆分身"
-                                "settings/linux-envs" -> "共 ${settings.linuxEnvs.size} 个 Linux 环境"
+                                "settings/linux-envs" -> "已配置 ${settings.linuxEnvs.size} 个环境"
                                 "settings/remote" -> desktopConnectSummary
                                 "settings/providers" -> providersSummary
                                 "settings/usage" -> "请求用量、会话统计和估算费用"
@@ -636,8 +639,8 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                 CrispCard(padding = PaddingValues(0.dp)) {
                     SettingsNavRow(
                         icon = GaliaisIcons.Server,
-                        title = "多 Linux 环境",
-                        subtitle = "已管理 ${settings.linuxEnvs.size} 个发行版环境",
+                        title = LINUX_MANAGEMENT_TITLE,
+                        subtitle = "发行版、存储与快照",
                         badge = if (settings.linuxEnvs.size > 1) "${settings.linuxEnvs.size}" else null,
                         iconTint = G.accent,
                         iconBg = G.accentContainer,

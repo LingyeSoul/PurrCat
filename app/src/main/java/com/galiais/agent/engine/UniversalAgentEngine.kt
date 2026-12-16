@@ -114,6 +114,21 @@ internal class HubTurnTracker {
         return true
     }
 
+    /** A delayed history page cannot take ownership away from a newer live submission. */
+    @Synchronized
+    fun restoreRunning(key: ConversationKey, running: Boolean, turnId: String?): Boolean {
+        if (!running || turnId.isNullOrBlank()) return running
+        if ((key to turnId) in settledTurnIds) return false
+        val current = activeTurnIds[key]
+        if (current != null) return current == turnId
+        if (waiters.containsKey(key)) return false
+        activeTurnIds[key] = turnId
+        return true
+    }
+
+    @Synchronized
+    fun hasActiveTurn(key: ConversationKey): Boolean = activeTurnIds.containsKey(key)
+
     @Synchronized
     fun clearAccepted(key: ConversationKey) {
         acceptedMessageIds.remove(key)
@@ -260,7 +275,11 @@ class AgentHubController(val repo: ConversationRepository) {
     private val globalModels = mutableMapOf<String, List<ModelOption>>()
     private val agyAgentsCache = mutableListOf<Pair<String, String>>()
     private val availableModes = mutableMapOf<ConversationKey, List<Pair<String, String>>>()
+    private val availableModesFlow = MutableStateFlow<Map<ConversationKey, List<Pair<String, String>>>>(emptyMap())
+    val availableModesState: StateFlow<Map<ConversationKey, List<Pair<String, String>>>> = availableModesFlow.asStateFlow()
     private val configOptions = mutableMapOf<ConversationKey, List<AcpConfigOption>>()
+    private val configOptionsFlow = MutableStateFlow<Map<ConversationKey, List<AcpConfigOption>>>(emptyMap())
+    val configOptionsState: StateFlow<Map<ConversationKey, List<AcpConfigOption>>> = configOptionsFlow.asStateFlow()
     private val userStreams = mutableMapOf<ConversationKey, AcpUserStream>()
     private val activeStreamMsgId = mutableMapOf<ConversationKey, String>()
     private val activeThoughtMsgId = mutableMapOf<ConversationKey, String>()
@@ -323,8 +342,17 @@ class AgentHubController(val repo: ConversationRepository) {
             runtime.onTcpOverflow = portForwarder::abortOverloadedConnection
             repo.scope.launch {
                 runtime.hubEvents.collect { packet ->
-                    try { handleHubPacket(packet) }
-                    catch (e: Exception) { Log.w("GALIAIS", "处理 Agent Hub 事件失败", e) }
+                    try {
+                        runtime.replayCursor.consume(packet) {
+                            if (packet.optString("method") == "galiais/replayGap") repo.notify("离线事件不完整，请重新加载会话历史")
+                            else handleHubPacket(packet)
+                        }
+                    }
+                    catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        Log.w("GALIAIS", "处理 Agent Hub 事件失败", e)
+                        (packet as? com.galiais.agent.DeliveredEvent)?.fail?.invoke(e.message ?: "处理离线事件失败，请重新连接")
+                    }
                 }
             }
             repo.scope.launch(Dispatchers.IO) {
@@ -396,13 +424,14 @@ class AgentHubController(val repo: ConversationRepository) {
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
             val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
+            val key = ConversationKey(engineKind, id)
             ConversationSummary(
-                key = ConversationKey(engineKind, id),
+                key = key,
                 title = s.str("title") ?: "新会话",
                 preview = s.optString("preview"),
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
-                running = s.optBoolean("running"),
+                running = turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(engineKind, it) },
                 parentKind = resolvedParentKind,
             ).asIndependentCopy()
@@ -808,6 +837,14 @@ class AgentHubController(val repo: ConversationRepository) {
     internal fun clearSessionModelCache(key: ConversationKey) {
         availableModels.remove(key)
         configOptions.remove(key)
+        configOptionsFlow.value = configOptions.toMap()
+    }
+    internal fun clearGlobalModelCache(agentId: String? = null) {
+        if (agentId == null) globalModels.clear()
+        else {
+            globalModels.remove(agentId)
+            globalModels.remove(AgentCatalog.baseEngineOf(agentId))
+        }
     }
 
     private val agyEffortSuffixRe = Regex("-(low|medium|high|xhigh|max)$", RegexOption.IGNORE_CASE)
@@ -882,6 +919,35 @@ class AgentHubController(val repo: ConversationRepository) {
         return effective
     }
 
+    suspend fun fetchAgentCatalog(agentId: String, forceRefresh: Boolean = false): List<ModelOption> {
+        val cleanId = agentId.trim()
+        val base = AgentCatalog.baseEngineOf(cleanId)
+        if (base == "antigravity") return fetchAgyCatalog(forceRefresh)
+        if (!runtime.hubAvailable) return globalModels[cleanId] ?: globalModels[base].orEmpty()
+        if (!forceRefresh) {
+            val cached = globalModels[cleanId]?.takeIf { it.isNotEmpty() } ?: globalModels[base]?.takeIf { it.isNotEmpty() }
+            if (cached != null) return cached
+        }
+        val res = runtime.hubRequest("agents/catalog", jsonOf("agentId" to cleanId), 25_000)
+        val defaultEfforts = res.arr("efforts").strings()
+        val parsed = res.arr("models").objects().mapNotNull { m ->
+            val id = m.str("modelId") ?: m.str("id") ?: return@mapNotNull null
+            val effs = m.arr("efforts").strings().ifEmpty { defaultEfforts }
+            ModelOption(
+                id = id,
+                label = m.str("name")?.takeIf { it.isNotBlank() } ?: id,
+                description = m.optString("description"),
+                efforts = effs,
+                defaultEffort = effs.firstOrNull { it == "medium" || it == "high" } ?: effs.firstOrNull(),
+            )
+        }
+        if (parsed.isNotEmpty()) {
+            globalModels[cleanId] = parsed
+            globalModels[base] = parsed
+        }
+        return parsed
+    }
+
     suspend fun installAgyPlugin(target: String): String {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         val res = runtime.hubRequest("agy/plugins", jsonOf("action" to "install", "name" to target.trim()), 125_000)
@@ -917,10 +983,16 @@ class AgentHubController(val repo: ConversationRepository) {
             val id = m.str("id") ?: m.str("modeId") ?: return@mapNotNull null
             id to (m.str("name") ?: id)
         }
-        if (modes.isNotEmpty()) availableModes[key] = modes
+        if (modes.isNotEmpty()) {
+            availableModes[key] = modes
+            availableModesFlow.value = availableModes.toMap()
+        }
 
         val configs = parseConfigOptions(session.optJSONArray("configOptions"))
-        if (configs.isNotEmpty()) configOptions[key] = configs
+        if (configs.isNotEmpty()) {
+            configOptions[key] = configs
+            configOptionsFlow.value = configOptions.toMap()
+        }
 
         val cmds = session.optJSONArray("commands")?.objects().orEmpty().mapNotNull(::parseAgentSlashCommand)
         if (cmds.isNotEmpty()) dynamicCommands[key] = cmds
@@ -928,7 +1000,10 @@ class AgentHubController(val repo: ConversationRepository) {
 
     internal fun updateConfigOptions(key: ConversationKey, arr: JSONArray?) {
         val parsed = parseConfigOptions(arr)
-        if (parsed.isNotEmpty()) configOptions[key] = parsed
+        if (parsed.isNotEmpty()) {
+            configOptions[key] = parsed
+            configOptionsFlow.value = configOptions.toMap()
+        }
     }
 
     private fun parseConfigOptions(arr: JSONArray?): List<AcpConfigOption> =
@@ -1369,6 +1444,19 @@ class AgentHubController(val repo: ConversationRepository) {
                 repo.scope.launch {
                     runCatching { repo.claude.reconcileOfficialSessionModelsAfterAccountSwitch() }
                 }
+            }
+            "pi", "opencode2", "omp" -> {
+                clearGlobalModelCache(clean)
+                availableModels.keys.toList().forEach { key ->
+                    if (key.engine.baseEngineId == clean && repo.state(key)?.providerId == null) {
+                        availableModels.remove(key)
+                    }
+                }
+                val hasRunning = repo.conversations.value.values.any { it.summary.key.engine.baseEngineId == clean && it.running }
+                if (!hasRunning && runtime.hubAvailable) {
+                    runCatching { runtime.hubRequest("agents/stop", jsonOf("agentId" to clean), 10_000) }
+                }
+                repo.scope.launch { runCatching { fetchAgentCatalog(clean, forceRefresh = true) } }
             }
         }
     }
@@ -2088,6 +2176,8 @@ class AgentHubController(val repo: ConversationRepository) {
                         "selfBuild/hostCleanup" -> mobile.cleanupSelfBuildWatchdog()
                         else -> mobile.installSelfBuildApk(
                             guestApkPath = apkPath,
+                            target = params.optString("target", "app"),
+                            expectedSha256 = params.optString("expectedSha256"),
                             requireConfirmation = params.optBoolean("requireConfirmation", false),
                             details = params.str("details"),
                             deferUntilIdle = params.optBoolean("deferUntilIdle", false),
@@ -2479,6 +2569,15 @@ class AgentHubController(val repo: ConversationRepository) {
                 if (line.isNotBlank()) cloneLogsFlow.value = (cloneLogsFlow.value + line).takeLast(120)
             }
 
+            "plugins/updateResults" -> {
+                val results = params.arr("results").objects()
+                val updated = results.count { it.optString("status") == "updated" }
+                val failed = results.count { it.optString("status") == "failed" }
+                if (updated + failed > 0) repo.notify(listOfNotNull(
+                    "已更新 $updated 个插件".takeIf { updated > 0 },
+                    "$failed 个插件更新失败，请查看插件市场".takeIf { failed > 0 },
+                ).joinToString(" · "))
+            }
             "plugins/changed" -> {
                 repo.scope.launch {
                     runCatching { repo.extensions.refreshHostPlugins() }
@@ -2804,6 +2903,12 @@ class AgentHubController(val repo: ConversationRepository) {
                     repo.update(key) { it.copy(focusText = focus) }
                 }
             }
+            "session_title_update" -> {
+                val nextTitle = update.str("title")?.trim()?.takeIf { it.isNotBlank() }
+                if (nextTitle != null) {
+                    repo.update(key) { it.copy(summary = it.summary.copy(title = nextTitle.take(120))) }
+                }
+            }
             "available_commands_update" -> {
                 dynamicCommands[key] = update.arr("availableCommands").objects().mapNotNull(::parseAgentSlashCommand)
             }
@@ -2885,7 +2990,7 @@ class AgentHubController(val repo: ConversationRepository) {
         val artifactMeta = rawInput?.optJSONObject("ArtifactMetadata")
         val hasArtifactMeta = artifactMeta != null
         val lowerTitle = title.lowercase()
-        val isPlanTool = lowerTitle == "exitplanmode" || lowerTitle.contains("plan_artifact") || isPlanArtifactPath(path) ||
+        val isPlanTool = lowerTitle == "exitplanmode" || lowerTitle == "exit_plan_mode" || lowerTitle.contains("plan_artifact") || isPlanArtifactPath(path) ||
             (hasArtifactMeta && path?.endsWith(".md", ignoreCase = true) == true)
         if (!isPlanTool) return null
         val text = rawInput?.str("Content")
@@ -2925,6 +3030,48 @@ class AgentHubController(val repo: ConversationRepository) {
             val explanation = rawInput.str("explanation") ?: rawInput.str("summary")
             repo.update(key) { it.copy(plan = steps, planExplanation = if (steps.isEmpty()) null else explanation) }
             return true
+        }
+        if (norm in setOf("todowrite", "todo_write")) {
+            val ompOps = rawInput.optJSONArray("ops")
+            val ompPhases = rawInput.optJSONArray("phases")
+            if (ompOps != null || ompPhases != null) {
+                val collected = mutableListOf<PlanStep>()
+                fun collectTasks(phaseList: JSONArray?) {
+                    phaseList?.objects()?.forEach { phase ->
+                        val tasks = phase.optJSONArray("tasks") ?: phase.optJSONArray("items")
+                        tasks?.objects()?.forEach { task ->
+                            val label = task.str("content") ?: task.str("title") ?: task.str("step") ?: return@forEach
+                            val st = when (task.optString("status").lowercase()) {
+                                "completed", "done" -> "completed"
+                                "in_progress", "active", "running" -> "in_progress"
+                                else -> "pending"
+                            }
+                            collected += PlanStep(step = label, status = st)
+                        }
+                    }
+                }
+                collectTasks(ompPhases)
+                ompOps?.objects()?.forEach { op ->
+                    when (op.optString("op").lowercase()) {
+                        "replace" -> {
+                            collected.clear()
+                            collectTasks(op.optJSONArray("phases"))
+                        }
+                        "add_phase" -> {
+                            val single = JSONArray().apply { put(op) }
+                            collectTasks(single)
+                        }
+                        "add_task" -> {
+                            val label = op.str("content") ?: op.str("title")
+                            if (!label.isNullOrBlank()) collected += PlanStep(step = label, status = "pending")
+                        }
+                    }
+                }
+                if (collected.isNotEmpty()) {
+                    repo.update(key) { it.copy(plan = collected) }
+                    return true
+                }
+            }
         }
         if (norm == "task_boundary") {
             val taskName = rawInput.str("TaskName") ?: return false
@@ -3411,13 +3558,14 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
             val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
+            val key = ConversationKey(kind, id)
             ConversationSummary(
-                key = ConversationKey(kind, id),
+                key = key,
                 title = s.str("title") ?: "新会话",
                 preview = s.optString("preview"),
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
-                running = s.optBoolean("running"),
+                running = hub.turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || hub.turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(kind, it) },
                 parentKind = resolvedParentKind,
             ).asIndependentCopy()
@@ -3434,7 +3582,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val providerId = session.str("providerId")
         val rawModel = session.str("model")
         val (model, splitEff) = if (kind.isAntigravityFamily && providerId == null) hub.splitAgyModelEffort(rawModel) else rawModel to null
-        val mode = session.str("mode") ?: if (kind.isAntigravityFamily) settings.state.value.antigravityPermissionMode else "default"
+        val mode = session.str("mode") ?: settings.state.value.defaultModeFor(kind)
         val effort = normalizeEffortValue(session.str("effort") ?: splitEff ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue)
         hub.updateSessionMetadata(key, session)
         val resolvedEffort = normalizeEffortValue(effort ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue)
@@ -3451,6 +3599,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 cachedInputTokens = telem?.optLong("cachedInputTokens", 0L) ?: 0L,
                 cacheWriteTokens = telem?.optLong("cacheWriteTokens", 0L) ?: 0L,
                 outputTokens = telem?.optLong("totalOutputTokens", 0L) ?: 0L,
+                reasoningTokens = telem?.optLong("reasoningTokens", 0L) ?: 0L,
                 contextWindow = restoredContextWindow,
                 sessionTotalTokens = telem?.optLong("totalTokens", 0L)?.takeIf { it > 0L },
             )
@@ -3466,7 +3615,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 plan = if (before?.plan !== state.plan) state.plan else if (session.has("plan") || restoredSteps.isNotEmpty()) restoredSteps else state.plan,
                 planExplanation = if (before?.plan !== state.plan) state.planExplanation else if (session.has("plan")) restoredPlanExpl else restoredPlanExpl ?: state.planExplanation,
                 loaded = true,
-                running = if (before?.running != state.running) state.running else session.optBoolean("running"),
+                running = if (before?.running != state.running) state.running else
+                    hub.turnTracker.restoreRunning(key, session.optBoolean("running"), session.str("activeTurnId")) || hub.turnTracker.hasActiveTurn(key),
                 providerId = providerId,
                 model = model,
                 effort = clampEffort(settings, providerId, model, if (providerId != null) normalizeEffortValue(session.str("effort")) else resolvedEffort),
@@ -3529,7 +3679,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                             }
                             val cmd = m.str("command")
                             val historyInput = toolInputObject(m.str("input"))
-                            val historyHasScript = historyInput?.str("code")?.isNotBlank() == true || historyInput?.str("script")?.isNotBlank() == true
+                            val historyHasScript = hasToolScriptInput(historyInput)
                             when {
                                 diffs.isNotEmpty() -> add(TimelineItem.FileEdit(id, diffs, st))
                                 !cmd.isNullOrBlank() || (kindStr == "execute" && !historyHasScript) -> add(TimelineItem.CommandRun(
@@ -3638,17 +3788,21 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         repo.envSsh.syncBeforeLaunch()
         val isAgy = kind.isAntigravityFamily
         val directApiKey = if (resolvedProviderId == null && isAgy) settings.antigravityApiKey() else null
-        val defaultMode = options.permissionMode ?: if (isAgy) st.antigravityPermissionMode else null
-        val rawEffort = options.effort ?: if (!options.inheritConfiguration && isAgy) st.antigravityEffort else null
+        val defaultMode = options.permissionMode ?: if (!kind.isPiFamily) st.defaultModeFor(kind) else null
+        val rawEffort = options.effort ?: if (!options.inheritConfiguration) st.defaultEffortFor(kind) else null
         val defaultEffort = rawEffort?.takeIf { effort ->
             val provider = st.provider(resolvedProviderId)
-            if (provider == null) effort in REASONING_EFFORT_VALUES
+            if (provider == null) effort in REASONING_EFFORT_VALUES || effort in st.customReasoningEfforts
             else effort in provider.reasoningEffortsFor(resolvedModel.orEmpty(), extraCustomEfforts = st.customReasoningEfforts)
         }
         require(options.effort == null || defaultEffort == options.effort) { "当前模型不支持所选推理强度" }
-        val requestedBypass = options.bypassPermissions || (isAgy && defaultMode == "bypass")
+        val requestedBypass = options.bypassPermissions ||
+            defaultMode in setOf("bypass", "bypassPermissions") ||
+            (!options.inheritConfiguration && options.permissionMode == null && st.defaultBypassPermissionsFor(kind))
         val res = runtime.hubRequest("sessions/create", jsonOf(
             "agentId" to kind.id,
+            "botBinding" to options.botBinding,
+            "botSession" to options.botSession,
             "cwd" to normCwd,
             "model" to resolvedModel,
             "mode" to defaultMode,
@@ -3664,6 +3818,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             "apiKey" to directApiKey,
         ))
         val session = res.getJSONObject("session")
+        if (options.botSession && options.botBinding == null && (kind.isOpenCodeFamily || kind.isOmpFamily)) {
+            check(session.str("mode") == defaultMode && !defaultMode.isNullOrBlank() &&
+                session.opt("bypassPermissions") == requestedBypass) { "未确认 Bot 会话权限，请更新引擎后重试" }
+        }
         val id = session.getString("id")
         val key = ConversationKey(kind, id)
         hub.updateSessionMetadata(key, session)
@@ -3740,11 +3898,13 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         }
     }
 
-    override suspend fun runTask(key: ConversationKey, text: String): String {
+    override suspend fun runTask(key: ConversationKey, text: String): String = runTask(key, text, emptyList())
+
+    override suspend fun runTask(key: ConversationKey, text: String, attachments: List<ImageAttachment>): String {
         val waiter = CompletableDeferred<HubTurnOutcome>()
         check(hub.turnTracker.registerWaiter(key, waiter)) { "该会话已有任务正在等待完成" }
         try {
-            val immediate = startTurn(key, text, emptyList())
+            val immediate = startTurn(key, text, attachments)
             val outcome = immediate ?: waiter.await()
             check(outcome.stopReason == "end_turn") { "${kind.label} 任务未完成：${outcome.stopReason}" }
             if (isSoftAgentErrorMessage(outcome.text)) {
@@ -3823,6 +3983,9 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val res = runtime.hubRequest("sessions/prompt", jsonOf(
                 "agentId" to kind.id,
                 "sessionId" to key.id,
+                "expectedBotPermissions" to if (current != null && (kind.isOpenCodeFamily || kind.isOmpFamily)) {
+                    jsonOf("mode" to current.permissionMode, "bypassPermissions" to current.bypassPermissions)
+                } else null,
                 "clientMessageId" to clientId,
                 "text" to text,
                 "images" to imagesArr,
@@ -4020,24 +4183,40 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
     override suspend fun fork(key: ConversationKey): ConversationKey = hub.forkSession(key)
 
     override suspend fun startReview(key: ConversationKey, instructions: String?) {
-        val prompt = instructions?.takeIf { it.isNotBlank() } ?: "请审查当前工作区 git diff 的未提交改动并指出潜在问题。"
+        val raw = instructions?.trim().orEmpty()
+        val prompt = when {
+            raw.startsWith("baseBranch:") -> {
+                val branch = raw.removePrefix("baseBranch:").trim().ifEmpty { "main" }
+                "请对当前分支相对 `$branch` 的 git diff 变更进行全面代码审查，重点指出潜在 Bug、安全风险、边界条件与可改进之处。"
+            }
+            raw.startsWith("commit:") -> {
+                val sha = raw.removePrefix("commit:").trim()
+                "请审查提交 `$sha` 的改动（可通过 `git show $sha` 查看），重点指出潜在 Bug、回归风险与可改进之处。"
+            }
+            raw.isNotBlank() -> raw
+            else -> "请审查当前工作区 git diff 的未提交改动并指出潜在问题。"
+        }
         send(key, prompt)
     }
 
     override suspend fun commands(key: ConversationKey): List<SlashCommand> = hub.commandsOf(key)
 
     override suspend fun models(key: ConversationKey?): List<ModelOption> {
-        val pid = if (key != null) repo.state(key)?.providerId else settings.state.value.agentProviders[kind.id]
+        val st = settings.state.value
+        val pid = if (key != null) repo.state(key)?.providerId else st.defaultProviderIdFor(kind)
         if (pid != null) {
-            val p = settings.state.value.provider(pid)?.takeIf { it.enabled } ?: return emptyList()
-            return p.configuredModels()
+            val p = st.provider(pid)?.takeIf { it.enabled } ?: return emptyList()
+            return p.configuredModels(
+                extraCustomEfforts = st.customReasoningEfforts,
+                extraCustomTiers = st.customServiceTiers,
+            )
         }
         val fromHub = hub.modelsOf(key)
         if (fromHub.isNotEmpty()) return fromHub
-        if (kind.isAntigravityFamily) {
-            val cached = hub.globalModelsOf("antigravity")
+        if (kind.isAntigravityFamily || kind.isPiFamily || kind.isOpenCodeFamily || kind.isOmpFamily) {
+            val cached = hub.globalModelsOf(kind.id).ifEmpty { hub.globalModelsOf(kind.baseEngineId) }
             if (cached.isNotEmpty()) return cached
-            return runCatching { hub.fetchAgyCatalog() }.getOrDefault(emptyList())
+            return runCatching { hub.fetchAgentCatalog(kind.id) }.getOrDefault(emptyList())
         }
         return emptyList()
     }
@@ -4105,7 +4284,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val probe = "${opt.category} ${opt.id} ${opt.name}".lowercase()
             "thought" in probe || "thinking" in probe || "effort" in probe || "reasoning" in probe
         }
-        val configId = target?.id ?: if (kind.isAntigravityFamily || kind.isPiFamily) "thought_level" else error("当前会话未暴露思考/推理强度配置项")
+        val configId = target?.id ?: when {
+            kind.isAntigravityFamily || kind.isPiFamily || kind.isOpenCodeFamily || kind.isOmpFamily -> "thought_level"
+            else -> error("当前会话未暴露思考/推理强度配置项")
+        }
         val value = effort ?: target?.options?.firstOrNull()?.value ?: "high"
         val previous = repo.state(key)?.effort
         repo.update(key) { it.copy(effort = value) }
@@ -4127,12 +4309,15 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         hub.updateConfigOptions(key, res.optJSONArray("configOptions"))
         if (configId == "thought_level") repo.update(key) { it.copy(effort = value) }
         else if (configId == "model") repo.update(key) { it.copy(model = value) }
-        else if (configId == "mode") repo.update(key) { it.copy(permissionMode = value) }
+        else if (configId == "mode") repo.update(key) {
+            it.copy(permissionMode = value, bypassPermissions = res.optBoolean("bypassPermissions", it.bypassPermissions))
+        }
     }
 
     suspend fun setMode(key: ConversationKey, mode: String) {
-        runtime.hubRequest("sessions/setMode", jsonOf("agentId" to kind.id, "sessionId" to key.id, "mode" to mode))
-        repo.update(key) { it.copy(permissionMode = mode) }
+        val result = runtime.hubRequest("sessions/setMode", jsonOf("agentId" to kind.id, "sessionId" to key.id, "mode" to mode))
+        result.optJSONArray("configOptions")?.let { hub.updateConfigOptions(key, it) }
+        repo.update(key) { it.copy(permissionMode = mode, bypassPermissions = result.optBoolean("bypassPermissions", it.bypassPermissions)) }
     }
 
     override suspend fun setBypassPermissions(key: ConversationKey, enabled: Boolean) {

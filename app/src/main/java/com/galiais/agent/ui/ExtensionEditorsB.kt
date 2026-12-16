@@ -49,7 +49,7 @@ internal fun InstructionEditorSheet(
     var content by remember { mutableStateOf(initial?.content ?: "") }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: ALL_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val estTokens = remember(content) { ManagedInstruction(id = "_", title = "", content = content).estimatedTokens }
@@ -165,7 +165,7 @@ internal fun InstructionsMergedPreviewDialog(
         )
         AnimatedTabContent(
             targetState = target,
-            tabOrder = listOf("claude", "codex", "antigravity", "pi"),
+            tabOrder = listOf("claude", "codex", "antigravity", "opencode2", "pi", "omp"),
             modifier = Modifier.fillMaxWidth(),
             label = "mergedInstTab",
         ) { activeTarget ->
@@ -204,7 +204,7 @@ internal fun SubagentEditorSheet(
     var maxTurnsText by remember { mutableStateOf(if ((initial?.maxTurns ?: 0) > 0) initial!!.maxTurns.toString() else "") }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: SUBAGENT_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var previewMd by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -384,7 +384,7 @@ internal fun HookEditorSheet(
     var timeoutText by remember { mutableStateOf((initial?.timeoutSec ?: 30).toString()) }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: HOOK_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<HookTestResult?>(null) }
     var error by remember { mutableStateOf<String?>(null) }

@@ -6,13 +6,16 @@
  * service only this computer, or its network, reaches. HTML is given as
  * Markdown-like text, other text as it is, anything else refused. A long
  * page comes in parts of max_chars characters, offset naming where the next
- * starts. This mirrors magpie's web_fetch.
+ * starts.
  */
 
 import http from "node:http";
 import https from "node:https";
 import dns from "node:dns/promises";
 import net from "node:net";
+import zlib from "node:zlib";
+import {readDownloadNetwork} from "./download-network.mjs";
+import {resolveEffectiveProxyUrl, proxiedFetch} from "./provider-gateway.mjs";
 
 /** The name the CLI sees the fetch tool under. */
 export const WEB_FETCH_TOOL_NAME = "web_fetch";
@@ -104,7 +107,7 @@ function in4(ip, base, bits) {
 
 // Ranges never fetched from: "this" network, RFC 1918, loopback, link-local
 // (169.254.169.254 among them), CGNAT, documentation, benchmarking, multicast
-// and reserved. Mirrors magpie's netguard rule.
+// and reserved.
 const V4_BLOCKED = [
   ["0.0.0.0", 8],
   ["10.0.0.0", 8],
@@ -114,6 +117,7 @@ const V4_BLOCKED = [
   ["172.16.0.0", 12],
   ["192.0.0.0", 24],
   ["192.0.2.0", 24],
+  ["192.88.99.0", 24],
   ["192.168.0.0", 16],
   ["198.18.0.0", 15],
   ["198.51.100.0", 24],
@@ -179,12 +183,23 @@ function isIPv4Mapped(bytes) {
   return bytes[10] === 0xff && bytes[11] === 0xff;
 }
 
+/** RFC 2765 IPv4-translated address (::ffff:0:0/96). */
+function isIPv4Translated(bytes) {
+  for (let i = 0; i < 8; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  return bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0;
+}
+
 const V6_BLOCKED = [
   ["::", 96], // IPv4-compatible (deprecated), loopback and unspecified
   ["100::", 64], // discard
   ["2001::", 32], // Teredo
   ["2001:2::", 48], // benchmarking
+  ["2001:10::", 28], // ORCHID
+  ["2001:20::", 28], // ORCHIDv2
   ["2001:db8::", 32], // documentation
+  ["3fff::", 20], // RFC 9637 documentation
   ["fc00::", 7], // unique local
   ["fe80::", 10], // link-local
   ["fec0::", 10], // site-local (deprecated)
@@ -195,7 +210,7 @@ const V6_BLOCKED = [
 /**
  * Whether an address is on the open internet: not loopback, RFC 1918,
  * CGNAT, link-local, multicast, documentation, reserved, nor an IPv4-mapped,
- * NAT64 or 6to4 form of one.
+ * IPv4-translated, NAT64 or 6to4 form of one.
  */
 export function isPublicAddress(raw) {
   const ip = stripBrackets(raw);
@@ -203,11 +218,21 @@ export function isPublicAddress(raw) {
   if (!net.isIPv6(ip)) return false;
   const bytes = parseIPv6(ip);
   if (!bytes) return false;
-  if (isIPv4Mapped(bytes)) return isPublicAddress(v4FromBytes(bytes, 12));
+  if (isIPv4Mapped(bytes) || isIPv4Translated(bytes)) return isPublicAddress(v4FromBytes(bytes, 12));
   if (V6_BLOCKED.some(([prefix, bits]) => in6(bytes, prefix, bits))) return false;
   if (in6(bytes, NAT64_PREFIX, 96)) return isPublicAddress(v4FromBytes(bytes, 12));
   if (bytes[0] === 0x20 && bytes[1] === 0x02) return isPublicAddress(v4FromBytes(bytes, 2));
   return true;
+}
+
+function isLocalOnlyHostname(host) {
+  const lower = String(host ?? "").trim().toLowerCase().replace(/\.+$/, "");
+  if (!lower) return true;
+  return lower === "localhost"
+    || lower.endsWith(".localhost")
+    || lower.endsWith(".local")
+    || lower.endsWith(".internal")
+    || lower.endsWith(".home.arpa");
 }
 
 function isFakeIp(ip) {
@@ -227,7 +252,7 @@ function isLoonPaired(ip, answers) {
 
 /**
  * Leaves out the IPv6 answers a TUN resolver pairs with a fake or Loon IPv4
- * answer: the IPv4 answer is judged in their place, as magpie does.
+ * answer: the IPv4 answer is judged in their place.
  */
 function usableAnswers(answers) {
   const all = answers
@@ -248,6 +273,7 @@ async function publicAddresses(host, lookupImpl) {
     if (!isPublicAddress(host)) throw privateAddressError();
     return [host];
   }
+  if (isLocalOnlyHostname(host)) throw privateAddressError();
   let answers;
   try {
     answers = await lookupImpl(host);
@@ -268,7 +294,97 @@ async function publicAddresses(host, lookupImpl) {
 
 /** Refuses a URL whose host is, or resolves to, anything but public addresses. */
 async function assertPublicHost(url, lookupImpl) {
-  await publicAddresses(stripBrackets(url.hostname), lookupImpl);
+  return await publicAddresses(stripBrackets(url.hostname), lookupImpl);
+}
+
+function isLocalProxyHost(proxyRaw) {
+  try {
+    const host = stripBrackets(new URL(proxyRaw).hostname).toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+async function resolveFetchProxy(url, proxyUrlOverride) {
+  if (typeof proxyUrlOverride === "string") return proxyUrlOverride.trim();
+  const netCfg = await readDownloadNetwork().catch(() => ({}));
+  return resolveEffectiveProxyUrl(url, netCfg);
+}
+
+function decodeContentStream(response) {
+  const raw = String(response.headers?.["content-encoding"] ?? "").trim().toLowerCase();
+  if (!raw || raw === "identity") return response;
+  const enc = raw.split(",")[0].trim();
+  if (enc === "gzip" || enc === "x-gzip") return response.pipe(zlib.createGunzip());
+  if (enc === "br") return response.pipe(zlib.createBrotliDecompress());
+  if (enc === "deflate") return response.pipe(zlib.createInflate());
+  return response;
+}
+
+async function readLimitedResponseBody(bodyStream, signal) {
+  if (!bodyStream || typeof bodyStream.getReader !== "function") return Buffer.alloc(0);
+  const reader = bodyStream.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      if (signal?.aborted) throw new Error(`it took longer than ${WEB_FETCH_TIMEOUT_MS / 1000} seconds`);
+      const {done, value} = await reader.read();
+      if (done) break;
+      const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      const room = WEB_FETCH_READ_BYTES - size;
+      if (room <= 0) {
+        try { await reader.cancel(); } catch {}
+        break;
+      }
+      const piece = buf.subarray(0, room);
+      chunks.push(piece);
+      size += piece.length;
+      if (size >= WEB_FETCH_READ_BYTES) {
+        try { await reader.cancel(); } catch {}
+        break;
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return chunks.length ? Buffer.concat(chunks, size) : Buffer.alloc(0);
+}
+
+async function requestPageViaProxy(url, {addresses, proxyRaw, signal}) {
+  const allFake = Array.isArray(addresses) && addresses.length > 0 && addresses.every(isFakeIp);
+  if (allFake && !isLocalProxyHost(proxyRaw)) throw privateAddressError();
+  const records = allFake
+    ? undefined
+    : (Array.isArray(addresses) && addresses.length ? addresses.map(address => ({address, family: net.isIP(address)})) : undefined);
+  let res;
+  try {
+    res = await proxiedFetch(url.toString(), {
+      method: "GET",
+      headers: {
+        Accept: FETCH_ACCEPT,
+        "User-Agent": FETCH_USER_AGENT,
+        "Accept-Encoding": "gzip, deflate, br",
+      },
+      records,
+      signal,
+    }, proxyRaw);
+  } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError" || error?.name === "TimeoutError") {
+      throw new Error(`it took longer than ${WEB_FETCH_TIMEOUT_MS / 1000} seconds`);
+    }
+    throw error;
+  }
+  const headers = Object.fromEntries(res.headers.entries());
+  const isRedirect = REDIRECT_STATUSES.has(res.status) && Boolean(headers.location);
+  const isUnsupportedBinary = res.status < 400 && fetchKind(String(headers["content-type"] ?? "")) === "";
+  if (isRedirect || isUnsupportedBinary) {
+    try { await res.body?.cancel?.(); } catch {}
+    return {status: res.status, statusText: res.statusText || "", headers, body: Buffer.alloc(0)};
+  }
+  const body = await readLimitedResponseBody(res.body, signal);
+  return {status: res.status, statusText: res.statusText || "", headers, body};
 }
 
 /**
@@ -289,9 +405,13 @@ function guardedLookup(lookupImpl) {
   };
 }
 
-function requestPage(url, {lookupImpl, signal}) {
+async function requestPage(url, {lookupImpl, signal, addresses, proxyUrl}) {
+  const proxyRaw = await resolveFetchProxy(url, proxyUrl);
+  if (proxyRaw) {
+    return await requestPageViaProxy(url, {addresses, proxyRaw, signal});
+  }
   const client = url.protocol === "https:" ? https : http;
-  return new Promise((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     const request = client.request({
       protocol: url.protocol,
       hostname: stripBrackets(url.hostname),
@@ -301,7 +421,7 @@ function requestPage(url, {lookupImpl, signal}) {
       headers: {
         Accept: FETCH_ACCEPT,
         "User-Agent": FETCH_USER_AGENT,
-        "Accept-Encoding": "identity",
+        "Accept-Encoding": "gzip, deflate, br",
       },
       lookup: guardedLookup(lookupImpl),
       signal,
@@ -316,30 +436,50 @@ function requestPage(url, {lookupImpl, signal}) {
           status: response.statusCode,
           statusText: response.statusMessage || "",
           headers: response.headers,
-          body: Buffer.concat(chunks),
+          body: chunks.length ? Buffer.concat(chunks, size) : Buffer.alloc(0),
         });
       };
-      response.on("data", chunk => {
+      // Skip buffering redirects and unsupported non-text payloads before reading up to 5 MiB.
+      const isRedirect = REDIRECT_STATUSES.has(response.statusCode) && Boolean(response.headers?.location);
+      const isUnsupportedBinary = response.statusCode < 400 && fetchKind(String(response.headers?.["content-type"] ?? "")) === "";
+      if (isRedirect || isUnsupportedBinary) {
+        finish();
+        response.destroy();
+        return;
+      }
+      const stream = decodeContentStream(response);
+      stream.on("data", chunk => {
         if (size >= WEB_FETCH_READ_BYTES) return;
         const room = WEB_FETCH_READ_BYTES - size;
         chunks.push(chunk.subarray(0, room));
         size += Math.min(chunk.length, room);
         if (size >= WEB_FETCH_READ_BYTES) {
           finish();
+          stream.destroy();
           response.destroy();
         }
       });
-      response.on("end", finish);
+      stream.on("end", finish);
       response.on("aborted", () => {
         if (settled) return;
         settled = true;
+        if (signal?.aborted) {
+          reject(new Error(`it took longer than ${WEB_FETCH_TIMEOUT_MS / 1000} seconds`));
+          return;
+        }
         reject(new Error("the page was cut off before it ended"));
       });
-      response.on("error", error => {
+      const onError = error => {
         if (settled) return;
         settled = true;
+        if (signal?.aborted || error?.name === "AbortError" || error?.name === "TimeoutError") {
+          reject(new Error(`it took longer than ${WEB_FETCH_TIMEOUT_MS / 1000} seconds`));
+          return;
+        }
         reject(error);
-      });
+      };
+      stream.on("error", onError);
+      if (stream !== response) response.on("error", onError);
     });
     request.on("error", error => {
       const timeout = error?.name === "AbortError" || error?.name === "TimeoutError";
@@ -783,9 +923,26 @@ function fetchText(body, contentType, kind, base) {
   return htmlText(decoded, base);
 }
 
+/** Counts Unicode code points and extracts a [start, start + limit) slice without allocating a per-char array. */
+function sliceCodePoints(text, start, limit) {
+  let cpIndex = 0;
+  let sliceStart = -1;
+  let sliceEnd = text.length;
+  const endCp = start + limit;
+  for (let i = 0; i < text.length; ) {
+    if (cpIndex === start) sliceStart = i;
+    if (cpIndex === endCp) sliceEnd = i;
+    const cp = text.codePointAt(i);
+    i += cp > 0xffff ? 2 : 1;
+    cpIndex += 1;
+  }
+  if (sliceStart < 0) sliceStart = text.length;
+  return {total: cpIndex, slice: text.slice(sliceStart, sliceEnd)};
+}
+
 function clip(text, max) {
-  const chars = [...text];
-  return chars.length <= max ? text : `${chars.slice(0, max).join("")}…`;
+  const {total, slice} = sliceCodePoints(text, 0, max);
+  return total <= max ? text : `${slice}…`;
 }
 
 function clipWords(text, max) {
@@ -797,14 +954,14 @@ function fetchPart(final, title, text, offset, limit) {
   const lines = [`URL: ${final}`];
   if (title) lines.push(`Title: ${title}`);
   lines.push("");
-  const chars = [...text];
-  if (offset >= chars.length) {
-    lines.push(chars.length === 0 ? "(the page has no text)" : `(the page has ${chars.length} characters, none from offset ${offset})`);
+  const {total, slice} = sliceCodePoints(text, offset, limit);
+  if (offset >= total) {
+    lines.push(total === 0 ? "(the page has no text)" : `(the page has ${total} characters, none from offset ${offset})`);
     return lines.join("\n");
   }
-  const end = Math.min(offset + limit, chars.length);
-  lines.push(chars.slice(offset, end).join(""));
-  if (end < chars.length) lines.push("", `[${chars.length - end} more characters: call web_fetch with offset=${end} to read on]`);
+  const end = Math.min(offset + limit, total);
+  lines.push(slice);
+  if (end < total) lines.push("", `[${total - end} more characters: call web_fetch with offset=${end} to read on]`);
   return lines.join("\n");
 }
 
@@ -813,7 +970,7 @@ function fetchPart(final, title, text, offset, limit) {
  * an actionable error. The implementation is injected so a test can answer
  * without a network.
  */
-export async function webFetch(rawUrl, {maxChars, offset, lookupImpl, requestImpl}) {
+export async function webFetch(rawUrl, {maxChars, offset, lookupImpl, requestImpl, proxyUrl}) {
   const raw = String(rawUrl ?? "").trim();
   if (!raw) throw new Error("web_fetch needs a url");
   const start = fetchOffset(offset);
@@ -825,8 +982,8 @@ export async function webFetch(rawUrl, {maxChars, offset, lookupImpl, requestImp
   try {
     let response;
     for (let hop = 0; ; hop += 1) {
-      await assertPublicHost(target, lookup);
-      response = await request(target, {lookupImpl: lookup, signal});
+      const addresses = await assertPublicHost(target, lookup);
+      response = await request(target, {lookupImpl: lookup, signal, addresses, proxyUrl});
       if (!REDIRECT_STATUSES.has(response.status)) break;
       const rawLocation = response.headers?.location;
       if (!rawLocation) break;

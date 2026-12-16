@@ -1,18 +1,31 @@
 import assert from "node:assert/strict";
-import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "../runtime/claude-turn-lifecycle.mjs";
+import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "../runtime/claude-turn-lifecycle.mjs";
 
 export async function testClaudeTurnLifecycle() {
+  const remote = {isRemote: true, query: {setMcpServers() { assert.fail("local config reached remote"); }}};
+  const local = {query: {}};
+  const closed = {closed: true, query: {}};
+  const sessions = new Map([["remote", remote], ["closed", closed]]);
+  const byId = params => sessions.get(params.sessionId);
+  assert.equal(claudeControlSession({}, sessions, byId), undefined);
+  sessions.set("local", local);
+  assert.equal(claudeControlSession({}, sessions, byId), local);
+  assert.equal(claudeControlSession({sessionId: "remote"}, sessions, byId), remote);
+  await assert.rejects(reloadClaudeMcp(remote, () => assert.fail("loaded phone config")), /不支持/);
+
   const delegation = {type:"sdk",name:"galiais"};
+  const webSearch = {type:"sdk",name:"websearch"};
   const calls = [];
-  const target = {delegation:{sdkServer:delegation}, query:{
+  const target = {delegation:{sdkServer:delegation}, webSearchServer:webSearch, query:{
     async setMcpServers(servers) { calls.push(servers); return {errors:{}}; },
   }};
   const demo = {type:"stdio",command:"demo",env:{TOKEN:"private"}};
-  assert.deepEqual(await reloadClaudeMcp(target, async () => ({demo})), {servers:["demo","galiais"]});
+  assert.deepEqual(await reloadClaudeMcp(target, async () => ({demo})), {servers:["demo","galiais","websearch"]});
   assert.equal(calls[0].galiais, delegation);
+  assert.equal(calls[0].websearch, webSearch);
   assert.equal(calls[0].demo, demo);
   await reloadClaudeMcp(target, async () => ({}));
-  assert.deepEqual(calls[1], {galiais:delegation});
+  assert.deepEqual(calls[1], {galiais:delegation, websearch:webSearch});
   target.busy = true;
   await assert.rejects(reloadClaudeMcp(target, () => assert.fail("busy")), /执行任务/);
   target.busy = false;
@@ -62,6 +75,12 @@ export async function testClaudeTurnLifecycle() {
     assert.deepEqual(await interruptClaudeTurn(f.session, f.options), {interrupted: true, closed: true});
     assert.equal(f.session.busy, false); assert.equal(f.notices(), 1);
   }
+  const ccr = setup();
+  ccr.session.isRemote = true;
+  ccr.session.query.interrupt = async () => {};
+  await assert.rejects(interruptClaudeTurn(ccr.session, ccr.options), /远端/);
+  assert.equal(ccr.session.closed, false);
+  assert.equal(ccr.notices(), 0);
   const normal = setup();
   normal.session.query.interrupt = async () => normal.complete();
   assert.deepEqual(await interruptClaudeTurn(normal.session, normal.options), {interrupted: true});

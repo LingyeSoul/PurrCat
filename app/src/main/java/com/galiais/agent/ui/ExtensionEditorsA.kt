@@ -217,7 +217,7 @@ internal fun McpEditorSheet(
     }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: ALL_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var error by remember { mutableStateOf<String?>(null) }
 
     GaliaisSheetScaffold(
@@ -451,7 +451,7 @@ internal fun SkillEditorSheet(
     var body by remember { mutableStateOf(initial?.body ?: "") }
     var scopeVal by remember { mutableStateOf(initial?.scope ?: "global") }
     var targetAll by remember { mutableStateOf(initial == null || "all" in initial.targets) }
-    var selectedTargets by remember { mutableStateOf((initial?.targets ?: listOf("codex", "claude", "antigravity", "pi")).filterNot { it == "all" }.toSet()) }
+    var selectedTargets by remember { mutableStateOf((initial?.targets ?: ALL_AGENT_TARGETS.map { it.first }).filterNot { it == "all" }.toSet()) }
     var previewMode by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }

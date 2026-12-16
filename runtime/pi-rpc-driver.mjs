@@ -316,9 +316,20 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
     authHeader = true;
   }
   const baseUrl = `http://127.0.0.1:${gatewayConfig.port}/${route}/${encodeURIComponent(providerInfo.id)}${sidSeg}/profile/${encodeURIComponent(agentId)}`;
-  const specs = unifiedGatewayModelSpecs(providerInfo);
-  if (modelId && !specs.some(spec => spec.id === modelId)) {
-    specs.unshift({id: modelId, name: modelId, contextWindow: null, maxOutputTokens: null, inputTypes: [], supportsReasoning: false, efforts: []});
+  const rawModels = Array.isArray(providerInfo?.models) && providerInfo.models.length
+    ? providerInfo.models
+    : (modelId ? [modelId] : (providerInfo?.model ? [providerInfo.model] : ["default"]));
+  const uniqueIds = [...new Set(rawModels.map(m => String(typeof m === "string" ? m : (m?.id || "")).trim()).filter(Boolean))];
+  if (modelId && !uniqueIds.includes(modelId)) uniqueIds.unshift(modelId);
+  let specs = [];
+  try {
+    specs = unifiedGatewayModelSpecs({...providerInfo, models: uniqueIds});
+  } catch {}
+  const specById = new Map(specs.map(spec => [spec.id, spec]));
+  for (const id of uniqueIds) {
+    if (!specById.has(id)) {
+      specById.set(id, {id, name: id, contextWindow: null, maxOutputTokens: null, inputTypes: [], supportsReasoning: false, efforts: []});
+    }
   }
   const modelsJson = {
     providers: {
@@ -328,8 +339,9 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
         apiKey: "$GALIAIS_GATEWAY_TOKEN",
         api,
         authHeader,
-        models: specs.map(spec => {
-          const entry = piModelEntry(spec);
+        compat: {sendSessionAffinityHeaders: true},
+        models: uniqueIds.map(id => {
+          const entry = piModelEntry(specById.get(id));
           if (!entry.contextWindow) entry.contextWindow = 200000;
           if (!entry.maxTokens) entry.maxTokens = 16384;
           if (!entry.input) entry.input = ["text", "image"];
@@ -340,7 +352,7 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
     },
   };
   fs.writeFileSync(path.join(overlayDir, "models.json"), JSON.stringify(modelsJson, null, 2) + "\n", {mode: 0o600});
-  return {overlayDir, providerKey: "galiais", defaultModelId: specs[0]?.id || modelId || "default"};
+  return {overlayDir, providerKey: "galiais", defaultModelId: specs[0]?.id || uniqueIds[0] || modelId || "default"};
 }
 
 /**
@@ -676,7 +688,12 @@ export class PiRpcDriver {
       if (lines.length) this.emit({sessionUpdate: "focus_update", focus: lines[0].slice(0, 140)});
       return;
     }
-    if (method === "set_editor_text") return;
+    if (method === "set_editor_text") {
+      if (typeof request.text === "string") {
+        this.onEvent?.({kind: "pi-editor-text", text: request.text});
+      }
+      return;
+    }
     try {
       if (method === "confirm") {
         if (typeof this.onPermissionRequest !== "function") {
@@ -706,8 +723,12 @@ export class PiRpcDriver {
           questions: [{
             id: "value",
             header: request.title || "Pi 扩展输入",
-            question: request.placeholder || request.prefill || request.title || "请输入内容",
+            question: method === "editor"
+              ? (request.placeholder || request.title || "请编辑内容")
+              : (request.placeholder || request.prefill || request.title || "请输入内容"),
             options: opts,
+            allowOther: method !== "select",
+            ...(request.prefill ? {prefill: String(request.prefill)} : {}),
           }],
         });
         const ans = decision?.answers?.value;
@@ -780,13 +801,18 @@ export class PiRpcDriver {
         if (usage && run) run.lastTurnUsage = usage;
         break;
       }
-      case "thinking_level_changed":
-        if (this.stateSnapshot) this.stateSnapshot.thinkingLevel = event.thinkingLevel;
+      case "thinking_level_changed": {
+        const nextLevel = event.level ?? event.thinkingLevel;
+        if (this.stateSnapshot && nextLevel !== undefined) this.stateSnapshot.thinkingLevel = String(nextLevel);
         this.emit({sessionUpdate: "config_option_update", configOptions: this.getConfigOptions()});
         break;
+      }
       case "session_info_changed":
         if (event.sessionFile) this.sessionFile = event.sessionFile;
         if (event.sessionId) this.piSessionId = event.sessionId;
+        if (typeof event.name === "string" && event.name.trim()) {
+          this.emit({sessionUpdate: "session_title_update", title: event.name.trim()});
+        }
         break;
       case "queue_update":
         this.onEvent?.({
@@ -805,9 +831,31 @@ export class PiRpcDriver {
           text: event.aborted ? "上下文压缩已取消" : (event.errorMessage ? `上下文压缩失败：${event.errorMessage}` : "Pi 已完成上下文压缩"),
           error: Boolean(event.errorMessage),
         });
+        if (!event.aborted && !event.errorMessage) {
+          this.request("get_session_stats", {}, 5_000).then(stats => {
+            if (stats?.contextUsage && typeof stats.contextUsage.tokens === "number") {
+              const win = stats.contextUsage.contextWindow || Number(this.stateSnapshot?.model?.contextWindow || 0) || 200000;
+              this.emit({sessionUpdate: "usage_update", used: stats.contextUsage.tokens, size: win});
+            }
+          }).catch(() => {});
+        }
+        break;
+      case "agent_end":
+        if (run && !run.finished && !event.willRetry && !run.endTimer) {
+          run.endTimer = setTimeout(() => {
+            if (!run.finished) this.finalizePrompt(run, run.aborted === true);
+          }, SETTLE_FALLBACK_AFTER_END_MS);
+          run.endTimer.unref?.();
+        }
         break;
       case "agent_settled":
         if (run) this.finalizePrompt(run, event.aborted === true);
+        break;
+      case "summarization_retry_start":
+        this.emit({
+          sessionUpdate: "focus_update",
+          focus: `上下文摘要重试 · 第 ${Number(event.attempt) || 1}/${Number(event.maxAttempts) || 3} 次`,
+        });
         break;
       case "auto_retry_start":
         if (run) {
@@ -817,13 +865,23 @@ export class PiRpcDriver {
         break;
       case "auto_retry_end":
         if (run) {
-          if (event.success === false) run.lastError = String(event.finalError || "模型调用失败");
-          else run.lastError = null;
+          if (event.success === false) {
+            const message = String(event.finalError || "模型调用失败");
+            run.lastError = message;
+            this.onEvent?.({kind: "notice", text: `Pi 自动重试失败：${message}`, error: true});
+          } else run.lastError = null;
         }
         break;
-      case "extension_error":
-        console.warn(`[pi-rpc] ${this.agentId} 扩展错误（${event.extensionPath || ""}/${event.event || ""}）：${event.error || ""}`);
+      case "extension_error": {
+        const message = event.error || event.message || "扩展执行出错";
+        console.warn(`[pi-rpc] ${this.agentId} 扩展错误（${event.extensionPath || ""}/${event.event || ""}）：${message}`);
+        this.onEvent?.({
+          kind: "notice",
+          text: `Pi 扩展错误${event.extensionPath ? ` (${path.basename(String(event.extensionPath))})` : ""}：${message}`,
+          error: true,
+        });
         break;
+      }
       default:
         break;
     }
@@ -1058,6 +1116,8 @@ export class PiRpcDriver {
 
   async finalizePrompt(run, aborted) {
     if (run.finished) return;
+    clearTimeout(run.endTimer);
+    run.endTimer = null;
     if (aborted || run.aborted) run.cancelled = true;
     if (run.lastError && !run.cancelled && piErrorReplyDominates(run.text, run.lastError)) {
       this.failPrompt(run, new Error(run.lastError));
@@ -1106,6 +1166,8 @@ export class PiRpcDriver {
 
   failPrompt(run, error) {
     if (!run || run.finished) return;
+    clearTimeout(run.endTimer);
+    run.endTimer = null;
     run.finished = true;
     clearTimeout(run.stallTimer);
     if (this.activePrompt === run) this.activePrompt = null;
@@ -1326,7 +1388,18 @@ export class PiRpcDriver {
     const model = updated?.id ? updated : (updated?.model?.id ? updated.model : {provider, id: modelId});
     if (this.stateSnapshot) this.stateSnapshot.model = model;
     this._state = {...(this._state || {}), model};
-    return {model, modelId: wireModelId(model)};
+    const levelsRes = await this.request("get_available_thinking_levels", {}, 8_000).catch(() => null);
+    if (Array.isArray(levelsRes?.levels) && levelsRes.levels.length) {
+      this._applyThinkingLevels(levelsRes);
+    }
+    const configOptions = this.getConfigOptions();
+    this.emit({sessionUpdate: "config_option_update", configOptions});
+    return {model, modelId: wireModelId(model), configOptions};
+  }
+
+  async abortRetry() {
+    await this.start();
+    return await this.request("abort_retry", {}, 10_000).catch(() => ({ok: false}));
   }
 
   async setMode(_sessionId, _modeId) {

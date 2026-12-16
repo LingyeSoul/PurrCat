@@ -260,6 +260,9 @@ fun ProviderEditorDialog(
     var setCodexDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.codexProviderId == initial.id) }
     var setClaudeDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.claudeProviderId == initial.id) }
     var setAgyDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["antigravity"] == initial.id) }
+    var setPiDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["pi"] == initial.id) }
+    var setOpenCodeDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["opencode2"] == initial.id) }
+    var setOmpDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.agentProviders["omp"] == initial.id) }
     val models = remember(initial) {
         mutableStateListOf<String>().apply {
             addAll(initial?.models.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }.distinct())
@@ -987,10 +990,7 @@ fun ProviderEditorDialog(
                                     }
                                     val fetchedCaps = parseModelCatalogCapabilities(res.optJSONArray("catalog"))
                                     fetchedCaps.forEach { (id, capability) ->
-                                        if (id in list) {
-                                            val existing = modelCapabilities[id]
-                                            modelCapabilities[id] = existing?.mergedWith(capability) ?: capability
-                                        }
+                                        if (id in list) modelCapabilities[id] = modelCapabilities[id]?.mergedWith(capability) ?: capability
                                     }
                                     if (list.isEmpty()) {
                                         statusText = "连接正常，耗时 ${ms} 毫秒。未返回模型列表，可手动添加"
@@ -1301,9 +1301,15 @@ fun ProviderEditorDialog(
                             isCodex = setCodexDefault,
                             isClaude = setClaudeDefault,
                             isAgy = setAgyDefault,
+                            isPi = setPiDefault,
+                            isOpenCode = setOpenCodeDefault,
+                            isOmp = setOmpDefault,
                             onToggleCodex = { setCodexDefault = !setCodexDefault },
                             onToggleClaude = { setClaudeDefault = !setClaudeDefault },
                             onToggleAgy = { setAgyDefault = !setAgyDefault },
+                            onTogglePi = { setPiDefault = !setPiDefault },
+                            onToggleOpenCode = { setOpenCodeDefault = !setOpenCodeDefault },
+                            onToggleOmp = { setOmpDefault = !setOmpDefault },
                         )
                     }
                 }
@@ -1654,6 +1660,12 @@ fun ProviderEditorDialog(
                                 else if (currentSettings.claudeProviderId == saved.id) app.settings.setClaudeProvider(null)
                                 if (setAgyDefault) app.settings.setAgentProvider("antigravity", saved.id)
                                 else if (currentSettings.agentProviders["antigravity"] == saved.id) app.settings.setAgentProvider("antigravity", null)
+                                if (setPiDefault) app.settings.setAgentProvider("pi", saved.id)
+                                else if (currentSettings.agentProviders["pi"] == saved.id) app.settings.setAgentProvider("pi", null)
+                                if (setOpenCodeDefault) app.settings.setAgentProvider("opencode2", saved.id)
+                                else if (currentSettings.agentProviders["opencode2"] == saved.id) app.settings.setAgentProvider("opencode2", null)
+                                if (setOmpDefault) app.settings.setAgentProvider("omp", saved.id)
+                                else if (currentSettings.agentProviders["omp"] == saved.id) app.settings.setAgentProvider("omp", null)
                                 onSaved(saved)
                             } catch (error: Exception) {
                                 statusText = error.message

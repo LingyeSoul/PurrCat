@@ -29,11 +29,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import com.galiais.agent.ui.ds.solLazyListEdgeFade
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -235,6 +235,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             val (codexLbl, codexCustom) = resolveRouteLabel(settings.codexProviderId, "OpenAI 官方")
             val (claudeLbl, claudeCustom) = resolveRouteLabel(settings.claudeProviderId, "Anthropic 官方")
             val (agyLbl, agyCustom) = resolveRouteLabel(settings.agentProviders["antigravity"], "Antigravity 官方")
+            val (piLbl, piCustom) = resolveRouteLabel(settings.agentProviders["pi"], "Pi 自带配置")
+            val (ocLbl, ocCustom) = resolveRouteLabel(settings.agentProviders["opencode2"], "OpenCode 自带")
+            val (ompLbl, ompCustom) = resolveRouteLabel(settings.agentProviders["omp"], "OMP 自带配置")
             ActiveProviderRoutingOverview(
                 codexLabel = codexLbl,
                 codexCustom = codexCustom,
@@ -242,6 +245,12 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 claudeCustom = claudeCustom,
                 agyLabel = agyLbl,
                 agyCustom = agyCustom,
+                piLabel = piLbl,
+                piCustom = piCustom,
+                openCodeLabel = ocLbl,
+                openCodeCustom = ocCustom,
+                ompLabel = ompLbl,
+                ompCustom = ompCustom,
             )
         }
 
@@ -284,6 +293,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     val isCodex = settings.codexProviderId == vid
                     val isClaude = settings.claudeProviderId == vid
                     val isAgy = settings.agentProviders["antigravity"] == vid
+                    val isPi = settings.agentProviders["pi"] == vid
+                    val isOc = settings.agentProviders["opencode2"] == vid
+                    val isOmp = settings.agentProviders["omp"] == vid
                     RoutingGroupListCard(
                         group = group,
                         resolveProvider = settings::provider,
@@ -291,11 +303,17 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         isCodex = isCodex,
                         isClaude = isClaude,
                         isAgy = isAgy,
+                        isPi = isPi,
+                        isOpenCode = isOc,
+                        isOmp = isOmp,
                         onEdit = { editingGroup = group },
                         onDelete = { deletingGroup = group },
                         onToggleCodex = { app.settings.setCodexProvider(if (isCodex) null else vid) },
                         onToggleClaude = { app.settings.setClaudeProvider(if (isClaude) null else vid) },
                         onToggleAgy = { app.settings.setAgentProvider("antigravity", if (isAgy) null else vid) },
+                        onTogglePi = { app.settings.setAgentProvider("pi", if (isPi) null else vid) },
+                        onToggleOpenCode = { app.settings.setAgentProvider("opencode2", if (isOc) null else vid) },
+                        onToggleOmp = { app.settings.setAgentProvider("omp", if (isOmp) null else vid) },
                     )
                 }
             }
@@ -323,6 +341,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     val isCodexDefault = settings.codexProviderId == provider.id
                     val isClaudeDefault = settings.claudeProviderId == provider.id
                     val isAgyDefault = settings.agentProviders["antigravity"] == provider.id
+                    val isPiDefault = settings.agentProviders["pi"] == provider.id
+                    val isOcDefault = settings.agentProviders["opencode2"] == provider.id
+                    val isOmpDefault = settings.agentProviders["omp"] == provider.id
                     val busyAction = busyActions[provider.id]
 
                     fun runFetchModels() {
@@ -436,6 +457,12 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         onToggleCodex = { app.settings.setCodexProvider(if (isCodexDefault) null else provider.id) },
                         onToggleClaude = { app.settings.setClaudeProvider(if (isClaudeDefault) null else provider.id) },
                         onToggleAgy = { app.settings.setAgentProvider("antigravity", if (isAgyDefault) null else provider.id) },
+                        isPi = isPiDefault,
+                        isOpenCode = isOcDefault,
+                        isOmp = isOmpDefault,
+                        onTogglePi = { app.settings.setAgentProvider("pi", if (isPiDefault) null else provider.id) },
+                        onToggleOpenCode = { app.settings.setAgentProvider("opencode2", if (isOcDefault) null else provider.id) },
+                        onToggleOmp = { app.settings.setAgentProvider("omp", if (isOmpDefault) null else provider.id) },
                     )
                 }
             }
@@ -1583,19 +1610,32 @@ fun CodexSettingsScreen(
 fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
     val settings by app.settings.state.collectAsState()
     val scope = rememberCoroutineScope()
-    var webSearchKey by remember { mutableStateOf("") }
+    var api by remember(settings.webSearchApi) { mutableStateOf(settings.webSearchApi) }
     var webSearchUrl by remember(settings.webSearchUrl) { mutableStateOf(settings.webSearchUrl) }
+    var webSearchKey by remember(api, webSearchUrl) { mutableStateOf("") }
+    val changed = api != settings.webSearchApi || webSearchUrl != settings.webSearchUrl
+    val savedKey = !changed && settings.hasWebSearchKey
 
-    fun save() = scope.launch {
+    var saving by remember { mutableStateOf(false) }
+    fun save(delete: Boolean = false) = scope.launch {
+        if (saving) return@launch
+        saving = true
+        val selected = api
+        val address = webSearchUrl
+        val key = webSearchKey
         try {
-            app.settings.setWebSearchUrl(webSearchUrl)
-            if (webSearchKey.isNotBlank()) app.settings.setWebSearchApiKey(webSearchKey)
-            webSearchKey = ""
-            app.conversations.notify("已保存，新会话生效")
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                if (delete) app.settings.deleteWebSearchKey(selected, address)
+                else app.settings.saveWebSearch(selected, address, key)
+            }
+            if (selected == api && address == webSearchUrl && key == webSearchKey) webSearchKey = ""
+            app.conversations.notify(if (delete) "已删除密钥" else "已保存，新会话生效")
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (e: Exception) {
             app.conversations.notify("保存失败：${e.message}")
+        } finally {
+            saving = false
         }
     }
 
@@ -1625,12 +1665,18 @@ fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
             AgentOptionChips(
                 "搜索 API",
                 listOf("none" to "关闭") + WEB_SEARCH_APIS,
-                settings.webSearchApi,
-            ) { app.settings.setWebSearchApi(it ?: "none") }
+                api,
+            ) {
+                val selected = it ?: "none"
+                if (selected != api) {
+                    api = selected
+                    webSearchUrl = if (api == settings.webSearchApi) settings.webSearchUrl else ""
+                }
+            }
             GaliaisTextField(
                 value = webSearchUrl,
                 onValueChange = { webSearchUrl = it.trim() },
-                label = { Text("完整 API 地址（自定义服务填写，官方留空）") },
+                label = { Text(if (api == "searxng") "SearXNG 搜索地址" else "自定义搜索地址，官方服务留空") },
                 singleLine = true,
                 shape = D.fieldShape,
                 colors = galiaisTextFieldColors(),
@@ -1638,9 +1684,9 @@ fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                if (settings.hasWebSearchKey) "已保存搜索 API Key" else "输入搜索 API Key（SearXNG 可留空）",
+                if (savedKey) "当前服务与地址已有密钥" else "密钥仅用于当前服务和地址。You.com、Context.dev 和 SearXNG 可留空",
                 style = SolTheme.typography.labelSmall,
-                color = if (settings.hasWebSearchKey) G.success else G.inkMuted,
+                color = if (savedKey) G.success else G.inkMuted,
             )
             GaliaisTextField(
                 value = webSearchKey,
@@ -1655,15 +1701,15 @@ fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PrimaryPillButton(
                     text = "保存代搜设置",
-                    enabled = webSearchKey.isNotBlank() || webSearchUrl != settings.webSearchUrl,
+                    enabled = !saving && (webSearchKey.isNotBlank() || changed),
                     onClick = { save() },
                 )
-                if (settings.hasWebSearchKey) {
-                    SecondaryPillButton("删除密钥", danger = true, onClick = { app.settings.setWebSearchApiKey(null) })
+                if (savedKey) {
+                    SecondaryPillButton("删除密钥", danger = true, enabled = !saving, onClick = { save(delete = true) })
                 }
             }
             Text(
-                "Tavily / Brave / Exa / Firecrawl / DeepSeek / 火山豆包等填写 Key；搜索记录不会进入对话上下文。",
+                "密钥在本机加密保存。旧版密钥未绑定服务和地址，请重新填写。",
                 style = SolTheme.typography.bodySmall,
                 color = G.inkSubtle,
             )

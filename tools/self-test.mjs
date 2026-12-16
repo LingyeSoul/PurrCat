@@ -56,7 +56,7 @@ import {createStreamIdleHeartbeat} from "../runtime/provider-connection.mjs";
 import {CliBridgeDriver} from "../runtime/cli-bridge-driver.mjs";
 import {createDevToolsHub} from "../runtime/dev-tools-hub.mjs";
 import {PluginKernel, validatePluginManifest, negotiateCapabilities, validateSduiTree, startPluginControlServer} from "../runtime/plugin-kernel.mjs";
-import {registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
+import {createMobileAutomation, registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
 import {reviewResourceBundle, computeBundleSha256} from "../runtime/ai-reviewer.mjs";
 import {createComputerUseHub, buildWolPacket, signPcRequest} from "../runtime/computer-use-hub.mjs";
 import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
@@ -72,6 +72,7 @@ import {testSuperAgentWorktrees} from "./test-super-agent-worktrees.mjs";
 import {testClaudeTurnLifecycle} from "./test-claude-turn-lifecycle.mjs";
 import {testToolDetails} from "./test-tool-details.mjs";
 import {testPlanProgress} from "./test-plan-progress.mjs";
+import {testPcUsbAutodetect} from "./test-pc-usb-autodetect.mjs";
 import {testDesktopParity} from "./test-desktop-parity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -940,9 +941,16 @@ async function testPluginKernel() {
   fs.writeFileSync(path.join(wsDir, "index.mjs"), "export const x = 1;\n", "utf8");
 
   const disposalOrder = [];
+  const mobileCalls = [];
+  let releaseMobile, consumer;
   try {
     const kernel = new PluginKernel({home: tmpHome});
     registerBuiltinHostPlugins(kernel, {
+      hostAutomation: createMobileAutomation(async (_, {params}) => {
+        mobileCalls.push(params.id);
+        if (params.id === "active") await new Promise(resolve => { releaseMobile = resolve; });
+        return {ok: true};
+      }),
       agentRuntime: {kind: "agentRuntime"},
       usageLedger: {kind: "usageLedger"},
       extSync: {kind: "extSync"},
@@ -959,7 +967,7 @@ async function testPluginKernel() {
         version: "1.0.0",
         kind: "builtin",
         capabilities: {
-          required: ["lifecycle", "commands", "settings.schema", "ui.panel", "storage.local"],
+          required: ["lifecycle", "commands", "settings.schema", "ui.panel", "storage.local", "services.consume"],
           optional: ["events.observe", "rpc"],
         },
         settingsSchema: {
@@ -970,6 +978,7 @@ async function testPluginKernel() {
         },
       },
       ctx => {
+        consumer = ctx;
         ctx.effect(() => disposalOrder.push("first"), "first");
         ctx.effect(() => disposalOrder.push("second"), "second");
         ctx.events?.observe("session.completed", async () => {
@@ -993,7 +1002,7 @@ async function testPluginKernel() {
     assert.equal(snap1.generationSeq, 1);
     assert.equal(snap1.safeMode, false);
     assert.equal(snap1.hasLastKnownGood, true);
-    assert.equal(snap1.plugins.filter(p => p.kind === "core" && p.status === "active").length, 7);
+    assert.equal(snap1.plugins.filter(p => p.kind === "core" && p.status === "active").length, 8);
     assert.equal(snap1.plugins.some(p => p.id === "galiais.core.self-evolution" && p.kind === "core" && p.status === "active"), true);
     assert.equal(snap1.plugins.some(p => p.id === "galiais.builtin.workspace-inspector"), false);
     assert.equal(snap1.drivers.length, 3);
@@ -1029,6 +1038,13 @@ async function testPluginKernel() {
     assert.equal(rpcRes.result.files, 2);
 
     // 4. 创建本地插件脚手架 + 热重载 + 命令执行 + 面板渲染
+    const previousConsumer = consumer;
+    const oldHost = consumer.services.get("hostAutomation");
+    const first = oldHost.mobileHost({id: "active"});
+    const queued = oldHost.mobileHost({id: "queued"}, {signal: new AbortController().signal});
+    const completed = Promise.allSettled([first, queued]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(mobileCalls, ["active"]);
     const snapLocal = await kernel.createLocalPlugin({
       id: "local.hello.kit",
       name: "本地打招呼工具",
@@ -1057,10 +1073,18 @@ async function testPluginKernel() {
     }), "utf8");
     fs.writeFileSync(path.join(brokenDir, "index.mjs"), `export function activate() { throw new Error("intentional-plugin-crash"); }\n`, "utf8");
 
+    await kernel.deactivate("test.lifo.effects");
+    assert.equal(previousConsumer.signal.aborted, true);
     const snapFault = await kernel.boot();
+    assert.notEqual(consumer, previousConsumer);
+    releaseMobile();
+    assert.deepEqual((await completed).map(r => r.status), ["rejected", "rejected"]);
+    await assert.rejects(previousConsumer.services.get("hostAutomation").mobileNotification({id: "stale"}), {name: "AbortError"});
+    await consumer.services.get("hostAutomation").mobileHost({id: "new"});
+    assert.deepEqual(mobileCalls, ["active", "new"]);
     assert.equal(snapFault.plugins.find(p => p.id === "broken.crasher")?.status, "failed");
     assert.ok(snapFault.plugins.find(p => p.id === "broken.crasher")?.error?.includes("intentional-plugin-crash"));
-    assert.equal(snapFault.plugins.filter(p => p.kind === "core" && p.status === "active").length, 7);
+    assert.equal(snapFault.plugins.filter(p => p.kind === "core" && p.status === "active").length, 8);
     assert.equal(snapFault.plugins.find(p => p.id === "test.lifo.effects")?.status, "active");
 
     // 6. 安全模式（Safe Mode）+ Last-Known-Good 回滚 + 导出/导入本地插件包 + 卸载
@@ -1070,7 +1094,7 @@ async function testPluginKernel() {
 
     const snapSafe = await kernel.setSafeMode(true);
     assert.equal(snapSafe.safeMode, true);
-    assert.equal(snapSafe.plugins.filter(p => p.kind === "core" && p.status === "active").length, 7);
+    assert.equal(snapSafe.plugins.filter(p => p.kind === "core" && p.status === "active").length, 8);
     assert.equal(snapSafe.plugins.find(p => p.id === "test.lifo.effects")?.status, "safe_mode_skipped");
 
     const snapRollback = await kernel.rollbackLastKnownGood();
@@ -1323,17 +1347,25 @@ async function testSelfEvolvingPluginPipeline() {
   };
 
   try {
-    // 1. MCP initialize & tools/list 必须完整暴露 50 个工具（15 插件运维 + 5 安全文件 + 14 Mobile-Use + 13 Computer-Use + 3 工具链/依赖/编译）
+    // 1. 核对完整工具清单，包含插件性能监控入口。
     const initResp = await rpc("initialize", {protocolVersion: "2025-06-18"});
     assert.equal(initResp.result.serverInfo.name, "galiais-plugin-ctl");
     const listTools = await rpc("tools/list");
-    assert.equal(listTools.result.tools.length, 52);
+    assert.equal(listTools.result.tools.length, 59);
+    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 59);
+    assert.deepEqual(listTools.result.tools.find(t => t.name === "galiais_plugin_metrics").inputSchema.required, ["pluginId"]);
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_host_health"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_ctl"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_self_build"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_file_edit"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_observe"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_batch"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_screenshot"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_device"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_sms"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_contacts"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_phone"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_data"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_host"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_hosts"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_screenshot"));
@@ -1374,6 +1406,12 @@ async function testSelfEvolvingPluginPipeline() {
     assert.equal(scaffolded.isError, false);
     assert.equal(scaffolded.data.plugin.status, "active");
     assert.equal(scaffolded.data.plugin.version, "0.1.0");
+    const initialMetrics = await callTool("galiais_plugin_metrics", {pluginId: "local.evolve.demo"});
+    assert.equal(initialMetrics.isError, false);
+    assert.equal(initialMetrics.data.status, "active");
+    assert.equal(initialMetrics.data.generationId, scaffolded.data.generationId);
+    assert.equal(initialMetrics.data.recent.at(-1).operation, "activate");
+    assert.equal(initialMetrics.data.recent.at(-1).ok, true);
 
     // 4. validate 门禁：拦截核心覆写（含自进化控制内核）、语法错误与恶意 child_process
     const vCore = await callTool("galiais_plugin_validate", {
@@ -3721,6 +3759,8 @@ async function testMobileUseAndDualModeParity() {
 
     const expectedMobileTools = [
       ["galiais_mobile_status", {}],
+      ["galiais_mobile_observe", {includeUiTree: true, diff: true}],
+      ["galiais_mobile_batch", {steps: [{action: "key", params: {key: "home"}}]}],
       ["galiais_mobile_screenshot", {maxWidth: 720, annotate: true}],
       ["galiais_mobile_ui_tree", {maxNodes: 80, allWindows: true}],
       ["galiais_mobile_tap", {nodeIndex: 0, doubleTap: true}],
@@ -3732,6 +3772,10 @@ async function testMobileUseAndDualModeParity() {
       ["galiais_mobile_device", {operation: "telemetry"}],
       ["galiais_mobile_intent", {operation: "open_settings", page: "wifi"}],
       ["galiais_mobile_notification", {operation: "otp"}],
+      ["galiais_mobile_sms", {operation: "list", limit: 10}],
+      ["galiais_mobile_contacts", {operation: "search", query: "test"}],
+      ["galiais_mobile_phone", {operation: "state"}],
+      ["galiais_mobile_data", {operation: "calendar_events"}],
       ["galiais_mobile_files", {operation: "list", hostPath: "/sdcard"}],
       ["galiais_mobile_host", {operation: "logcat", lines: 50}],
     ];
@@ -3752,7 +3796,7 @@ async function testMobileUseAndDualModeParity() {
         assert.equal(data.ok, true);
       }
     }
-    assert.equal(calls.length, 14);
+    assert.equal(calls.length, 20);
     child.stdin.end();
     await new Promise(r => child.once("exit", r));
   } finally {
@@ -5115,7 +5159,7 @@ await import("./test-hook-command.mjs");
 await testAcpDriver();
 await testAntigravityResilienceAndWatchdog();
 await testAntigravityCustomSettings();
-await testAgentConfig();
+await runRegisteredRegression("tools/test-agent-config.mjs", testAgentConfig);
 await testAgentModelOptions();
 await testStreamCompletion();
 await testConversationImages();
@@ -5511,7 +5555,8 @@ await testDownloadableAgentNpmUninstall();
 await testDualModeBackgroundAndSelfBuildHardening();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
-await testDesktopParity();
+await runRegisteredRegression("tools/test-desktop-parity.mjs", testDesktopParity);
+await runRegisteredRegression("tools/test-pc-usb-autodetect.mjs", testPcUsbAutodetect);
 await import("./test-pi-mcp-sync.mjs");
 await import("./test-resource-projection.mjs");
 await runRegisteredRegression("tools/test-agent-cloning-and-linux-envs.mjs", () => {

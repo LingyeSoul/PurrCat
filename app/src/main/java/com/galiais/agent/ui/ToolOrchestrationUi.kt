@@ -23,6 +23,7 @@ private val ORCHESTRATION_TOOL_NAMES = setOf(
     "eval",
     "execute",
     "orchestrate",
+    "python",
 )
 
 private val SCRIPT_KEYS = listOf("code", "script", "program", "source")
@@ -33,7 +34,7 @@ private fun normalizedLanguage(raw: String, toolName: String): String = when (ra
     "ts", "typescript" -> "typescript"
     "sh", "bash", "shell" -> "bash"
     "rb", "ruby" -> "ruby"
-    else -> if (toolName == "eval") "javascript" else "javascript"
+    else -> if (toolName == "python") "python" else "javascript"
 }
 
 /**
@@ -50,9 +51,10 @@ internal fun orchestrationScript(rawName: String, input: String, kindHint: Strin
     val kind = kindHint?.trim()?.lowercase().orEmpty()
     val trimmed = input.trim()
     val obj = runCatching { JSONObject(trimmed) }.getOrNull()
-    val cellObj = obj?.optJSONArray("cells")?.objects()?.firstOrNull { cell ->
+    val cellsList = obj?.optJSONArray("cells")?.objects()?.filter { cell ->
         SCRIPT_KEYS.any { key -> cell.optString(key).isNotBlank() }
-    }
+    }.orEmpty()
+    val cellObj = cellsList.firstOrNull()
     val scriptObj = cellObj ?: obj
     val hasScriptField = scriptObj != null && SCRIPT_KEYS.any { key -> scriptObj.optString(key).isNotBlank() }
     val isOrchestration = name in ORCHESTRATION_TOOL_NAMES ||
@@ -69,14 +71,24 @@ internal fun orchestrationScript(rawName: String, input: String, kindHint: Strin
     if (obj == null) {
         // Some ACP adapters pass the raw script as the tool input string.
         if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.isBlank()) return null
-        return OrchestrationScript("javascript", input)
+        return OrchestrationScript(if (name == "python") "python" else "javascript", input)
     }
     val source = scriptObj ?: return null
-    val code = SCRIPT_KEYS.firstNotNullOfOrNull { key ->
-        source.optString(key).takeIf { it.isNotBlank() }
-    } ?: return null
-    if (obj.has("command")) return null
     val language = normalizedLanguage(source.optString("language").ifBlank { source.optString("lang") }, name)
+    val code = if (cellsList.size > 1) {
+        val commentPrefix = if (language == "python" || language == "bash" || language == "ruby") "#" else "//"
+        cellsList.mapIndexedNotNull { idx, cell ->
+            val body = SCRIPT_KEYS.firstNotNullOfOrNull { key -> cell.optString(key).takeIf { it.isNotBlank() } }
+                ?: return@mapIndexedNotNull null
+            val title = cell.optString("title").ifBlank { cell.optString("name") }.ifBlank { "Cell ${idx + 1}" }
+            "$commentPrefix %% $title\n$body"
+        }.joinToString("\n\n").takeIf { it.isNotBlank() } ?: return null
+    } else {
+        SCRIPT_KEYS.firstNotNullOfOrNull { key ->
+            source.optString(key).takeIf { it.isNotBlank() }
+        } ?: return null
+    }
+    if (obj.has("command")) return null
     return OrchestrationScript(language, code)
 }
 

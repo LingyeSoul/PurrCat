@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import zlib from "node:zlib";
 import {webFetch, isPublicAddress, WEB_FETCH_TOOL_SPEC} from "../runtime/web-fetch-proxy.mjs";
 
 const publicLookup = async () => [{address: "93.184.216.34", family: 4}];
@@ -24,6 +26,7 @@ go1.27 download</pre><div hidden>secret</div><noscript>enable js</noscript></bod
   ["https://example.test/hostile", page("text/html", "<x \"".repeat(1000000))],
   ["https://fake.test/", page("text/plain", "fake ok")],
   ["https://mixed.test/", page("text/plain", "mixed ok")],
+  ["https://example.test/emoji", page("text/plain", "🐱🐶🦊🐻🐼")],
 ]);
 
 const requests = [];
@@ -91,7 +94,7 @@ try {
   }
 
   const fake = await webFetch("https://fake.test/", {maxChars: null, offset: null, lookupImpl: async () => [{address: "198.18.0.42", family: 4}], requestImpl: requestPage});
-  assert(fake.endsWith("fake ok"), "a TUN fake-IP answer is carried, as magpie's fetch does");
+  assert(fake.endsWith("fake ok"), "a TUN fake-IP answer is carried");
   const mixed = await webFetch("https://mixed.test/", {maxChars: null, offset: null, lookupImpl: async () => [{address: "198.19.62.61", family: 4}, {address: "93.184.216.34", family: 4}], requestImpl: requestPage});
   assert(mixed.endsWith("mixed ok"), "a fake-IP answer beside a public one is carried when the public one can be tried first");
   await assert.rejects(
@@ -99,6 +102,13 @@ try {
     error => error.message.includes("private address") && !error.message.includes("unexpected request"),
     "a fake-IP answer never excuses a real private answer beside it",
   );
+  for (const localUrl of ["http://localhost/", "http://app.localhost/", "http://printer.local/", "http://api.internal/", "http://router.home.arpa/"]) {
+    await assert.rejects(
+      webFetch(localUrl, {maxChars: null, offset: null, lookupImpl: async () => [{address: "198.18.0.99", family: 4}], requestImpl: neverRequest}),
+      error => error.message.includes("private address"),
+      `local-only hostname ${localUrl} is refused even under TUN fake-IP`,
+    );
+  }
 
   const redirectLookup = async host => [{address: host === "intranet.test" ? "10.1.2.3" : "93.184.216.34", family: 4}];
   requests.length = 0;
@@ -110,12 +120,14 @@ try {
   assert(requests.some(url => url.endsWith("/to-private")), "the public hop is requested before the redirect is judged");
   assert(!requests.some(url => url.includes("intranet.test")), "the private redirect target is never requested");
 
-  for (const address of ["127.0.0.1", "127.9.9.9", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "100.100.100.100", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "::", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:100.64.0.1", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "64:ff9b::7f00:1", "2002:7f00:1::", "::7f00:1"]) {
+  for (const address of ["127.0.0.1", "127.9.9.9", "10.1.2.3", "172.16.0.1", "192.168.1.1", "192.88.99.1", "169.254.169.254", "100.64.0.1", "100.100.100.100", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "::", "::ffff:127.0.0.1", "::ffff:0:127.0.0.1", "::ffff:0:10.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:100.64.0.1", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "3fff::1", "2001:10::1", "2001:20::1", "64:ff9b::7f00:1", "2002:7f00:1::", "::7f00:1"]) {
     assert.equal(isPublicAddress(address), false, `${address} is private`);
   }
-  for (const address of ["8.8.8.8", "93.184.216.34", "::ffff:8.8.8.8", "2606:4700::1111", "64:ff9b::808:808"]) {
+  for (const address of ["8.8.8.8", "93.184.216.34", "::ffff:8.8.8.8", "::ffff:0:8.8.8.8", "2606:4700::1111", "64:ff9b::808:808"]) {
     assert.equal(isPublicAddress(address), true, `${address} is public`);
   }
+  const emojiPart = await webFetch("https://example.test/emoji", {maxChars: 2, offset: 1, lookupImpl: publicLookup, requestImpl: requestPage});
+  assert(emojiPart.includes("\n\n🐶🦊\n\n[2 more characters: call web_fetch with offset=3 to read on]"), "surrogate pairs are paginated by code point");
 
   assert.equal(WEB_FETCH_TOOL_SPEC.name, "web_fetch");
   assert.equal(WEB_FETCH_TOOL_SPEC.inputSchema.required[0], "url");
@@ -127,6 +139,30 @@ try {
     webFetch("https://example.test/page", {maxChars: null, offset: -1, lookupImpl: publicLookup, requestImpl: requestPage}),
     error => error.message.includes("negative"),
   );
+
+  // Real HTTP proxy + gzip decompression path (with public address pinning).
+  const proxyRequests = [];
+  const mockProxy = http.createServer((req, res) => {
+    proxyRequests.push({url: req.url, host: req.headers.host, acceptEncoding: req.headers["accept-encoding"]});
+    res.writeHead(200, {"content-type": "text/html; charset=utf-8", "content-encoding": "gzip"});
+    res.end(zlib.gzipSync("<html><head><title>Proxied</title></head><body><h1>Hello Gzip</h1></body></html>"));
+  });
+  await new Promise(resolve => mockProxy.listen(0, "127.0.0.1", resolve));
+  try {
+    const proxyUrl = `http://127.0.0.1:${mockProxy.address().port}`;
+    const fetchedViaProxy = await webFetch("http://example.test/gzip", {
+      maxChars: null,
+      offset: null,
+      lookupImpl: publicLookup,
+      proxyUrl,
+    });
+    assert(fetchedViaProxy.includes("Title: Proxied") && fetchedViaProxy.includes("# Hello Gzip"), "web_fetch uses configured HTTP proxy and decodes gzip");
+    assert.equal(proxyRequests.length, 1);
+    assert(proxyRequests[0].url.includes("93.184.216.34"), "proxied fetch pins resolved public IP");
+    assert.equal(proxyRequests[0].host, "example.test");
+  } finally {
+    mockProxy.close();
+  }
 
   console.log("web-fetch-proxy: ok");
 } finally {

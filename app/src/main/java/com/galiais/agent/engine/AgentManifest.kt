@@ -524,7 +524,7 @@ object BuiltInAgents {
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
-            mcp = true, skills = false, delegation = true, customProvider = true,
+            mcp = true, skills = true, delegation = true, customProvider = true,
         ),
     )
 
@@ -555,7 +555,7 @@ object BuiltInAgents {
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
-            mcp = true, skills = false, delegation = true, customProvider = true,
+            mcp = true, skills = true, delegation = true, customProvider = true,
         ),
     )
 
@@ -662,14 +662,16 @@ object AgentCatalog {
     fun profileOf(id: String): AgentProfile? = clonedProfiles.firstOrNull { it.id == id }
 
     fun isClonedProfile(id: String): Boolean =
-        id !in setOf("codex", "claude", "antigravity", "pi") &&
-            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("cl_") || id.startsWith("ag_") || id.startsWith("pi_"))
+        id !in setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp") &&
+            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("cl_") || id.startsWith("ag_") || id.startsWith("pi_") || id.startsWith("oc_") || id.startsWith("omp_"))
 
     fun baseEngineOf(id: String): String = profileOf(id)?.baseEngineId ?: when {
         id.startsWith("cx_") -> "codex"
         id.startsWith("cc_") || id.startsWith("cl_") -> "claude"
         id.startsWith("ag_") -> "antigravity"
         id.startsWith("pi_") -> "pi"
+        id.startsWith("oc_") -> "opencode2"
+        id.startsWith("omp_") -> "omp"
         else -> id
     }
 

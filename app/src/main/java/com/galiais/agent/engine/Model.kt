@@ -42,8 +42,14 @@ data class ConversationKey(val engine: EngineKind, val id: String) {
 
     companion object {
         private val UUID_RE = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-        private val ENGINE_TO_SHORT = mapOf("antigravity" to "agy", "claude" to "cc", "codex" to "cx", "pi" to "pi")
-        private val SHORT_TO_ENGINE = mapOf("agy" to "antigravity", "cc" to "claude", "cx" to "codex", "pi" to "pi")
+        private val ENGINE_TO_SHORT = mapOf(
+            "antigravity" to "agy", "claude" to "cc", "codex" to "cx",
+            "pi" to "pi", "opencode2" to "oc", "omp" to "omp",
+        )
+        private val SHORT_TO_ENGINE = mapOf(
+            "agy" to "antigravity", "cc" to "claude", "cx" to "codex",
+            "pi" to "pi", "oc" to "opencode2", "opencode" to "opencode2", "omp" to "omp",
+        )
 
         val SESSION_LINK_RE = Regex(
             """(?:galiais://session|$PREVIOUS_NAMESPACE://session|sb://s)/([a-zA-Z0-9_-]{1,48})/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)""",
@@ -465,13 +471,26 @@ data class EngineDiagnosticsReport(
     val rawOutput: String = "",
 )
 
-/** Codex 原生线程消息队列项（thread/queue）。 */
+/** 通用消息队列项（Codex 原生 thread/queue 与非 Codex 本地队列共用，支持文字、图片与文档附件）。 */
 @androidx.compose.runtime.Immutable
 data class QueuedSubmission(
     val id: String,
     val text: String,
     val editable: Boolean,
-)
+    val attachments: List<ImageAttachment> = emptyList(),
+    val imageCount: Int = attachments.size,
+    val document: PendingClaudeDocument? = null,
+) {
+    val canSteerNow: Boolean
+        get() = document == null && (imageCount == 0 || attachments.isNotEmpty())
+
+    val displayPreview: String
+        get() = buildList {
+            if (imageCount > 0) add("[${imageCount}张图片]")
+            document?.let { add("[文档: ${it.name}]") }
+            text.replace('\n', ' ').trim().takeIf { it.isNotEmpty() }?.let(::add)
+        }.joinToString(" ").ifBlank { "(空消息)" }
+}
 
 /** Codex 后台终端 / Claude 后台任务统一模型。 */
 @Immutable
@@ -1055,6 +1074,15 @@ sealed interface PendingRequest {
     val requestId: Any
     val conversation: ConversationKey?
     val title: String
+    /** Local lifetime only. Engine request IDs can be reused after reconnecting. */
+    val surfaceId: String
+    val allowOnceOnSurface: Boolean
+        get() = when (this) {
+            is UserInput, is Elicitation -> false
+            is ToolApproval -> engine.isCodexFamily || engine.isClaudeFamily ||
+                permissionOptions.any { it.kind == "allow_once" }
+            else -> true
+        }
 
     @Immutable
     data class CommandApproval(
@@ -1073,6 +1101,7 @@ sealed interface PendingRequest {
         val approvalKind: String? = null,
         val networkDenyHost: String? = null,
     ) : PendingRequest {
+        override val surfaceId: String = java.util.UUID.randomUUID().toString()
         override val title: String get() = actionSummary?.takeIf { it.isNotBlank() } ?: "执行命令"
     }
 
@@ -1085,6 +1114,7 @@ sealed interface PendingRequest {
         val changes: List<FileDiff>,
         val grantRoot: String? = null,
     ) : PendingRequest {
+        override val surfaceId: String = java.util.UUID.randomUUID().toString()
         override val title: String get() = if (changes.size > 1) "修改 ${changes.size} 个文件" else "修改文件"
     }
 
@@ -1113,6 +1143,7 @@ sealed interface PendingRequest {
         val mcpServerSource: String? = null,
         val matchedAskRule: String? = null,
     ) : PendingRequest {
+        override val surfaceId: String = java.util.UUID.randomUUID().toString()
         override val title: String
             get() = when {
                 isExitPlanMode -> "方案已就绪，确认退出计划模式"
@@ -1130,7 +1161,10 @@ sealed interface PendingRequest {
         val reason: String?,
         val permissions: JSONObject,
         val supportsStrictAutoReview: Boolean = false,
-    ) : PendingRequest { override val title = "授予额外权限" }
+    ) : PendingRequest {
+        override val surfaceId: String = java.util.UUID.randomUUID().toString()
+        override val title = "授予额外权限"
+    }
 
     @Immutable
     data class UserInput(
@@ -1142,7 +1176,10 @@ sealed interface PendingRequest {
         val rawClaudeInput: JSONObject? = null,
         val protocol: String = "",
         val allowPartialSkip: Boolean = false,
-    ) : PendingRequest { override val title = "需要你的选择" }
+    ) : PendingRequest {
+        override val surfaceId: String = java.util.UUID.randomUUID().toString()
+        override val title = "需要你的选择"
+    }
 
     @Immutable
     data class Elicitation(
@@ -1156,6 +1193,7 @@ sealed interface PendingRequest {
         val serverName: String? = null,
         val mode: String = "form",
     ) : PendingRequest {
+        override val surfaceId: String = java.util.UUID.randomUUID().toString()
         override val title: String get() = serverName?.takeIf { it.isNotBlank() }?.let { "$it 请求输入" } ?: "需要补充信息"
     }
 
@@ -1175,6 +1213,7 @@ sealed interface PendingRequest {
         val resumeSessionId: String? = null,
         val inheritsParent: Boolean = false,
     ) : PendingRequest {
+        override val surfaceId: String = java.util.UUID.randomUUID().toString()
         override val title: String
             get() = description?.takeIf { it.isNotBlank() }?.let { "委派给 ${target.label} · $it" }
                 ?: if (resumeSessionId != null) "续跑 ${target.label} 子代理" else "委派给 ${target.label}"
@@ -1300,6 +1339,7 @@ data class ConversationState(
     /** 用户主动点击「暂停」后进入可续跑状态（全 Agent 通用）。 */
     val paused: Boolean = false,
     val pausedAtMs: Long? = null,
+    val codexSandboxMode: String? = null,
 )
 
 internal fun ConversationState.mergeHistoryItems(before: ConversationState?, page: List<TimelineItem>): List<TimelineItem> {
@@ -1420,6 +1460,8 @@ fun ModelOption.reasoningEfforts(): List<String> = efforts.filterNot {
     }
 }
 
+internal val CODEX_SANDBOX_MODES = setOf("read-only", "workspace-write", "danger-full-access")
+
 @Immutable
 internal data class ConversationOptions(
     val model: String?, val effort: String?, val approvalPolicy: String?, val approvalsReviewer: String?,
@@ -1427,6 +1469,7 @@ internal data class ConversationOptions(
     val collaborationMode: String?, val fastMode: Boolean?, val webSearch: String?,
     val parent: ConversationKey? = null,
     val parentKind: ConversationParentKind? = null,
+    val codexSandboxMode: String? = null,
 ) {
     fun applyTo(state: ConversationState): ConversationState {
         // 旧版本未保存父子关系，不能因此抹掉引擎返回的原生关系；也不恢复自引用。
@@ -1438,6 +1481,7 @@ internal data class ConversationOptions(
             else -> parentKind ?: state.summary.parentKind
         }
         return state.copy(model = model, effort = effort, approvalPolicy = approvalPolicy,
+            codexSandboxMode = codexSandboxMode ?: state.codexSandboxMode,
             approvalsReviewer = approvalsReviewer, reasoningSummary = reasoningSummary, permissionMode = permissionMode,
             bypassPermissions = bypassPermissions,
             serviceTier = serviceTier, collaborationMode = collaborationMode, fastMode = fastMode, webSearch = webSearch,
@@ -1449,13 +1493,13 @@ internal data class ConversationOptions(
         "bypassPermissions" to bypassPermissions,
         "serviceTier" to serviceTier, "collaborationMode" to collaborationMode, "fastMode" to fastMode,
         "webSearch" to webSearch, "parent" to parent?.let { jsonOf("engine" to it.engine.id, "id" to it.id) },
-        "parentKind" to parentKind?.wire)
+        "parentKind" to parentKind?.wire, "codexSandboxMode" to codexSandboxMode)
 
     companion object {
         fun from(state: ConversationState) = ConversationOptions(state.model, state.effort, state.approvalPolicy,
             state.approvalsReviewer, state.reasoningSummary, state.permissionMode, state.bypassPermissions, state.serviceTier,
             state.collaborationMode, state.fastMode, state.webSearch, state.summary.parent,
-            state.summary.parent?.let { state.summary.parentKind })
+            state.summary.parent?.let { state.summary.parentKind }, state.codexSandboxMode)
 
         fun fromJson(data: JSONObject, engine: EngineKind? = null): ConversationOptions {
             require(data.optInt("version") in 1..3) { "会话设置版本不受支持" }
@@ -1465,6 +1509,7 @@ internal data class ConversationOptions(
                 require(value is String && value.length <= limit) { "会话设置格式无效：$name" }
                 return value
             }
+            val sandbox = text("codexSandboxMode")?.also { require(it in CODEX_SANDBOX_MODES) }
             val policy = text("approvalPolicy")?.also { require(it in CODEX_APPROVAL_POLICIES) }
             val reviewer = text("approvalsReviewer")?.also { require(it in CODEX_APPROVAL_REVIEWERS) }
             val summary = text("reasoningSummary")?.also {
@@ -1493,7 +1538,7 @@ internal data class ConversationOptions(
             }
             return ConversationOptions(text("model"), text("effort", 40), policy, reviewer, summary,
                 permission, bypass, text("serviceTier"), mode, fast,
-                search, parent, parentKind)
+                search, parent, parentKind, sandbox)
         }
     }
 }

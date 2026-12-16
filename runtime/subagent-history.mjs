@@ -4,6 +4,10 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import zlib from "node:zlib";
+import {promisify} from "node:util";
+
+const gunzipAsync = promisify(zlib.gunzip);
 
 const MAX_TRANSCRIPT_ENTRIES = 240;
 const MAX_TRANSCRIPT_BODY = 6000;
@@ -137,7 +141,8 @@ function formatToolBody(input, output) {
   return sections.join("\n\n");
 }
 
-export async function readOpenCodeSubagentTranscript({databaseFile, sessionId, limit = 240}) {
+export async function readOpenCodeSubagentTranscript({databaseFile, parentSessionId, sessionId, limit = 240}) {
+  const parent = requireSafeId(parentSessionId, "OpenCode 父会话标识");
   const targetId = requireSafeId(sessionId, "OpenCode 子代理标识");
   const stat = await fsp.stat(databaseFile).catch(error => {
     if (error.code === "ENOENT") return null;
@@ -146,13 +151,16 @@ export async function readOpenCodeSubagentTranscript({databaseFile, sessionId, l
   if (!stat?.isFile()) return {sessionId: targetId, title: null, messages: []};
   const db = await openReadOnlyDatabase(databaseFile);
   try {
-    const session = db.prepare("SELECT id, title, agent FROM session_v2 WHERE id = ?").get(targetId);
+    // Keep the relationship check and the transcript in the same read snapshot.
+    db.exec("BEGIN");
+    const session = db.prepare("SELECT id, title, agent FROM session_v2 WHERE id = ? AND parent_id = ?").get(targetId, parent);
+    if (!session) return {sessionId: targetId, title: null, messages: []};
     const messages = db.prepare(
       "SELECT id, type, seq, data FROM session_message WHERE session_id = ? ORDER BY seq ASC",
     ).all(targetId);
     const parts = db.prepare(
       "SELECT p.message_id, p.ordinal, p.type, p.call_id, p.data, m.seq " +
-      "FROM session_part p JOIN session_message m ON m.id = p.message_id " +
+      "FROM session_part p JOIN session_message m ON m.id = p.message_id AND m.session_id = p.session_id " +
       "WHERE p.session_id = ? ORDER BY m.seq ASC, p.ordinal ASC",
     ).all(targetId);
 
@@ -213,10 +221,20 @@ async function readJsonLines(filePath, {maxBytes, maxLines}) {
     handle = await fsp.open(filePath, flags);
     const stat = await handle.stat();
     if (!stat.isFile()) return {lines: [], mtimeMs: 0, size: 0};
-    const toRead = Math.min(stat.size, maxBytes);
-    const buffer = Buffer.allocUnsafe(toRead);
-    const {bytesRead} = toRead > 0 ? await handle.read(buffer, 0, toRead, 0) : {bytesRead: 0};
-    const text = buffer.subarray(0, bytesRead).toString("utf8");
+    let text;
+    if (filePath.endsWith(".jsonl.gz")) {
+      const rawCap = Math.min(stat.size, maxBytes);
+      const buffer = Buffer.allocUnsafe(rawCap);
+      const {bytesRead} = rawCap > 0 ? await handle.read(buffer, 0, rawCap, 0) : {bytesRead: 0};
+      const unzipped = await gunzipAsync(buffer.subarray(0, bytesRead), {maxOutputLength: maxBytes}).catch(() => null);
+      if (!unzipped) return {lines: [], mtimeMs: stat.mtimeMs, size: stat.size};
+      text = unzipped.toString("utf8");
+    } else {
+      const toRead = Math.min(stat.size, maxBytes);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const {bytesRead} = toRead > 0 ? await handle.read(buffer, 0, toRead, 0) : {bytesRead: 0};
+      text = buffer.subarray(0, bytesRead).toString("utf8");
+    }
     const lines = [];
     for (const raw of text.split(/\r?\n/)) {
       if (lines.length >= maxLines) break;
@@ -265,7 +283,7 @@ async function findOmpParentSession(agentDir, parentSessionId) {
 }
 
 function readOmpSessionMeta(lines) {
-  const meta = {sessionId: null, title: null, cwd: null, agent: null, task: null, parentToolCallId: null, timestamp: null};
+  const meta = {sessionId: null, title: null, cwd: null, agent: null, task: null, parentToolCallId: null, timestamp: null, status: null};
   for (const row of lines) {
     if (!row || typeof row !== "object") continue;
     if (row.type === "session") {
@@ -279,9 +297,37 @@ function readOmpSessionMeta(lines) {
       meta.task = String(row.task || "").trim() || null;
       meta.parentToolCallId = String(row.parentToolCallId || "").trim() || null;
       if (!meta.timestamp) meta.timestamp = String(row.timestamp || "").trim() || null;
+    } else if (row.type === "aborted" || row.aborted === true || row.status === "aborted") {
+      meta.status = "aborted";
     }
   }
   return meta;
+}
+
+async function collectOmpChildFiles(rootDir, maxDepth = 3) {
+  const found = [];
+  async function walk(dir, depth) {
+    if (depth > maxDepth) return;
+    const entries = await fsp.readdir(dir, {withFileTypes: true}).catch(error => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith(".")) continue;
+        await walk(full, depth + 1);
+      } else if (entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.gz"))) {
+        if (entry.name.startsWith("__advisor")) continue;
+        const jobId = entry.name.endsWith(".jsonl.gz")
+          ? entry.name.slice(0, -".jsonl.gz".length)
+          : entry.name.slice(0, -".jsonl".length);
+        found.push({name: entry.name, jobId, file: full});
+      }
+    }
+  }
+  await walk(rootDir, 0);
+  return found;
 }
 
 function readOmpUserText(lines) {
@@ -299,18 +345,15 @@ export async function listOmpSubagents({agentDir, parentSessionId, limit = 60}) 
   if (matches.length === 0) return [];
   const max = normalizeLimit(limit, 60);
   const descriptors = [];
+  const seen = new Set();
   for (const match of matches) {
-    const children = await fsp.readdir(match.childDir, {withFileTypes: true}).catch(error => {
-      if (error.code === "ENOENT") return [];
-      throw error;
-    });
+    const children = await collectOmpChildFiles(match.childDir);
     for (const child of children) {
-      if (!child.isFile() || !child.name.endsWith(".jsonl")) continue;
-      const jobId = child.name.slice(0, -".jsonl".length);
+      const jobId = child.jobId;
       if (jobId === match.sessionBase || jobId === "changes") continue;
-      if (!SAFE_SESSION_ID_RE.test(jobId) || jobId === "." || jobId === "..") continue;
-      const childFile = path.join(match.childDir, child.name);
-      const read = await readJsonLines(childFile, {maxBytes: MAX_METADATA_BYTES, maxLines: 80});
+      if (!SAFE_SESSION_ID_RE.test(jobId) || jobId === "." || jobId === ".." || seen.has(jobId)) continue;
+      seen.add(jobId);
+      const read = await readJsonLines(child.file, {maxBytes: MAX_METADATA_BYTES, maxLines: 80});
       if (!read) continue;
       const meta = readOmpSessionMeta(read.lines);
       const preview = readOmpUserText(read.lines);
@@ -319,7 +362,7 @@ export async function listOmpSubagents({agentDir, parentSessionId, limit = 60}) 
         title: meta.title || jobId,
         role: meta.agent,
         agentType: meta.agent,
-        status: null,
+        status: meta.status,
         preview: preview || meta.task?.slice(0, 220) || null,
         promptPreview: meta.task || preview || null,
         toolCallId: meta.parentToolCallId,
@@ -345,8 +388,19 @@ export async function readOmpSubagentTranscript({agentDir, parentSessionId, suba
   const jobId = requireSafeId(subagentId, "OMP 子代理标识");
   const matches = await findOmpParentSession(agentDir, parentId);
   for (const match of matches) {
-    const childFile = path.join(match.childDir, `${jobId}.jsonl`);
-    const read = await readJsonLines(childFile, {maxBytes: MAX_TRANSCRIPT_BYTES, maxLines: 4000});
+    const directCandidates = [
+      path.join(match.childDir, `${jobId}.jsonl`),
+      path.join(match.childDir, `${jobId}.jsonl.gz`),
+    ];
+    let read = null;
+    for (const candidate of directCandidates) {
+      read = await readJsonLines(candidate, {maxBytes: MAX_TRANSCRIPT_BYTES, maxLines: 4000});
+      if (read) break;
+    }
+    if (!read) {
+      const nested = (await collectOmpChildFiles(match.childDir)).find(item => item.jobId === jobId);
+      if (nested) read = await readJsonLines(nested.file, {maxBytes: MAX_TRANSCRIPT_BYTES, maxLines: 4000});
+    }
     if (!read) continue;
     const entries = [];
     let prompted = false;
@@ -414,27 +468,26 @@ export function resolveNativeSubagentDescriptor(descriptors, {subagentId = "", r
   const promptText = normalizeMatchText(prompt);
   const titleText = normalizeMatchText(title);
   const roleText = normalizeMatchText(role);
+  let candidates = descriptors;
   if (titleText) {
-    const hit = descriptors.find(item => normalizeMatchText(item.title) === titleText);
-    if (hit) return hit;
-  }
-  if (roleText) {
-    const hit = descriptors.find(item => normalizeMatchText(item.role) === roleText);
-    if (hit) return hit;
+    const matches = candidates.filter(item => normalizeMatchText(item.title) === titleText);
+    if (matches.length === 1) return matches[0];
+    if (matches.length) candidates = matches;
   }
   if (promptText.length >= 12) {
-    const probe = promptText.slice(0, 96);
-    const hit = descriptors.find(item => {
+    const matches = candidates.filter(item => {
       const candidate = normalizeMatchText(item.promptPreview || item.preview);
-      if (!candidate) return false;
-      const head = candidate.slice(0, 96);
-      return candidate.startsWith(probe) || promptText.startsWith(head);
+      return candidate.length >= 12 && (candidate.startsWith(promptText) || promptText.startsWith(candidate));
     });
-    if (hit) return hit;
+    if (matches.length === 1) return matches[0];
+    if (matches.length) candidates = matches;
+  }
+  if (roleText) {
+    const matches = candidates.filter(item => normalizeMatchText(item.role) === roleText);
+    if (matches.length === 1) return matches[0];
   }
   if (descriptors.length === 1 && !id && promptText.length < 12 && !titleText && !roleText) {
     return descriptors[0];
   }
   return null;
 }
-

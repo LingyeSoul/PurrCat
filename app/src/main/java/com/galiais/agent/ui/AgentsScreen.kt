@@ -142,7 +142,7 @@ fun AgentsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("连接电脑桌面端", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                             if (activeCnt > 0) {
-                                TagPill("已连 $activeCnt 台", fg = G.success, bg = G.successTint)
+                                TagPill("已选 $activeCnt 项", fg = G.success, bg = G.successTint)
                             }
                         }
                         Text("扫码或同账号直连电脑版 Codex / Claude / Antigravity", style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -176,13 +176,15 @@ fun AgentsScreen(
                     versionFallback = cliVer,
                     runtimeReady = runtime.ready,
                     providerSummary = buildString {
-                        append(provName ?: when (agent.id) {
+                        append(provName ?: when (AgentCatalog.baseEngineOf(agent.id)) {
                             "codex" -> "OpenAI 官方"
                             "claude" -> "Anthropic 官方"
                             "antigravity" -> "Google 官方"
-                            "pi" -> "Pi / 多服务商"
+                            "pi" -> "Pi 官方 / 多服务商"
                             "kimi" -> "Kimi 官方"
                             "minimax" -> "MiniMax 官方"
+                            "opencode2" -> "OpenCode 官方 / 多服务商"
+                            "omp" -> "OMP 官方 / 多服务商"
                             else -> "Agent 自带配置"
                         })
                         if (!modelName.isNullOrBlank()) append(" · $modelName")
@@ -255,7 +257,7 @@ private fun InstalledAgentRow(
         status?.installing == true -> "安装中"
         status?.error != null -> "启动失败"
         !isReady -> "未安装"
-        manifest.protocol.isNative || manifest.id == "antigravity" -> if (status?.running == true) "运行中" else "已连接"
+        manifest.protocol.isNative || manifest.engineKind.isAntigravityFamily -> if (status?.running == true) "运行中" else "已连接"
         status?.running == true -> "运行中"
         else -> "就绪"
     }
@@ -312,30 +314,34 @@ private fun InstalledAgentRow(
         }
         if (manifest.managedCli && !AgentCatalog.isClonedProfile(manifest.id)) {
             CliUpdateControls(app, manifest.id, showCheck = false, showVersionLine = false, onlyWhenActionable = true)
-        } else if (manifest.id == "pi") {
+        } else if (manifest.id in setOf("pi", "opencode2", "omp")) {
             if (status?.installing == true) {
                 if (status.installation?.phase != com.galiais.agent.engine.AgentInstallPhase.CANCELLING) {
                     CompactActionButton("取消", danger = true, enabled = runtimeReady, onClick = {
                         app.conversations.launchOperation("取消安装失败") { app.conversations.hub.cancelInstall(manifest.id) }
                     })
                 }
-            } else if (!isReady) InstallPiButton(app, manifest, runtimeReady)
+            } else if (!isReady) InstallManagedExternalAgentButton(app, manifest, runtimeReady)
         }
     }
 }
 
 
 @Composable
-internal fun InstallPiButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) {
+internal fun InstallPiButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) =
+    InstallManagedExternalAgentButton(app, manifest, ready)
+
+@Composable
+internal fun InstallManagedExternalAgentButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) {
     var confirm by remember { mutableStateOf(false) }
-    CompactActionButton("安装 Pi", primary = true, enabled = ready, onClick = { confirm = true })
+    CompactActionButton("安装 ${manifest.name}", primary = true, enabled = ready, onClick = { confirm = true })
     if (confirm) GaliaisConfirmDialog(
-        title = "安装 Pi？",
-        message = "从 npm 下载 Pi 和运行依赖，安装到当前环境。",
+        title = "安装 ${manifest.name}？",
+        message = "将从上游安装 ${manifest.name} CLI 与运行依赖到当前环境。",
         confirmText = "安装",
         onConfirm = {
             confirm = false
-            app.conversations.launchOperation("安装 Pi 失败") { app.conversations.hub.install(manifest) }
+            app.conversations.launchOperation("安装 ${manifest.name} 失败") { app.conversations.hub.install(manifest) }
         },
         onDismiss = { confirm = false },
     )

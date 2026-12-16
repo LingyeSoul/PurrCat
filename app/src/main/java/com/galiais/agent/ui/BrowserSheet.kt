@@ -90,6 +90,7 @@ fun BrowserSheet(
         }
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -98,6 +99,7 @@ fun BrowserSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow()
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -352,6 +354,7 @@ fun BrowserSheet(
                     }
                 }
             }
+        }
         }
     }
 }

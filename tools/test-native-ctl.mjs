@@ -319,7 +319,10 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
     assert.equal(failed.status, "failed");
     assert.equal(failed.ok, false);
     assert.equal(failed.data.exitCode, 1);
-    assert.ok((await runCli(["actions"])).actions.includes("mobileHost"));
+    const actionsList = (await runCli(["actions"])).actions;
+    for (const expectedAction of ["mobileHost", "mobileObserve", "mobileBatch", "mobileSms", "mobileContacts", "mobilePhone", "mobileData"]) {
+      assert.ok(actionsList.includes(expectedAction), `galiais actions must include ${expectedAction}`);
+    }
     await assert.rejects(runCli(["mobile", "shell"]), e => /galiais mobile host/.test(e.stdout));
     await assert.rejects(runCli(["call", "mobileStatu"]), e => /mobileStatus/.test(e.stdout));
     const ctlCall = await compactHandler({
@@ -784,6 +787,9 @@ async function testFullAuditP0Regressions() {
       const sbCall = seenCalls.at(-1);
       assert.equal(sbCall.action, "selfBuild");
       assert.equal(sbCall.params.skipTests, true, "--skip-tests must map to params.skipTests=true");
+
+      await runCliWithInput(["self-build", "build", "--target", "panel"]);
+      assert.equal(seenCalls.at(-1).params.target, "panel");
 
       await runCliWithInput(["job", "start", "--json", "{\"action\":\"delegateRun\",\"task\":\"via-job\"}"], null, {
         GALIAIS_DELEGATE_TOKEN: "dtok-2",

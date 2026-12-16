@@ -80,11 +80,17 @@ rl.on("line", line => {
   } else if (message.method === "session/new") {
     send({jsonrpc: "2.0", id: message.id, result: {
       sessionId,
-      modes: {availableModes: [], currentModeId: null},
+      ...(kind === "omp" ? {modes: {availableModes: [{id:"default"}, {id:"plan"}], currentModeId:"default"}} : {}),
       models: {availableModels: [], currentModelId: null},
-      configOptions: [],
+      configOptions: kind === "omp" ? [] : [{id:"mode", type:"select", currentValue:"build", options:[{value:"build"},{value:"plan"}]}],
     }});
+  } else if (message.method === "session/set_mode") {
+    send({jsonrpc:"2.0", id:message.id, error:{code:-32602, message:"mode refused"}});
+  } else if (message.method === "session/set_config_option") {
+    const changed = require("node:fs").existsSync(process.env.HOME + "/mode-changed");
+    send({jsonrpc:"2.0", id:message.id, result:{configOptions:[{id:"mode", currentValue:changed ? "build" : message.params.value}]}});
   } else if (message.method === "session/prompt") {
+    require("node:fs").appendFileSync(process.env.HOME + "/dispatches", kind + "\n");
     update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "live-" + kind}});
     setTimeout(() => {
       const usage = kind === "omp"
@@ -106,7 +112,7 @@ function liveUsageEvent(frames, agentId, sessionId) {
 }
 
 function startHub(home) {
-  const env = {...process.env, HOME: home, USERPROFILE: home, SOLBRAID_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock")};
+  const env = {...process.env, HOME: home, USERPROFILE: home, SOLBRAID_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock"), GALIAIS_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock")};
   for (const key of ["PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DB"]) delete env[key];
   const child = spawn(process.execPath, [HUB], {env, stdio: ["pipe", "pipe", "pipe"]});
   const frames = [];
@@ -272,6 +278,31 @@ async function testHubLiveUsage() {
     assert.equal(openCodeResult.usage.outputTokens, 10);
     assert.equal(openCodeResult.usage.thoughtTokens, 4);
     assert.equal(openCodeResult.contextUsage.used, 1214);
+    const bot = {cwd, botSession: true, mode: "plan"};
+    const planned = (await hub.rpc("sessions/create", {...bot, agentId:"opencode2"})).session;
+    assert.equal(planned.mode, "plan");
+    assert.equal(planned.configOptions.find(o => o.id === "mode").currentValue, "plan");
+    await assert.rejects(hub.rpc("sessions/create", {...bot, agentId:"omp"}), /mode refused/);
+    await assert.rejects(hub.rpc("sessions/create", {...bot, agentId:"omp", mode:"auto"}), /模式/);
+    await assert.rejects(hub.rpc("sessions/create", {...bot, agentId:"opencode2", bypassPermissions:true}), /只读/);
+    const owner = {agentId: "opencode2", sessionId: planned.id};
+    const prompt = {...owner, text: "read only", expectedBotPermissions: {mode: "plan", bypassPermissions: false}};
+    const sent = () => fs.readFile(path.join(home, "dispatches"), "utf8");
+    const before = await sent();
+    const changed = await hub.rpc("sessions/setConfigOption", {...owner, configId: "mode", value: "build"});
+    assert.equal(changed.configOptions.find(o => o.id === "mode").currentValue, "build");
+    await assert.rejects(hub.rpc("sessions/prompt", prompt), /权限/);
+    await hub.rpc("sessions/setMode", {...owner, mode: "plan"});
+    await hub.rpc("sessions/setBypass", {...owner, enabled: true});
+    await assert.rejects(hub.rpc("sessions/prompt", prompt), /权限/);
+    await hub.rpc("sessions/setBypass", {...owner, enabled: false});
+    await fs.writeFile(path.join(home, "mode-changed"), "1");
+    const refused = await hub.rpc("sessions/prompt", prompt).catch(error => ({error: error.message}));
+    assert.match(String(refused.error), /未确认会话模式/);
+    assert.equal(await sent(), before, "changed permissions or rejected mode must not reach session/prompt");
+    await fs.unlink(path.join(home, "mode-changed"));
+    assert.equal((await hub.rpc("sessions/prompt", prompt)).text, "live-opencode2");
+    assert.equal(await sent(), before + "opencode2\n");
   } finally {
     await closeHub(hub);
     await fs.rm(home, {recursive: true, force: true}).catch(() => {});

@@ -28,6 +28,7 @@ async function withHub(home, run, extraEnv = {}) {
       ...process.env,
       HOME: home,
       SOLBRAID_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock"),
+      GALIAIS_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock"),
       ...extraEnv,
     },
     stdio: ["pipe", "pipe", "pipe"],

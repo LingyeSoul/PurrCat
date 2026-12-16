@@ -1031,6 +1031,169 @@ export async function readOpenCodeSessionContextUsage(opts) {
   }
 }
 
+/** Full-session telemetry from Pi or OMP JSONL transcript (`type: "message"`, `role: "assistant"`). */
+async function readPiOrOmpJsonlTelemetry({agentId, filePath, fallbackModel = "", fallbackContextWindow = 0}) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const raw = await fsp.readFile(filePath, "utf8").catch(() => "");
+  if (!raw.trim()) return null;
+  const steps = [];
+  let model = fallbackModel;
+  let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheWrite = 0, totalReasoning = 0;
+  let lastUsed = 0;
+  let stepIdx = 0;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let entry;
+    try { entry = JSON.parse(trimmed); } catch { continue; }
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    if (entry.message.stopReason === "aborted" || entry.message.stopReason === "error") continue;
+    const usage = ompUsageBreakdown(entry.message.usage);
+    if (!usage) continue;
+    const stepModel = String(entry.message.model || entry.model || model || agentId);
+    if (stepModel) model = stepModel;
+    const ts = Number(entry.message.timestamp || entry.timestamp || Date.now()) || Date.now();
+    const inTok = usage.inputTokens || 0;
+    const outTok = usage.outputTokens || 0;
+    const cacheRead = usage.cachedInputTokens || 0;
+    const cacheWrite = usage.cacheWriteTokens || 0;
+    const reasoning = usage.reasoningTokens || 0;
+    totalInput += inTok;
+    totalOutput += outTok;
+    totalCacheRead += cacheRead;
+    totalCacheWrite += cacheWrite;
+    totalReasoning += reasoning;
+    lastUsed = usage.used;
+    const ctxWin = fallbackContextWindow || inferContextWindowForModel(stepModel, agentId);
+    steps.push({
+      t: ts,
+      dedupeKey: `${agentId}:jsonl:${path.basename(filePath)}:step:${stepIdx++}`,
+      model: stepModel,
+      in: inTok,
+      out: outTok,
+      cacheRead,
+      cacheWrite,
+      reasoning,
+      contextUsed: usage.used,
+      contextWindow: ctxWin,
+    });
+  }
+  if (!steps.length) return null;
+  const contextWindow = fallbackContextWindow || inferContextWindowForModel(model, agentId);
+  return {
+    agentId,
+    model,
+    contextUsed: lastUsed,
+    contextWindow,
+    totalInputTokens: totalInput,
+    totalOutputTokens: totalOutput,
+    cachedInputTokens: totalCacheRead,
+    cacheWriteTokens: totalCacheWrite,
+    reasoningTokens: totalReasoning,
+    totalTokens: totalInput + totalOutput,
+    stepCount: steps.length,
+    steps,
+  };
+}
+
+export async function readPiSessionTelemetry({home = process.env.HOME || os.homedir(), sessionId = "", remoteSessionId = "", localRecord = null} = {}) {
+  const candidates = [];
+  if (typeof remoteSessionId === "string" && remoteSessionId.endsWith(".jsonl") && fs.existsSync(remoteSessionId)) {
+    candidates.push(remoteSessionId);
+  }
+  if (!candidates.length && sessionId) {
+    const found = await findFileContainingName(path.join(home, ".galiais", "agent-sessions", "pi", ".pi-sessions"), sessionId, 2);
+    if (found) candidates.push(found);
+  }
+  if (!candidates.length) return null;
+  return await readPiOrOmpJsonlTelemetry({
+    agentId: "pi",
+    filePath: candidates[0],
+    fallbackModel: localRecord?.model || "pi",
+    fallbackContextWindow: Number(localRecord?.lastContextWindow || 0),
+  });
+}
+
+export async function readOmpSessionTelemetry({home = process.env.HOME || os.homedir(), remoteSessionId = "", localRecord = null} = {}) {
+  const sessionsDir = path.join(home, ".omp", "agent", "sessions");
+  const sid = String(remoteSessionId || "").trim();
+  if (!sid || !/^[a-zA-Z0-9._-]{4,128}$/.test(sid)) return null;
+  const filePath = await resolveOmpTranscriptPath(sessionsDir, sid);
+  if (!filePath) return null;
+  return await readPiOrOmpJsonlTelemetry({
+    agentId: "omp",
+    filePath,
+    fallbackModel: localRecord?.model || "omp",
+    fallbackContextWindow: Number(localRecord?.lastContextWindow || 0),
+  });
+}
+
+export async function readOpenCodeSessionTelemetry({home = process.env.HOME || os.homedir(), remoteSessionId = "", localRecord = null} = {}) {
+  const sid = String(remoteSessionId || "").trim();
+  if (!sid) return null;
+  const databaseFile = path.join(home, ".local", "share", "opencode", "opencode.db");
+  if (!fs.existsSync(databaseFile)) return null;
+  const DatabaseSync = await getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  const db = new DatabaseSync(databaseFile, {readOnly: true});
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;");
+    const rows = db.prepare("SELECT id, seq, data FROM session_message WHERE session_id = ? AND type = 'assistant' AND data LIKE '%\"tokens\"%' ORDER BY seq ASC").all(sid);
+    const steps = [];
+    let model = localRecord?.model || "opencode2";
+    let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheWrite = 0, totalReasoning = 0;
+    let lastUsed = 0;
+    for (const row of rows) {
+      let msg;
+      try { msg = JSON.parse(String(row.data)); } catch { continue; }
+      const usage = openCodeUsageBreakdown(msg.tokens);
+      if (!usage) continue;
+      const stepModel = String(msg.modelID || msg.model || model || "opencode2");
+      if (stepModel) model = stepModel;
+      const ts = Number(msg.time?.completed || msg.time?.created || Date.now()) || Date.now();
+      totalInput += usage.inputTokens;
+      totalOutput += usage.outputTokens;
+      totalCacheRead += usage.cachedInputTokens;
+      totalCacheWrite += usage.cacheWriteTokens;
+      totalReasoning += usage.reasoningTokens;
+      lastUsed = usage.used;
+      const ctxWin = Number(localRecord?.lastContextWindow || 0) || inferContextWindowForModel(stepModel, "opencode2");
+      steps.push({
+        t: ts,
+        dedupeKey: `opencode2:db:${sid}:msg:${row.id || row.seq}`,
+        model: stepModel,
+        in: usage.inputTokens,
+        out: usage.outputTokens,
+        cacheRead: usage.cachedInputTokens,
+        cacheWrite: usage.cacheWriteTokens,
+        reasoning: usage.reasoningTokens,
+        contextUsed: usage.used,
+        contextWindow: ctxWin,
+      });
+    }
+    if (!steps.length) return null;
+    const contextWindow = Number(localRecord?.lastContextWindow || 0) || inferContextWindowForModel(model, "opencode2");
+    return {
+      agentId: "opencode2",
+      model,
+      contextUsed: lastUsed,
+      contextWindow,
+      totalInputTokens: totalInput,
+      totalOutputTokens: totalOutput,
+      cachedInputTokens: totalCacheRead,
+      cacheWriteTokens: totalCacheWrite,
+      reasoningTokens: totalReasoning,
+      totalTokens: totalInput + totalOutput,
+      stepCount: steps.length,
+      steps,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
 export async function reconcileSessionTelemetryToLedger({
   home = process.env.HOME || os.homedir(),
   agent = "",
@@ -1043,23 +1206,44 @@ export async function reconcileSessionTelemetryToLedger({
   recordUsageEvent = null,
 } = {}) {
   const cleanAgent = String(agentId || agent || "").trim().toLowerCase();
+  const baseAgent = cleanAgent.startsWith("ag_") ? "antigravity"
+    : cleanAgent.startsWith("cx_") ? "codex"
+      : (cleanAgent.startsWith("cc_") || cleanAgent.startsWith("cl_")) ? "claude"
+        : cleanAgent.startsWith("pi_") ? "pi"
+          : cleanAgent.startsWith("oc_") ? "opencode2"
+            : cleanAgent.startsWith("omp_") ? "omp"
+              : cleanAgent;
   let telemetry = null;
-  if (cleanAgent === "antigravity") {
+  if (baseAgent === "antigravity") {
     telemetry = await readAntigravitySessionTelemetry({home, remoteSessionId: remoteSessionId || sessionId, localRecord});
-  } else if (cleanAgent === "codex") {
+  } else if (baseAgent === "codex") {
     telemetry = await readCodexSessionTelemetry({home, threadId: remoteSessionId || sessionId, fallbackModel: localRecord?.model || "codex"});
-  } else if (cleanAgent === "claude") {
+  } else if (baseAgent === "claude") {
     telemetry = await readClaudeSessionTelemetry({home, sessionId: remoteSessionId || sessionId, fallbackModel: localRecord?.model || "claude"});
+  } else if (baseAgent === "pi") {
+    telemetry = await readPiSessionTelemetry({home, sessionId, remoteSessionId: remoteSessionId || sessionId, localRecord});
+  } else if (baseAgent === "omp") {
+    telemetry = await readOmpSessionTelemetry({home, remoteSessionId: remoteSessionId || sessionId, localRecord});
+  } else if (baseAgent === "opencode2") {
+    telemetry = await readOpenCodeSessionTelemetry({home, remoteSessionId: remoteSessionId || sessionId, localRecord});
   }
   if (!telemetry) return null;
 
   let newlyRecorded = 0;
   if (typeof recordUsageEvent === "function" && Array.isArray(telemetry.steps) && telemetry.steps.length > 0 && !localRecord?.providerId) {
-    const providerName = cleanAgent === "antigravity"
+    const providerName = baseAgent === "antigravity"
       ? "Google 官方"
-      : cleanAgent === "codex"
+      : baseAgent === "codex"
         ? "OpenAI 官方"
-        : "Anthropic 官方";
+        : baseAgent === "claude"
+          ? "Anthropic 官方"
+          : baseAgent === "pi"
+            ? "Pi 官方"
+            : baseAgent === "opencode2"
+              ? "OpenCode 官方"
+              : baseAgent === "omp"
+                ? "OMP 官方"
+                : `${baseAgent} 官方`;
     let pendingReplacePrefix = replacesPrefix ? String(replacesPrefix) : "";
     for (const st of telemetry.steps) {
       if ((st.in || 0) <= 0 && (st.out || 0) <= 0) continue;

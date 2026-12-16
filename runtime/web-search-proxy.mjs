@@ -1,7 +1,6 @@
 /**
  * Server-side web tools for models reached through a custom provider whose
- * backend can't search or fetch by itself (magpie's old "web_search 代搜",
- * #419).
+ * backend can't search or fetch by itself.
  *
  * The Claude CLI is given plain `web_search` and `web_fetch` function tools
  * instead of Anthropic's server tools (`web_search_20250305`,
@@ -19,6 +18,11 @@
  */
 
 import {webFetch, WEB_FETCH_TOOL_NAME, WEB_FETCH_TOOL_SPEC} from "./web-fetch-proxy.mjs";
+import {readDownloadNetwork} from "./download-network.mjs";
+import {resolveEffectiveProxyUrl, proxiedFetch} from "./provider-gateway.mjs";
+
+const YOU_FREE_SEARCH_URL = "https://api.you.com/v1/agents/search";
+const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
 /** How many pages a search is asked for when the tool names no count. */
 export const DEFAULT_SEARCH_COUNT = 6;
@@ -33,6 +37,8 @@ const REFUSAL_STATUSES = new Set([401, 402, 403, 429, 432, 433]);
 const QUERY_MAX_CHARS = {deepseek: 128, volcengine: 100, contextdev: 500};
 /** How long one search API may take; the MCP tool's own timeout is longer. */
 const SEARCH_TIMEOUT_MS = 20_000;
+/** Upper bound on a search API response body to guard mobile memory against misbehaving endpoints. */
+export const MAX_SEARCH_RESPONSE_BYTES = 2 << 20;
 /** How many same-host redirects one search request may follow. */
 const MAX_SEARCH_REDIRECTS = 3;
 /** The statuses a search API's redirect may carry. */
@@ -73,8 +79,9 @@ export function webSearchConfigured(config) {
   return KEYLESS_APIS.has(config.api) || Boolean(config.key);
 }
 
-// playwright-free local SearXNG is the one channel that needs no key.
-const KEYLESS_APIS = new Set(["searxng"]);
+// Channels that also work without an API key (aligned with Magpie SearchVendors):
+// SearXNG (self-hosted), You.com (free endpoint), and Context.dev (keyless rate-limited tier).
+const KEYLESS_APIS = new Set(["searxng", "you", "contextdev"]);
 
 /**
  * One page a search found. `age` is how old the search said it is, "" when
@@ -84,8 +91,26 @@ function foundPage(title, url, text, age) {
   return {title, url, text, age};
 }
 
+const HTML_ENTITIES = {amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " "};
+
+function decodeHtmlEntities(value) {
+  return String(value ?? "").replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, code) => {
+    const lower = code.toLowerCase();
+    if (lower in HTML_ENTITIES) return HTML_ENTITIES[lower];
+    if (lower.startsWith("#x")) {
+      const cp = parseInt(lower.slice(2), 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (lower.startsWith("#")) {
+      const cp = parseInt(lower.slice(1), 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    return match;
+  });
+}
+
 function cleanText(value) {
-  return String(value ?? "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+  return decodeHtmlEntities(String(value ?? "").replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
 }
 
 function clipText(text, max) {
@@ -118,6 +143,70 @@ function pagesText(pages) {
   return clipText(said, RESULTS_TEXT_CHARS);
 }
 
+function normalizeDomainFilter(list, label) {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw new Error(`${label} 必须为域名数组`);
+  const out = [];
+  for (const raw of list) {
+    const cleaned = String(raw ?? "").trim().toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .replace(/\/.*$/, "")
+      .replace(/:\d+$/, "")
+      .replace(/^\*\./, "");
+    if (!cleaned || !DOMAIN_RE.test(cleaned)) throw new Error(`${label} 包含无效域名`);
+    if (!out.includes(cleaned)) out.push(cleaned);
+    if (out.length > 10) throw new Error(`${label} 最多支持 10 个域名`);
+  }
+  return out;
+}
+
+function applyDomainFilters(query, allowedDomains, blockedDomains) {
+  const parts = [query];
+  if (allowedDomains.length === 1) {
+    parts.push(`site:${allowedDomains[0]}`);
+  } else if (allowedDomains.length > 1) {
+    parts.push(`(${allowedDomains.map(d => `site:${d}`).join(" OR ")})`);
+  }
+  for (const d of blockedDomains) parts.push(`-site:${d}`);
+  return parts.join(" ");
+}
+
+function wsaCntFor(n) {
+  return Math.min(Math.max(Math.ceil(n / 10) * 10, 10), 50);
+}
+
+/** An error Tencent Cloud Yuanbao Search (wsa) reports inside a 200 reply. */
+function readWsaSearchError(body) {
+  const error = body?.Response?.Error;
+  if (!error || !error.Code) return null;
+  const rawCode = String(error.Code).trim();
+  const message = `${rawCode} ${String(error.Message ?? "").trim()}`.trim();
+  const prefix = rawCode.split(".")[0];
+  if (["AuthFailure", "UnauthorizedOperation", "ResourceNotFound"].includes(prefix)) return [403, message];
+  if (["ResourceUnavailable", "LimitExceeded", "ResourceInsufficient"].includes(prefix)) return [402, message];
+  if (prefix === "RequestLimitExceeded") return [429, message];
+  return [502, message];
+}
+
+function readWsaPages(body) {
+  const rawPages = body?.Response?.Pages;
+  if (!Array.isArray(rawPages)) return [];
+  const out = [];
+  for (const item of rawPages) {
+    let h = item;
+    if (typeof item === "string") {
+      try { h = JSON.parse(item); } catch { continue; }
+    }
+    if (!h || typeof h !== "object" || !h.url) continue;
+    let text = String(h.passage ?? "");
+    if (!cleanText(text) || cleanText(text) === cleanText(h.title)) {
+      if (cleanText(h.content)) text = String(h.content);
+    }
+    out.push(foundPage(h.title, h.url, text, h.date ?? ""));
+  }
+  return out;
+}
+
 /** The most n pages a request may name, held to 1..MAX_SEARCH_COUNT. */
 function searchCount(n) {
   if (n === undefined || n === null) return DEFAULT_SEARCH_COUNT;
@@ -144,12 +233,12 @@ const BASE_VENDORS = {
     read: b => {
       const data = b.data ?? {};
       const list = Array.isArray(data) ? data : (data.web || []);
-      return list.map(r => foundPage(r.title, r.url, r.markdown ?? r.description ?? r.content, ""));
+      return list.map(r => foundPage(r.title, r.url, r.markdown || r.description || r.content, ""));
     },
   },
   deepseek: {
     request: (query, n) => ({method: "POST", path: "/v1/tools/search", body: {query: firstChars(query, QUERY_MAX_CHARS.deepseek), count: n}}),
-    read: b => (b.results || []).map(r => foundPage(r.title, r.url, r.summary ?? r.content ?? r.snippet, r.date ?? "")),
+    read: b => (b.results || []).map(r => foundPage(r.title, r.url, r.summary || r.content || r.snippet, r.date ?? "")),
   },
   ollama: {
     request: (query, n) => ({method: "POST", path: "/api/web_search", body: {query, max_results: Math.min(n, 10)}}),
@@ -165,15 +254,25 @@ const BASE_VENDORS = {
     read: b => (((b.Result || {}).WebResults) || []).map(r => foundPage(r.Title, r.Url, r.Summary || r.Snippet, edgeAge(r.PublishTime))),
     error: readVolcSearchError,
   },
+  wsa: {
+    request: (query, n) => ({
+      method: "POST",
+      path: "/SearchPro",
+      body: {Query: query, Cnt: wsaCntFor(n)},
+    }),
+    read: readWsaPages,
+    error: readWsaSearchError,
+  },
   tinyfish: {
     request: (query, n) => ({method: "GET", path: "/", query: {query}}),
-    read: b => (b.results || []).map(r => foundPage(r.title, r.url, r.snippet ?? r.text ?? r.content, r.date ?? "")),
+    read: b => (b.results || []).map(r => foundPage(r.title, r.url, r.snippet || r.text || r.content, r.date ?? "")),
+    keyHeader: "x-api-key",
   },
   jina: {
     request: (query, n) => ({method: "POST", path: "/", body: {q: query, num: n}, headers: {"X-Respond-With": "no-content"}}),
     read: b => {
       const list = Array.isArray(b.data) ? b.data : (Array.isArray(b.results) ? b.results : []);
-      return list.map(r => foundPage(r.title, r.url, r.content ?? r.description, edgeAge(r.date || r.publishedTime)));
+      return list.map(r => foundPage(r.title, r.url, r.content || r.description, edgeAge(r.date || r.publishedTime)));
     },
   },
   contextdev: {
@@ -185,11 +284,16 @@ const BASE_VENDORS = {
     read: b => (b.results || []).slice(0, MAX_SEARCH_COUNT).map(r => foundPage(r.title, r.url, r.content, r.publishedDate ?? "")),
   },
   you: {
-    request: (query, n) => ({method: "POST", path: "/v1/search", body: {query, count: n}}),
+    request: (query, n, apiConfig) => {
+      if (apiConfig?.key) return {method: "POST", path: "/v1/search", body: {query, count: n}};
+      if (apiConfig?.url) return {method: "GET", path: "/v1/agents/search", query: {query, count: String(n)}};
+      return {method: "GET", absoluteUrl: YOU_FREE_SEARCH_URL, query: {query, count: String(n)}};
+    },
     read: b => {
       const r = b.results || {};
       return [...(r.web || []), ...(r.news || [])].map(h => foundPage(h.title, h.url, (h.snippets || []).join(" ") || h.description, h.page_age ?? ""));
     },
+    keyHeader: "x-api-key",
   },
 };
 
@@ -224,6 +328,43 @@ function authHeader(api, key) {
   return {[name]: value};
 }
 
+function maskKey(text, key) {
+  const s = String(text ?? "");
+  if (!key) return s;
+  const replacement = key.length <= 8 ? "***" : `${key.slice(0, 3)}…${key.slice(-3)}`;
+  return s.split(key).join(replacement);
+}
+
+/** Reads at most maxBytes of a fetch Response body as UTF-8 text. */
+async function readLimitedText(response, maxBytes = MAX_SEARCH_RESPONSE_BYTES) {
+  if (!response?.body || typeof response.body.getReader !== "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`搜索响应体超过 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限`);
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      total += buf.length;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new Error(`搜索响应体超过 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限`);
+      }
+      chunks.push(buf);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 /** Reads an API's error body for a sentence to show; a key echoed back is masked. */
 function apiErrorText(api, status, bodyText, key) {
   let message = String(bodyText ?? "").trim().slice(0, 600);
@@ -231,19 +372,39 @@ function apiErrorText(api, status, bodyText, key) {
     const parsed = JSON.parse(bodyText);
     const candidate = parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? parsed?.error_description;
     if (typeof candidate === "string" && candidate.trim()) message = candidate.trim();
-    if (api === "jina" && typeof parsed?.readableMessage === "string" && parsed.readableMessage.trim()) message = parsed.readableMessage.trim();
+    if (api === "jina" && typeof parsed?.readableMessage === "string" && parsed.readableMessage.trim()
+      && (!parsed?.message || String(parsed.message) === String(parsed.status))) {
+      message = parsed.readableMessage.trim();
+    }
+    if (api === "contextdev") {
+      if (typeof parsed?.message === "string" && parsed.message.trim()) {
+        if (key && status === 401 && parsed.error_code === "NOT_FOUND") {
+          message = `API Key 无效或已移除（${parsed.message.trim()}）`;
+        } else if (key && status === 401 && parsed.error_code === "DISABLED") {
+          message = `API Key 已停用（${parsed.message.trim()}）`;
+        } else {
+          message = parsed.message.trim();
+        }
+      } else if (Array.isArray(parsed?.message)) {
+        const issues = parsed.message.map(item => {
+          const p = Array.isArray(item?.path) && item.path.length ? `${item.path.join(".")}: ` : "";
+          return item?.message ? `${p}${item.message}` : "";
+        }).filter(Boolean);
+        if (issues.length) message = issues.join("; ");
+      }
+    }
   } catch {
     // The body isn't JSON; the raw text stays the message.
   }
-  if (key) message = message.split(key).join(`${key.slice(0, 3)}…${key.slice(-3)}`);
+  message = maskKey(message, key);
   return `HTTP ${status}：${message || "无响应正文"}`;
 }
 
 /**
  * Sends one search request and follows same-host redirects by hand. Fetch
  * would drop the Authorization header when it follows a redirect, and the key
- * must never reach a host the user didn't name: cross-host redirects and
- * HTTPS-to-HTTP downgrades are refused, while the configured host's own
+ * must never reach a host/port the user didn't name: cross-host/port redirects
+ * and HTTPS-to-HTTP downgrades are refused, while the configured host's own
  * canonical redirects (for example `/` to `/search`) keep the request and key.
  */
 async function sendSearchRequest(apiConfig, requestUrl, init, fetchImpl) {
@@ -253,23 +414,28 @@ async function sendSearchRequest(apiConfig, requestUrl, init, fetchImpl) {
     try {
       response = await fetchImpl(target.toString(), init);
     } catch (error) {
-      const why = error?.name === "TimeoutError" ? `超过 ${SEARCH_TIMEOUT_MS / 1000} 秒未响应` : (error?.message || error);
+      const why = error?.name === "TimeoutError" ? `超过 ${SEARCH_TIMEOUT_MS / 1000} 秒未响应` : maskKey(error?.message || error, apiConfig.key);
       throw new Error(`${apiConfig.api} 搜索请求失败（${init.method} ${target.origin}${target.pathname}）：${why}`);
     }
     if (!REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get("location");
     if (!location) return response;
-    // Drain the redirect's body so its connection can be reused.
-    await response.text();
+    // Cancel/drain the redirect body without buffering unbounded bytes.
+    try { await response.body?.cancel?.(); } catch {}
     if (hop >= MAX_SEARCH_REDIRECTS) {
       throw new Error(`${apiConfig.api} 连续重定向超过 ${MAX_SEARCH_REDIRECTS} 次，停在 ${target.origin}${target.pathname}；请把“API 地址”改为最终地址`);
     }
-    const next = new URL(location, target);
+    let next;
+    try {
+      next = new URL(location, target);
+    } catch {
+      throw new Error(`${apiConfig.api} 返回了无效的重定向地址（HTTP ${response.status}）；请把“API 地址”改为最终地址`);
+    }
     if (!["http:", "https:"].includes(next.protocol)) {
       throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）到非 HTTP 地址；请把“API 地址”改为最终地址`);
     }
-    if (next.hostname !== requestUrl.hostname) {
-      throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）到 ${next.origin}；为避免把 API Key 发往填写地址以外的主机，拒绝跨主机跳转，请把“API 地址”改为最终地址`);
+    if (next.host !== requestUrl.host) {
+      throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）到 ${next.origin}；为避免把 API Key 发往填写地址以外的主机或端口，拒绝跨主机/端口跳转，请把“API 地址”改为最终地址`);
     }
     if (requestUrl.protocol === "https:" && next.protocol === "http:") {
       throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）从 HTTPS 降级到 ${next.origin}；请把“API 地址”改为最终地址`);
@@ -281,6 +447,15 @@ async function sendSearchRequest(apiConfig, requestUrl, init, fetchImpl) {
   }
 }
 
+async function defaultSearchFetch(urlStr, init) {
+  const netCfg = await readDownloadNetwork().catch(() => ({}));
+  const proxyRaw = resolveEffectiveProxyUrl(new URL(urlStr), netCfg);
+  if (proxyRaw) {
+    return await proxiedFetch(urlStr, init, proxyRaw);
+  }
+  return await globalThis.fetch(urlStr, init);
+}
+
 /**
  * Asks one search API. Returns its pages (possibly none) or throws an error
  * naming the API, the query parameters that were sent and the status —
@@ -289,14 +464,14 @@ async function sendSearchRequest(apiConfig, requestUrl, init, fetchImpl) {
 async function askSearchApi(apiConfig, query, n, fetchImpl) {
   const vendor = searchRequest(apiConfig.api);
   // A custom address is the complete endpoint; the official base gets the vendor's path.
-  const req = vendor.request(query, n);
-  const url = new URL(apiConfig.url || defaultBase(apiConfig.api) + req.path);
+  const req = vendor.request(query, n, apiConfig);
+  const url = new URL(req.absoluteUrl || (apiConfig.url ? (apiConfig.api === "you" && !apiConfig.key && !apiConfig.url.endsWith("/v1/agents/search") ? `${apiConfig.url}${req.path}` : apiConfig.url) : defaultBase(apiConfig.api) + req.path));
   for (const [k, v] of Object.entries(req.query || {})) url.searchParams.set(k, v);
   const init = {
     method: req.method,
     headers: {Accept: "application/json", "User-Agent": "Solbraid-WebSearch/1.0", ...(req.headers || {}), ...authHeader(apiConfig.api, apiConfig.key)},
     // Redirects are followed by hand in sendSearchRequest: fetch drops the
-    // Authorization header, and only the configured host may receive the key.
+    // Authorization header, and only the configured host/port may receive the key.
     redirect: "manual",
     signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
   };
@@ -307,21 +482,25 @@ async function askSearchApi(apiConfig, query, n, fetchImpl) {
   const response = await sendSearchRequest(apiConfig, url, init, fetchImpl);
   if (response.status >= 300 && response.status < 400) {
     const location = response.headers.get("location");
-    throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）${location ? `到 ${new URL(location, url).origin}` : ""}；请把“API 地址”改为最终地址`);
+    let targetLabel = "";
+    if (location) {
+      try { targetLabel = `到 ${new URL(location, url).origin}`; } catch { targetLabel = "到无效地址"; }
+    }
+    throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）${targetLabel}；请把“API 地址”改为最终地址`);
   }
-  const bodyText = await response.text();
+  const bodyText = await readLimitedText(response, MAX_SEARCH_RESPONSE_BYTES);
   let body;
   try { body = bodyText ? JSON.parse(bodyText) : {}; }
-  catch { throw new Error(`${apiConfig.api} 返回了非 JSON 响应（HTTP ${response.status}）：${bodyText.slice(0, 300)}`); }
+  catch { throw new Error(`${apiConfig.api} 返回了非 JSON 响应（HTTP ${response.status}）：${maskKey(bodyText.slice(0, 300), apiConfig.key)}`); }
   let status = response.status;
   let message = "";
   const embedded = vendor.error ? vendor.error(body) : null;
   if (embedded) [status, message] = embedded;
   if (status >= 300) {
-    throw new SearchRefusedError(status, `${apiConfig.api} 拒绝搜索：${message || apiErrorText(apiConfig.api, status, bodyText, apiConfig.key)}`);
+    const detail = message ? maskKey(message, apiConfig.key) : apiErrorText(apiConfig.api, status, bodyText, apiConfig.key);
+    throw new SearchRefusedError(status, `${apiConfig.api} 拒绝搜索：${detail}`);
   }
-  const pages = toPages(vendor.read(body)).slice(0, n);
-  return pages;
+  return toPages(vendor.read(body));
 }
 
 function defaultBase(api) {
@@ -333,6 +512,7 @@ function defaultBase(api) {
     case "deepseek": return "https://api.deepseek.com";
     case "ollama": return "https://ollama.com";
     case "volcengine": return "https://open.feedcoopapi.com";
+    case "wsa": return "https://api.wsa.cloud.tencent.com";
     case "tinyfish": return "https://api.search.tinyfish.ai";
     case "jina": return "https://s.jina.ai";
     case "contextdev": return "https://api.context.dev";
@@ -355,15 +535,27 @@ class SearchRefusedError extends Error {
  * for the model, or throws an actionable error. The implementation is
  * injected so a test can answer without a network.
  */
-export async function webSearch(query, {n, config, fetchImpl}) {
-  const text = String(query ?? "").trim();
-  if (!text) throw new Error("网页搜索的 query 不能为空");
+export async function webSearch(query, {n, config, fetchImpl, allowedDomains, blockedDomains} = {}) {
+  const rawQuery = String(query ?? "").trim();
+  if (!rawQuery) throw new Error("网页搜索的 query 不能为空");
   if (!webSearchConfigured(config)) {
-    throw new Error("尚未配置网页搜索：在 设置 › 模型 › 网页搜索 中填写搜索 API（Tavily / Brave / Exa / Firecrawl / DeepSeek / 火山豆包 等）");
+    throw new Error("尚未配置网页搜索：在 设置 › 模型 › 网页搜索 中填写搜索 API（Tavily / Brave / Exa / Firecrawl / DeepSeek / 火山豆包 / 腾讯云元宝 / You.com / Context.dev 等）");
   }
+  const allowed = normalizeDomainFilter(allowedDomains, "allowed_domains");
+  const blocked = normalizeDomainFilter(blockedDomains, "blocked_domains");
+  const text = applyDomainFilters(rawQuery, allowed, blocked);
   const count = searchCount(n);
   try {
-    const pages = await askSearchApi(config, text, count, fetchImpl ?? globalThis.fetch);
+    const candidates = await askSearchApi(config, text, count, fetchImpl ?? defaultSearchFetch);
+    const pages = candidates.filter(page => {
+      if (!allowed.length && !blocked.length) return true;
+      let url;
+      try { url = new URL(page.url); } catch { return false; }
+      if (!["http:", "https:"].includes(url.protocol)) return false;
+      const host = url.hostname.replace(/\.$/, "");
+      const matches = domain => host === domain || host.endsWith("." + domain);
+      return (!allowed.length || allowed.some(matches)) && !blocked.some(matches);
+    }).slice(0, count);
     if (pages.length === 0) throw new Error(`网页搜索（${config.api}）没有找到任何页面，请换一个更具体的关键词`);
     return pagesText(pages);
   } catch (error) {
@@ -386,6 +578,8 @@ export const WEB_SEARCH_TOOL_SPEC = {
     properties: {
       query: {type: "string", description: "What to search for"},
       count: {type: "integer", minimum: 1, maximum: MAX_SEARCH_COUNT, description: "How many pages to return, 1-20; defaults to 6"},
+      allowed_domains: {type: "array", items: {type: "string"}, description: "Optional list of domains to restrict results to (e.g. [\"kotlinlang.org\"])"},
+      blocked_domains: {type: "array", items: {type: "string"}, description: "Optional list of domains to exclude from results"},
     },
     required: ["query"],
   },
@@ -396,7 +590,8 @@ export const WEB_SEARCH_TOOL_SPEC = {
  * wants a raw JSON schema, and the SDK's own tool helper wants a zod shape
  * the host doesn't carry. `searchConfig` is held for the session's life.
  */
-export function createWebSearchMcpHandler(searchConfig, configError) {
+export function createWebSearchMcpHandler(searchConfig, configError, options = {}) {
+  const isDisabled = typeof options?.isDisabled === "function" ? options.isDisabled : () => false;
   return async function handleMessage(message) {
     if (!message || typeof message !== "object") return null;
     const {id, method, params} = message;
@@ -414,6 +609,12 @@ export function createWebSearchMcpHandler(searchConfig, configError) {
       if (method === "tools/call") {
         const name = String(params?.name || "");
         const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+        if (name !== WEB_FETCH_TOOL_NAME && name !== WEB_SEARCH_TOOL_NAME) {
+          throw Object.assign(new Error(`未知工具：${name}`), {code: -32602});
+        }
+        if (isDisabled()) {
+          return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: "Web access is disabled for this session. Enable web search in the session options to search or fetch pages."}], isError: true}};
+        }
         if (name === WEB_FETCH_TOOL_NAME) {
           try {
             const text = await webFetch(args.url, {maxChars: args.max_chars ?? null, offset: args.offset ?? null});
@@ -422,12 +623,16 @@ export function createWebSearchMcpHandler(searchConfig, configError) {
             return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: `web fetch failed: ${error?.message || error}`}], isError: true}};
           }
         }
-        if (name !== WEB_SEARCH_TOOL_NAME) throw Object.assign(new Error(`未知工具：${name}`), {code: -32602});
         if (configError) {
           return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: `web search failed: ${configError}`}], isError: true}};
         }
         try {
-          const text = await webSearch(args.query, {n: args.count ?? null, config: searchConfig, fetchImpl: globalThis.fetch});
+          const text = await webSearch(args.query, {
+            n: args.count ?? null,
+            config: searchConfig,
+            allowedDomains: args.allowed_domains,
+            blockedDomains: args.blocked_domains,
+          });
           return {jsonrpc: "2.0", id, result: {content: [{type: "text", text}]}};
         } catch (error) {
           return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: `web search failed: ${error?.message || error}`}], isError: true}};

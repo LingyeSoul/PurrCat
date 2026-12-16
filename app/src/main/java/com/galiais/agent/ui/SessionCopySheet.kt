@@ -51,7 +51,7 @@ fun SessionCopyDialog(
         mutableStateOf(allTargets.firstOrNull { it.id != source.key.engine.id }?.id ?: source.key.engine.id)
     }
     val targetBase = remember(targetAgentId, settings.agentProfiles) { AgentCatalog.baseEngineOf(targetAgentId) }
-    val supportsNative = sourceBase == targetBase && sourceBase in setOf("codex", "claude", "antigravity")
+    val supportsNative = sourceBase == targetBase && sourceBase in setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp")
 
     var selectedMode by remember(supportsNative) {
         mutableStateOf(if (supportsNative) SessionCopyMode.NATIVE_FIDELITY else SessionCopyMode.CONTEXT_BRIDGE)
@@ -68,7 +68,7 @@ fun SessionCopyDialog(
 
     GaliaisSheetScaffold(
         title = "复制会话到其他环境",
-        subtitle = "原会话保持只读，不受任何修改",
+        subtitle = "复制不会修改原会话",
         onDismiss = { if (!busy) onDismiss() },
         footer = {
             SecondaryPillButton("取消", enabled = !busy, onClick = onDismiss)

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
-import {normalizeWebSearchConfig, webSearch, webSearchConfigured, createWebSearchMcpHandler, MAX_SEARCH_COUNT} from "../runtime/web-search-proxy.mjs";
+import {normalizeWebSearchConfig, webSearch, webSearchConfigured, createWebSearchMcpHandler, MAX_SEARCH_COUNT, MAX_SEARCH_RESPONSE_BYTES} from "../runtime/web-search-proxy.mjs";
 
 const received = [];
 const server = http.createServer((req, res) => {
@@ -21,11 +23,61 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (url.pathname === "/res/v1/web/search") {
-      res.end(JSON.stringify({web: {results: [{title: "Brave hit", url: "https://brave.example/x", description: "Brave says"}]}}));
+      res.end(JSON.stringify({web: {results: [{title: "Brave &amp; Co&#39;s hit", url: "https://brave.example/x", description: "Brave &quot;says&quot;"}]}}));
+      return;
+    }
+    if (url.pathname === "/contextdev-401") {
+      res.statusCode = 401;
+      res.end(JSON.stringify({error_code: "NOT_FOUND", message: "endpoint not found"}));
       return;
     }
     if (url.pathname === "/jina") {
-      res.end(JSON.stringify({data: [{title: "Jina hit", url: "https://jina.example/y", content: "Jina text", date: "2026-02-03"}]}));
+      res.end(JSON.stringify({data: [
+        {title: "Jina hit", url: "https://jina.example/y", content: "Jina text", date: "2026-02-03"},
+        {title: "Jina desc fallback", url: "https://jina.example/z", content: "", description: "Fallback description"},
+      ]}));
+      return;
+    }
+    if (url.pathname === "/you") {
+      res.end(JSON.stringify({results: {web: [{title: "You hit", url: "https://you.example/1", snippets: ["You snippet"]}]}}));
+      return;
+    }
+    if (url.pathname === "/v1/agents/search") {
+      res.end(JSON.stringify({results: {web: [{title: "You free hit", url: "https://you.example/free", description: "Free desc"}]}}));
+      return;
+    }
+    if (url.pathname === "/wsa") {
+      res.end(JSON.stringify({Response: {Pages: [
+        JSON.stringify({title: "元宝结果", url: "https://yuanbao.example/1", passage: "元宝结果", content: "完整正文内容", date: "2026-12-01"}),
+      ]}}));
+      return;
+    }
+    if (url.pathname === "/wsa-err") {
+      res.end(JSON.stringify({Response: {Error: {Code: "AuthFailure.InvalidKey", Message: "API KEY 错误"}}}));
+      return;
+    }
+    if (url.pathname === "/contextdev-free") {
+      res.end(JSON.stringify({results: [{title: "Ctx free", url: "https://docs.kotlinlang.org/1", description: "Keyless description"}]}));
+      return;
+    }
+    if (url.pathname === "/tinyfish") {
+      res.end(JSON.stringify({results: [{title: "TinyFish hit", url: "https://tinyfish.example/1", snippet: "", text: "TF fallback"}]}));
+      return;
+    }
+    if (url.pathname === "/nonjson-secret") {
+      res.statusCode = 502;
+      res.setHeader("content-type", "text/plain");
+      res.end("upstream error with key shortk and sk-secret-123");
+      return;
+    }
+    if (url.pathname === "/cross-port-redirect") {
+      res.statusCode = 308;
+      res.setHeader("location", "http://127.0.0.1:1/steal");
+      res.end("{}");
+      return;
+    }
+    if (url.pathname === "/oversized") {
+      res.end("x".repeat(MAX_SEARCH_RESPONSE_BYTES + 1024));
       return;
     }
     if (url.pathname === "/volc") {
@@ -77,8 +129,15 @@ try {
 
   const braveConfig = normalizeWebSearchConfig({api: "brave", key: "brave-key", url: `${base}/res/v1/web/search`});
   const brave = await webSearch("brave query", {n: MAX_SEARCH_COUNT + 5, config: braveConfig, fetchImpl: fetch});
-  assert(brave.includes("Brave hit"));
+  assert(brave.includes("Brave & Co's hit") && brave.includes('Brave "says"'), "HTML entities in search results are unescaped");
   const braveCall = received.at(-1);
+
+  const ctxDevConfig = normalizeWebSearchConfig({api: "contextdev", key: "ctx-key-1234", url: `${base}/contextdev-401`});
+  await assert.rejects(
+    webSearch("ctx query", {n: 2, config: ctxDevConfig, fetchImpl: fetch}),
+    error => error.message.includes("API Key 无效或已移除"),
+    "Context.dev 401 NOT_FOUND explains invalid key",
+  );
   assert.equal(braveCall.method, "GET");
   assert.equal(new URL(braveCall.url, base).searchParams.get("q"), "brave query");
   assert.equal(new URL(braveCall.url, base).searchParams.get("count"), String(MAX_SEARCH_COUNT), "a count above the cap is held to it");
@@ -87,7 +146,72 @@ try {
   const jinaConfig = normalizeWebSearchConfig({api: "jina", key: "jina-key", url: `${base}/jina`});
   const jina = await webSearch("jina query", {n: null, config: jinaConfig, fetchImpl: fetch});
   assert(jina.includes("Jina hit — https://jina.example/y"));
+  assert(jina.includes("Fallback description"), "empty string content falls back to description");
   assert.equal(received.at(-1).headers["x-respond-with"], "no-content");
+
+  const youConfig = normalizeWebSearchConfig({api: "you", key: "you-key-123", url: `${base}/you`});
+  const you = await webSearch("you query", {n: 2, config: youConfig, fetchImpl: fetch});
+  assert(you.includes("You hit"));
+  assert.equal(received.at(-1).headers["x-api-key"], "you-key-123");
+  assert.equal(received.at(-1).headers.authorization, undefined);
+
+  const youFreeConfig = normalizeWebSearchConfig({api: "you", url: base});
+  assert(webSearchConfigured(youFreeConfig), "You.com works without a key");
+  const youFree = await webSearch("you free", {n: 3, config: youFreeConfig, fetchImpl: fetch});
+  assert(youFree.includes("You free hit"));
+  assert.equal(received.at(-1).method, "GET");
+  assert(received.at(-1).url.startsWith("/v1/agents/search?"));
+  assert.equal(received.at(-1).headers["x-api-key"], undefined);
+
+  const ctxFreeConfig = normalizeWebSearchConfig({api: "contextdev", url: `${base}/contextdev-free`});
+  assert(webSearchConfigured(ctxFreeConfig), "Context.dev works without a key");
+  const ctxFree = await webSearch("ctx free", {n: 2, config: ctxFreeConfig, fetchImpl: fetch, allowedDomains: ["kotlinlang.org"], blockedDomains: ["spam.example"]});
+  assert(ctxFree.includes("Keyless description"));
+  const samples = ["spam.example", "notkotlinlang.org", "news.kotlinlang.org", "docs.kotlinlang.org"];
+  const filterFixture = async () => Response.json({results:samples.map(host => ({title:host,url:"https://" + host + "/"}))});
+  const filtered = await webSearch("topic", {config, fetchImpl:filterFixture, n:1, allowedDomains:["kotlinlang.org"], blockedDomains:["news.kotlinlang.org"]});
+  assert.match(filtered, /docs\.kotlinlang\.org/);
+  assert.doesNotMatch(filtered, /spam|notkotlinlang|news\./);
+  await assert.rejects(webSearch("topic", {config, fetchImpl:filterFixture,allowedDomains:["no.example"]}), /没有找到/);
+  assert.equal(JSON.parse(received.at(-1).body).query, "ctx free site:kotlinlang.org -site:spam.example");
+  assert.equal(received.at(-1).headers.authorization, undefined);
+
+  const wsaConfig = normalizeWebSearchConfig({api: "wsa", key: "wsa-key-123", url: `${base}/wsa`});
+  const wsa = await webSearch("元宝测试", {n: 3, config: wsaConfig, fetchImpl: fetch});
+  assert(wsa.includes("元宝结果 — https://yuanbao.example/1") && wsa.includes("完整正文内容"));
+  assert.equal(JSON.parse(received.at(-1).body).Cnt, 10, "wsa rounds count up to nearest 10");
+  const wsaErrConfig = normalizeWebSearchConfig({api: "wsa", key: "wsa-bad-key", url: `${base}/wsa-err`});
+  await assert.rejects(
+    webSearch("元宝错误", {n: 3, config: wsaErrConfig, fetchImpl: fetch}),
+    error => error.message.includes("AuthFailure.InvalidKey") && error.message.includes("API Key"),
+  );
+
+  const tinyConfig = normalizeWebSearchConfig({api: "tinyfish", key: "tf-key-123", url: `${base}/tinyfish`});
+  const tiny = await webSearch("tf query", {n: 2, config: tinyConfig, fetchImpl: fetch});
+  assert(tiny.includes("TF fallback"));
+  assert.equal(received.at(-1).headers["x-api-key"], "tf-key-123");
+  assert.equal(received.at(-1).headers.authorization, undefined);
+
+  const nonJsonShortKey = normalizeWebSearchConfig({api: "tavily", key: "shortk", url: `${base}/nonjson-secret`});
+  await assert.rejects(
+    webSearch("nonjson", {n: 2, config: nonJsonShortKey, fetchImpl: fetch}),
+    error => error.message.includes("非 JSON") && !error.message.includes("shortk") && error.message.includes("***"),
+    "non-JSON errors mask short keys completely",
+  );
+
+  const crossPortConfig = normalizeWebSearchConfig({api: "tavily", key: "good-key", url: `${base}/cross-port-redirect`});
+  await assert.rejects(
+    webSearch("cross port", {n: 2, config: crossPortConfig, fetchImpl: fetch}),
+    error => error.message.includes("跨主机/端口"),
+    "redirects to a different port on the same host are refused",
+  );
+
+  const oversizedConfig = normalizeWebSearchConfig({api: "tavily", key: "good-key", url: `${base}/oversized`});
+  await assert.rejects(
+    webSearch("huge", {n: 2, config: oversizedConfig, fetchImpl: fetch}),
+    error => error.message.includes("上限"),
+    "oversized search responses are rejected",
+  );
 
   const volcConfig = normalizeWebSearchConfig({api: "volcengine", key: "volc-key", url: `${base}/volc`});
   await assert.rejects(
@@ -163,6 +287,22 @@ try {
   const noMethod = await handle({jsonrpc: "2.0", id: 5, method: "resources/list"});
   assert.equal(noMethod.error.code, -32601);
   assert.equal(await handle({jsonrpc: "2.0", method: "notifications/initialized"}), null, "notifications are not answered");
+
+  let disabled = true;
+  const gated = createWebSearchMcpHandler(config, "", {isDisabled: () => disabled});
+  const deniedSearch = await gated({jsonrpc: "2.0", id: 7, method: "tools/call", params: {name: "web_search", arguments: {query: "blocked"}}});
+  assert.equal(deniedSearch.result.isError, true);
+  assert(deniedSearch.result.content[0].text.includes("disabled"), "isDisabled blocks web_search even under bypassPermissions");
+  const deniedFetch = await gated({jsonrpc: "2.0", id: 8, method: "tools/call", params: {name: "web_fetch", arguments: {url: "https://example.com"}}});
+  assert.equal(deniedFetch.result.isError, true);
+  assert(deniedFetch.result.content[0].text.includes("disabled"), "isDisabled blocks web_fetch even under bypassPermissions");
+  disabled = false;
+  const allowedAgain = await gated({jsonrpc: "2.0", id: 9, method: "tools/call", params: {name: "web_search", arguments: {query: "unblocked", count: 1}}});
+  assert.equal(allowedAgain.result.isError, undefined);
+
+  const hostPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../runtime/claude-host.mjs");
+  const hostSrc = fs.readFileSync(hostPath, "utf8");
+  assert.match(hostSrc, /import\s*\{[^}]*\bcreateHash\b[^}]*\}\s*from\s*["']node:crypto["']/, "claude-host.mjs imports createHash for webSearchKeyDigest");
 
   // stdio MCP 包装层：Pi 等外部 Agent 通过换行分隔的 JSON-RPC 调用同一组宿主工具。
   const child = spawn(process.execPath, [fileURLToPath(new URL("../runtime/web-tools-mcp.mjs", import.meta.url))], {

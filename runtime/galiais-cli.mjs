@@ -17,19 +17,19 @@ const USAGE = `PurrCat 宿主控制命令
   galiais health
   galiais actions
   galiais delegate <run|start|wait|status|list|cancel> [选项]
-      --agent <codex|claude|antigravity|inherit>  目标/筛选子代理
+      --agent <codex|claude|antigravity|pi|opencode2|omp|inherit>  目标/筛选子代理
       --task <text> | --task-file <path> | --stdin  任务内容
       --model <id> --effort <low|medium|high|xhigh|max|ultra|persistent> --service-tier <priority|ultrafast|flex>
       persistent 仅适用于支持该档位的 Codex 模型
       --desc <标题> --resume <sessionId> --cwd <目录>
       --job <jobId> --timeout <秒，0=无上限> --mine --raw
   galiais session <list|read> [<galiais://session/engine/id>] [选项]
-      --agent <antigravity|codex|claude|...>  筛选/指定引擎
+      --agent <antigravity|codex|claude|pi|opencode2|omp|...>  筛选/指定引擎
       --tail <N> | --offset <N> --limit <N>   消息范围，默认 --tail 24
       --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
-  galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--variant debug|release] [--apk <path>] [--skip-tests]
-  galiais plugin <list|read|scaffold|validate|apply|reload|test|logs|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
-  galiais mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
+  galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--target app|panel] [--variant debug|release] [--apk <path>] [--skip-tests]
+  galiais plugin <list|read|scaffold|validate|apply|reload|test|logs|metrics|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
+  galiais mobile <status|observe|batch|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|sms|contacts|phone|data|files|host> [--json '{...}']
       ${MOBILE_HOST_USAGE}
       Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权 UID，Linux 权限独立。
   galiais pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
@@ -106,6 +106,7 @@ const PLUGIN_SUB_MAP = Object.freeze({
   reload: "reload",
   test: "test",
   logs: "logs",
+  metrics: "metrics",
   snapshots: "snapshots",
   rollback: "rollback",
   "install-deps": "installDeps",
@@ -116,6 +117,8 @@ const PLUGIN_SUB_MAP = Object.freeze({
 
 const MOBILE_SUB_MAP = Object.freeze({
   status: "mobileStatus",
+  observe: "mobileObserve",
+  batch: "mobileBatch",
   screenshot: "mobileScreenshot",
   "ui-tree": "mobileUiTree",
   tap: "mobileTap",
@@ -127,6 +130,10 @@ const MOBILE_SUB_MAP = Object.freeze({
   device: "mobileDevice",
   intent: "mobileIntent",
   notification: "mobileNotification",
+  sms: "mobileSms",
+  contacts: "mobileContacts",
+  phone: "mobilePhone",
+  data: "mobileData",
   files: "mobileFiles",
   host: "mobileHost",
 });
@@ -389,6 +396,7 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
     const params = {
       ...payload,
       action: sbAction,
+      ...(flags.target ? {target: String(flags.target)} : {}),
       ...(flags.repo ? {repoDir: String(flags.repo)} : {}),
       ...(flags.abis ? {abis: String(flags.abis)} : {}),
       ...(flags.variant ? {variant: String(flags.variant)} : {}),

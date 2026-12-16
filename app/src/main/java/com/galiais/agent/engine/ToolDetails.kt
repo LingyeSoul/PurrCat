@@ -182,6 +182,10 @@ internal fun acpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: Li
                 parts += if (diff.startsWith("@@") || diff.startsWith("--- ")) diff else "@@\n$diff"
             } else if (edit.has("oldText") || edit.has("newText")) {
                 parts += unifiedDiff(path, edit.str("oldText").orEmpty(), edit.str("newText").orEmpty())
+            } else if (edit.has("oldString") || edit.has("newString")) {
+                parts += unifiedDiff(path, edit.str("oldString").orEmpty(), edit.str("newString").orEmpty())
+            } else if (edit.has("old_string") || edit.has("new_string")) {
+                parts += unifiedDiff(path, edit.str("old_string").orEmpty(), edit.str("new_string").orEmpty())
             }
         }
         if (parts.isNotEmpty()) {
@@ -194,9 +198,11 @@ internal fun acpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: Li
     return when {
         rawInput.has("old_string") || rawInput.has("new_string") ->
             listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("old_string"), rawInput.optString("new_string"))))
+        rawInput.has("oldString") || rawInput.has("newString") ->
+            listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldString"), rawInput.optString("newString"))))
         rawInput.has("oldText") || rawInput.has("newText") ->
             listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldText"), rawInput.optString("newText"))))
-        kind == "write" && rawInput.has("content") ->
+        (kind == "write" || kind == "edit") && rawInput.has("content") ->
             listOf(FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content"))))
         kind == "delete" ->
             listOf(FileDiff(path, "delete", ""))

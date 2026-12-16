@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.rememberSolClipboard
+
 import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.ds.SolCopyAction
 import android.content.ClipData
@@ -771,10 +773,12 @@ internal fun ToolFullTextViewerDialog(title: String, text: String, onDismiss: ()
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
     val lineCount by rememberRetainedBackgroundValue<Int?>(null, title, text) { text.count { it == '\n' } + 1 }
     val content = remember(text) { AnnotatedString(text) }
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(G.canvas)
         Surface(modifier = Modifier.fillMaxSize(), color = G.canvas) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -811,6 +815,7 @@ internal fun ToolFullTextViewerDialog(title: String, text: String, onDismiss: ()
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1015,6 +1020,12 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         // Galiais 双模式 Mobile-Use 手机操控工具：按原生手机操控卡片呈现，不误标成「MCP」
         lower.endsWith("galiais_mobile_status") ->
             return ToolCallMeta("手机状态", "检查驱动与 Android 命令权限", "accent", ToolCallKind.MOBILE, runningLabel = "正在检查手机权限")
+        lower.endsWith("galiais_mobile_observe") ->
+            return ToolCallMeta("感知界面", "读取前台与界面结构", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_batch") -> {
+            val count = obj?.optJSONArray("steps")?.length() ?: 0
+            return ToolCallMeta("批量操作", if (count > 0) "执行 $count 步" else "批量步骤", "codex", ToolCallKind.MOBILE)
+        }
         lower.endsWith("galiais_mobile_screenshot") ->
             return ToolCallMeta("手机截屏", "捕获当前手机画面", "claude", ToolCallKind.IMAGE)
         lower.endsWith("galiais_mobile_ui_tree") ->
@@ -1041,8 +1052,49 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             return ToolCallMeta("设备控制", str("operation") ?: "telemetry", "accent", ToolCallKind.MOBILE)
         lower.endsWith("galiais_mobile_intent") ->
             return ToolCallMeta("跨应用直达", str("url", "page", "operation") ?: "intent", "claude", ToolCallKind.MOBILE)
-        lower.endsWith("galiais_mobile_notification") ->
-            return ToolCallMeta("手机通知", str("operation", "query") ?: "list", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_notification") -> {
+            val op = str("operation") ?: "list"
+            val summary = if (op == "wait") "等待通知" else str("query") ?: op
+            return ToolCallMeta("手机通知", summary, "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_sms") -> {
+            val op = str("operation") ?: "list"
+            val summary = when (op) {
+                "send" -> "发送短信"
+                "otp" -> "提取短信验证码"
+                "wait_otp" -> "等待短信验证码"
+                "mark_read" -> "标记已读"
+                "draft" -> "撰写短信草稿"
+                "threads" -> "短信会话列表"
+                else -> "读取短信"
+            }
+            return ToolCallMeta("手机短信", summary, if (op == "send") "warning" else "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_contacts") ->
+            return ToolCallMeta("通讯录", str("operation") ?: "list", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_phone") -> {
+            val op = str("operation") ?: "state"
+            val summary = when (op) {
+                "call" -> "直接拨号"
+                "dial" -> "打开拨号盘"
+                "call_log" -> "读取通话记录"
+                "sim_info" -> "查询双卡信息"
+                "answer" -> "接听来电"
+                "end_call" -> "挂断通话"
+                else -> "查询通话状态"
+            }
+            return ToolCallMeta("手机通话", summary, if (op in setOf("call", "answer", "end_call")) "warning" else "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_data") -> {
+            val op = str("operation") ?: "status"
+            val summary = when {
+                op.startsWith("calendar") -> "日历 · $op"
+                op.startsWith("media") || op == "downloads" -> "相册与媒体 · $op"
+                op.startsWith("content_") -> "系统数据 · $op"
+                else -> op
+            }
+            return ToolCallMeta("手机数据", summary, if (op in setOf("calendar_add", "content_insert", "content_update", "content_delete")) "warning" else "accent", ToolCallKind.MOBILE)
+        }
         lower.endsWith("galiais_mobile_files") ->
             return ToolCallMeta("手机文件", str("hostPath", "guestPath", "operation") ?: "list", "codex", ToolCallKind.MOBILE)
         lower.endsWith("galiais_mobile_host") -> {
@@ -1058,8 +1110,11 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             }
             return ToolCallMeta("Android 系统命令", operation, "warning", ToolCallKind.TERMINAL, runningLabel = "正在$operation")
         }
+        // The host-side search proxy runs locally; render it as native web search / web fetch cards.
         lower.endsWith("mcp__websearch__web_search") ->
             return ToolCallMeta("网页搜索", str("query") ?: plainFallback ?: "搜索网页", "claude", ToolCallKind.WEB_SEARCH)
+        lower.endsWith("mcp__websearch__web_fetch") ->
+            return ToolCallMeta("网页读取", str("url") ?: plainFallback ?: "读取网页", "claude", ToolCallKind.WEB_FETCH)
         lower == "galiais_pc_screenshot" -> return ToolCallMeta("电脑截屏", "查看截图", "claude", ToolCallKind.IMAGE)
         lower == "galiais_pc_shell" -> return ToolCallMeta("电脑命令", "在电脑上执行 Shell 命令", "warning", ToolCallKind.TERMINAL)
         control -> {
@@ -1104,11 +1159,11 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
     return when {
         lower == "read" || lower == "cat" || lower.startsWith("file ") || lower.startsWith("read ") || lower.startsWith("view ") || lower.contains("read_file") || lower.contains("read_many") || lower.contains("view_file") || lower.contains("open_file") || lower.contains("get_file") || name.startsWith("读取") ->
             ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE, imagePath())
-        lower == "ls" || lower == "tree" || lower.startsWith("list ") || lower.contains("list_dir") || lower.contains("list_files") || lower.contains("directory") || name.startsWith("列出") ->
+        lower == "ls" || lower == "list" || lower == "tree" || lower.startsWith("list ") || lower.contains("list_dir") || lower.contains("list_files") || lower.contains("directory") || name.startsWith("列出") ->
             ToolCallMeta("浏览目录", str("path", "dir", "directory", "dir_path", "DirectoryPath") ?: strippedSubject, "codex", ToolCallKind.LIST_DIR)
         lower.contains("delete_file") || lower.contains("remove_file") || lower.startsWith("delete ") ->
             ToolCallMeta("删除文件", pathSummary(), "warning", ToolCallKind.DELETE_FILE)
-        lower == "edit" || lower == "write" || lower == "multiedit" || lower.startsWith("edit ") || lower.startsWith("write ") || lower.contains("edit_file") || lower.contains("write_file") || lower.contains("create_file") || lower.contains("replace") || lower.contains("patch") || lower.contains("notebookedit") ->
+        lower == "edit" || lower == "write" || lower == "multiedit" || lower == "ast_edit" || lower == "notebook" || lower.startsWith("edit ") || lower.startsWith("write ") || lower.contains("edit_file") || lower.contains("write_file") || lower.contains("create_file") || lower.contains("replace") || lower.contains("patch") || lower.contains("notebookedit") ->
             ToolCallMeta("编辑文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
         lower == "toolsearch" || lower == "tool_search" ->
             ToolCallMeta("加载工具", str("query", "name") ?: plainFallback ?: "按需发现工具", "accent", ToolCallKind.GENERIC)
@@ -1116,8 +1171,8 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("子代理交接", str("summary", "reason", "agentId") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
         lower == "artifact" ->
             ToolCallMeta("生成产物", str("title", "name", "id", "path") ?: plainFallback ?: cleanName, "claude", ToolCallKind.PLAN_TODO)
-        lower == "enterplanmode" || lower == "exitplanmode" ->
-            ToolCallMeta("计划模式", if (lower == "enterplanmode") "进入计划模式" else "提交方案审核", "accent", ToolCallKind.PLAN_TODO)
+        lower == "enterplanmode" || lower == "exitplanmode" || lower == "enter_plan_mode" || lower == "exit_plan_mode" ->
+            ToolCallMeta("计划模式", if (lower.startsWith("enter")) "进入计划模式" else "提交方案审核", "accent", ToolCallKind.PLAN_TODO)
         lower == "enterworktree" || lower == "exitworktree" ->
             ToolCallMeta("工作树", str("name", "branch", "path") ?: if (lower == "enterworktree") "创建隔离工作树" else "退出工作树", "codex", ToolCallKind.LIST_DIR)
         lower == "lsp" ->
@@ -1136,13 +1191,17 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("后台任务", str("Action", "action", "TaskId") ?: plainFallback ?: cleanName, "codex", ToolCallKind.TERMINAL)
         lower == "send_message" ->
             ToolCallMeta("代理通信", str("Recipient", "recipient", "Message", "message") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
-        lower == "ask_question" || lower == "askuserquestion" ->
-            ToolCallMeta("向用户提问", str("question", "header") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
+        lower == "ask_question" || lower == "askuserquestion" || lower == "question" || lower == "ask" ->
+            ToolCallMeta("向用户提问", str("question", "header", "prompt") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
+        lower == "batch" ->
+            ToolCallMeta("批量调用", str("description") ?: plainFallback ?: "并行执行多工具", "accent", ToolCallKind.GENERIC)
+        lower == "calc" ->
+            ToolCallMeta("表达式计算", str("expression", "expr") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
         lower == "websearch" || lower.contains("web_search") || lower.contains("search_web") || lower.contains("google_search") || name == "网页搜索" ->
             ToolCallMeta("网页搜索", str("query", "q") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_SEARCH)
         lower == "webfetch" || lower.contains("web_fetch") || lower.contains("fetch") || lower.contains("read_url") || lower.contains("browser") ->
             ToolCallMeta("网页读取", str("url", "uri") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_FETCH)
-        lower == "grep" || lower == "rg" || (lower.contains("search") && !lower.contains("web")) ->
+        lower == "grep" || lower == "rg" || lower == "ast_grep" || (lower.contains("search") && !lower.contains("web")) ->
             ToolCallMeta("搜索代码", str("pattern", "query", "Query", "regex") ?: plainFallback ?: strippedSubject, "accent", ToolCallKind.SEARCH_CODE)
         lower == "glob" || lower.contains("find") ->
             ToolCallMeta("查找文件", str("pattern", "path", "glob") ?: plainFallback ?: strippedSubject, "accent", ToolCallKind.FIND_FILES)
@@ -2002,7 +2061,7 @@ internal fun ThinkingBlock(item: TimelineItem.Reasoning, initiallyOpen: Boolean,
     LaunchedEffect(item.id, initiallyOpen) {
         if (item.streaming && !userToggledExpanded) expanded = initiallyOpen
     }
-    val clipboard = LocalClipboard.current
+    val clipboard = rememberSolClipboard()
     val effectiveBody = preview.body
     val hasBody = effectiveBody.isNotBlank()
     val showBody = hasBody && expanded
@@ -2079,8 +2138,8 @@ internal fun ThinkingBlock(item: TimelineItem.Reasoning, initiallyOpen: Boolean,
                     )
                 }
                 if (!item.streaming && hasBody) {
-                    SolCopyAction("复制摘要", Modifier.align(Alignment.End)) {
-                        clipboard.setClipEntry(ClipData.newPlainText("reasoning", summary).toClipEntry())
+                    SolCopyAction("复制摘要", Modifier.align(Alignment.End), targetKey = summary) {
+                        clipboard.write("reasoning", summary)
                     }
                 }
             }
@@ -2338,24 +2397,6 @@ private fun DelegationCard(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun TerminalOutput(text: String, language: String? = null) {
-    val palette = D.code
-    val content = remember(text, language, palette) {
-        val clipped = text.takeLast(20_000)
-        if (language != null) SyntaxHighlight.highlight(clipped, language, palette) else null
-    }
-    SelectionContainer {
-        Box(
-            Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(D.shape(8.dp)).background(G.codeBg)
-                .verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(10.dp),
-        ) {
-            if (content != null) Text(content, fontFamily = Mono, fontSize = D.codeSize(12f), lineHeight = D.codeSize(17f))
-            else Text(text.takeLast(20_000), fontFamily = Mono, fontSize = D.codeSize(12f), lineHeight = D.codeSize(17f), color = G.codeInk)
         }
     }
 }

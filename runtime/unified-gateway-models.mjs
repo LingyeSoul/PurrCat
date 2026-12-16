@@ -8,7 +8,7 @@ import {normalizeInputTypes} from "./model-input-types.mjs";
 const MODEL_TOKEN_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
 const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const PI_LEVEL_SET = new Set(PI_LEVELS);
-const OMP_LEVEL_SET = new Set([...PI_LEVELS, "auto"]);
+const OMP_LEVEL_SET = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
 
 function positiveInteger(value) {
   const number = Number(value);
@@ -142,6 +142,73 @@ function yamlScalar(value) {
   return "'" + String(value).replace(/'/g, "''") + "'";
 }
 
+// Only roots and direct provider keys are editable. Leave nested model YAML untouched.
+function ompMappingKey(line) {
+  const match = /^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^\s"'#:[\]{}&*!?|>@%-][^:]*?)\s*:(?=\s|$)(.*)$/.exec(line);
+  if (!match) throw new Error("models.yml 包含不支持的映射键，已保留原文件");
+  const raw = match[1];
+  const key = raw.startsWith('"') ? JSON.parse(raw) : raw.startsWith("'") ? raw.slice(1, -1).replace(/''/g, "'") : raw;
+  return {key, value: match[2].trim()};
+}
+
+function ompProviderRange(lines, providerKey) {
+  const roots = new Set(), providers = new Set();
+  let root = -1, limit = lines.length, indent = "", start = -1, end = -1, inTarget = false;
+  for (let i = 0; i < lines.length; ++i) {
+    const line = lines[i];
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    if (/^ *\t/.test(line)) throw new Error("models.yml 缩进无效");
+    if (line.startsWith(" ")) continue;
+    if (/^---\s*(?:#.*)?$/.test(line) && !roots.size && root < 0) continue;
+    const {key, value} = ompMappingKey(line);
+    if (roots.has(key)) throw new Error("models.yml 根键重复，已保留原文件");
+    roots.add(key);
+    if (root >= 0 && limit === lines.length) limit = i;
+    if (key !== "providers") continue;
+    if (value && !value.startsWith("#")) throw new Error("models.yml 的 providers 需要使用分行映射");
+    root = i;
+  }
+  if (root < 0) return null;
+  for (let i = root + 1; i < limit; ++i) {
+    const line = lines[i], trimmed = line.trimStart();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const spaces = line.slice(0, line.length - trimmed.length);
+    if (!indent) indent = spaces;
+    if (spaces.length < indent.length) throw new Error("models.yml 的 providers 缩进无效");
+    if (spaces === indent) {
+      const {key, value} = ompMappingKey(trimmed);
+      if (providers.has(key)) throw new Error("models.yml 服务商键重复，已保留原文件");
+      providers.add(key);
+      inTarget = key === providerKey;
+      if (inTarget) {
+        if (value && !value.startsWith("#")) throw new Error("models.yml 的网关需要使用分行映射");
+        start = end = i;
+      }
+    }
+    if (inTarget) end = i;
+  }
+  return {start, end, limit, indent: indent || "  "};
+}
+
+export function mergeOmpGatewayProvider(text, providerKey, renderLines) {
+  const source = String(text || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  const lines = source ? source.split("\n") : [];
+  const range = ompProviderRange(lines, providerKey);
+  const block = renderLines(range?.indent || "  ");
+  if (!range) {
+    if (lines.length) lines.push("");
+    lines.push("providers:", ...block);
+  } else if (range.start < 0) {
+    lines.splice(range.limit, 0, ...block);
+  } else {
+    const comment = ompMappingKey(lines[range.start].trimStart()).value;
+    if (comment) block[0] += " " + comment;
+    lines.splice(range.start, range.end - range.start + 1, ...block);
+  }
+  if (!(ompProviderRange(lines, providerKey)?.start >= 0)) throw new Error("网关配置校验失败");
+  return lines.join("\n") + "\n";
+}
+
 /** OMP models.yml model block lines. */
 export function ompModelLines(spec, indent) {
   const child = indent + "  ";
@@ -152,8 +219,7 @@ export function ompModelLines(spec, indent) {
   if (spec.supportsReasoning) lines.push(`${child}reasoning: true`);
   const efforts = [];
   for (const level of spec.efforts) {
-    const mapped = level === "none" ? "off" : level;
-    if (OMP_LEVEL_SET.has(mapped) && !efforts.includes(mapped)) efforts.push(mapped);
+    if (OMP_LEVEL_SET.has(level) && !efforts.includes(level)) efforts.push(level);
   }
   if (efforts.length) {
     lines.push(`${child}thinking:`);

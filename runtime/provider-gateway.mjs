@@ -379,7 +379,7 @@ async function syncGatewayProxyEnv() {
   }
 }
 
-function resolveEffectiveProxyUrl(targetUrl, cfg, providerProxyOverride = "") {
+export function resolveEffectiveProxyUrl(targetUrl, cfg, providerProxyOverride = "") {
   const override = String(providerProxyOverride || "").trim();
   if (override.toLowerCase() === "direct" || override.toLowerCase() === "none") return "";
   if (override) return override;
@@ -525,7 +525,7 @@ async function openHttpConnectTunnel(proxyUrl, targetHost, targetPort, signal) {
   });
 }
 
-async function proxiedFetch(urlStr, init, proxyRaw) {
+export async function proxiedFetch(urlStr, init, proxyRaw) {
   const target = new URL(urlStr);
   const proxy = new URL(proxyRaw);
   const proto = proxy.protocol.toLowerCase();
@@ -2364,7 +2364,7 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
   const cleanSubPath = subPath.replace(/^\/v1(?=\/)/, "");
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
   const startedAt = Date.now();
-  const meta = {startedAt, attempt: provider.attempt, agent: "codex", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, attempt: provider.attempt, agent: reqMetaExtra.usageAgent || "codex", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   provider = {...provider, defaultStream: cleanSubPath === "/responses/compact" ? false : body.stream !== false};
   const target = resolveNativeTarget(provider, "openai_responses", body.model || "");
   const sessionVars = {protocol: target.protocol, sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", subagentId: String(req.headers["x-openai-subagent"] || ""), model: body.model || ""};
@@ -2474,7 +2474,7 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
 async function handleClaudeIngress(provider, subPath, query, body, req, res, signal, reqMetaExtra = {}) {
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
   const startedAt = Date.now();
-  const meta = {startedAt, attempt: provider.attempt, agent: "claude", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, attempt: provider.attempt, agent: reqMetaExtra.usageAgent || "claude", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   provider = {...provider, defaultStream: body.stream === true};
   const target = resolveNativeTarget(provider, "anthropic_messages", body.model || "");
   const sessionVars = {protocol: target.protocol, sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", model: body.model || ""};
@@ -2813,6 +2813,20 @@ async function handleHttp(req, res) {
       if (wantsStream && picked.provider.requestOptions?.streamMode === "non_stream") keepProviderConnectionAlive(res);
       const controlAgentId = profilePath?.[1]
         || (route === "openai-responses" ? "codex" : route === "anthropic" ? "claude" : route === "gemini" ? "antigravity" : "pi");
+      const usageAgent = (() => {
+        const pid = profilePath?.[1] || "";
+        if (pid) {
+          if (pid === "codex" || pid.startsWith("cx_")) return "codex";
+          if (pid === "claude" || pid.startsWith("cc_") || pid.startsWith("cl_")) return "claude";
+          if (pid === "antigravity" || pid.startsWith("ag_")) return "antigravity";
+          if (pid === "pi" || pid.startsWith("pi_")) return "pi";
+          if (pid === "opencode2" || pid === "opencode" || pid.startsWith("oc_")) return "opencode2";
+          if (pid === "omp" || pid.startsWith("omp_")) return "omp";
+          return pid;
+        }
+        return route === "anthropic" ? "claude" : (route === "openai-responses" ? "codex" : (route === "gemini" ? "antigravity" : "chat"));
+      })();
+      reqMetaExtra.usageAgent = usageAgent;
       const homeDir = process.env.HOME || "/home/agent";
       const agentControl = readAgentControlProfileSync(controlAgentId, {home: homeDir});
       if (req.method === "POST" && effectiveBody && typeof effectiveBody === "object" && !/\/count_tokens$/.test(subPath)) {
@@ -2840,7 +2854,7 @@ async function handleHttp(req, res) {
       try {
         if (route === "openai-responses") await handleCodexIngress(provider, subPath, effectiveBody, req, res, controller.signal, reqMetaExtra);
         else if (route === "anthropic") await handleClaudeIngress(provider, subPath, upstreamQuery, effectiveBody, req, res, controller.signal, reqMetaExtra);
-        else await handleCompatibleIngress(provider, route, subPath, effectiveBody, req, res, controller.signal, route === "gemini" ? "antigravity" : "chat", reqMetaExtra);
+        else await handleCompatibleIngress(provider, route, subPath, effectiveBody, req, res, controller.signal, usageAgent, reqMetaExtra);
         if (!controller.signal.aborted && (!res.destroyed || res.writableEnded)) advanceKeyCursor(provider, attempt.usedKeyIndex);
         if (picked.fromGroup && picked.groupId && inferredSessionId) {
           setSessionRouteAffinity(picked.groupId, inferredSessionId, picked.provider.id);
@@ -2852,7 +2866,7 @@ async function handleHttp(req, res) {
           const aborted = Boolean(clientAborted(controller.signal, err) || (res.destroyed && !res.writableEnded));
           void recordUsageEvent({
             attempt, startedAt: attemptStarted,
-            agent: route === "anthropic" ? "claude" : (route === "openai-responses" ? "codex" : (route === "gemini" ? "antigravity" : "chat")),
+            agent: usageAgent,
             providerId: picked.provider.id,
             providerName: picked.provider.name,
             model: mappedModel || requestedModel,

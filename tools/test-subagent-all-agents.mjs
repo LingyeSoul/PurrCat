@@ -262,7 +262,7 @@ try {
   assert.equal(ocChildren[0].role, "general");
   assert.ok(ocChildren[0].promptPreview.includes("Review the OpenCode subagent"));
 
-  const ocTranscript = await readOpenCodeSubagentTranscript({databaseFile: openCodeDbPath, sessionId: openCodeChild});
+  const ocTranscript = await readOpenCodeSubagentTranscript({databaseFile: openCodeDbPath, parentSessionId: openCodeParent, sessionId: openCodeChild});
   assert.equal(ocTranscript.title, "Audit OpenCode child");
   assert.equal(ocTranscript.messages[0].role, "user");
   assert.ok(ocTranscript.messages.some(m => m.role === "thought" && m.text.includes("session_part")));
@@ -270,12 +270,18 @@ try {
   const ocTool = ocTranscript.messages.find(m => m.role === "tool");
   assert.ok(ocTool && ocTool.text.includes("printf ok") && ocTool.text.includes("ok"), "OpenCode tool part must include input and output");
   assert.ok(ocTranscript.messages.some(m => m.role === "tool" && m.text.includes("No changes to apply")), "OpenCode failed tool must surface its error message");
-  const ocLimited = await readOpenCodeSubagentTranscript({databaseFile: openCodeDbPath, sessionId: openCodeChild, limit: 2});
+  const ocLimited = await readOpenCodeSubagentTranscript({databaseFile: openCodeDbPath, parentSessionId: openCodeParent, sessionId: openCodeChild, limit: 2});
+  const foreign = await readOpenCodeSubagentTranscript({databaseFile: openCodeDbPath, parentSessionId:"ses_other", sessionId:openCodeChild});
+  assert.deepEqual(foreign.messages, []);
+  assert.equal(foreign.title, null);
   assert.equal(ocLimited.messages.length, 2, "transcript limit must be honored for OpenCode");
   assert.equal(ocLimited.messages[0].role, "user", "first user prompt must be preserved when truncating");
 
   // OpenCode children share the same "spawned by another session" preamble, so a
   // unique title must win over the near-identical prompt preview.
+  const sameRole = [{id:"a", role:"general", promptPreview:"Check permissions"}, {id:"b", role:"general",promptPreview:"Review thread affinity"}];
+  assert.equal(resolveNativeSubagentDescriptor(sameRole, {role:"general", prompt:"Review thread affinity"})?.id,"b");
+  assert.equal(resolveNativeSubagentDescriptor(sameRole, {role:"general"}), null);
   const ambiguousOpenCodeChildren = [
     {id: "ses_oc_a", title: "Runtime browser wiring", role: "general", promptPreview: "You are a subagent spawned by another session. Runtime work."},
     {id: "ses_oc_b", title: "Browser settings and UI", role: "general", promptPreview: "You are a subagent spawned by another session. Settings work."},

@@ -40,7 +40,11 @@ class ToolOrchestrationUiTest {
         )
         assertNotNull(script)
         assertEquals("javascript", script!!.language)
-        assertEquals("return 1", script.code)
+        org.junit.Assert.assertTrue(script.code.contains("return 1"))
+        org.junit.Assert.assertTrue(script.code.contains("print(2)"))
+        val pyScript = orchestrationScript("python", """{"code":"x = 42\nprint(x)"}""", "execute")
+        assertNotNull(pyScript)
+        assertEquals("python", pyScript!!.language)
         assertEquals(ToolCallKind.ORCHESTRATION, describeToolCall(
             "eval",
             """{"cells":[{"language":"js","code":"return 1"}]}""",

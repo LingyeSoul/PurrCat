@@ -38,10 +38,13 @@ const CODEX_CONFIG = path.join(HOME, ".codex", "config.toml");
 const CODEX_SKILLS_DIR = path.join(HOME, ".agents", "skills");
 const CLAUDE_SKILLS_DIR = path.join(HOME, ".claude", "skills");
 const AGY_SKILLS_DIR = path.join(HOME, ".gemini", "config", "skills");
-const PI_AGENT_DIR = path.join(HOME, ".pi", "agent");
+const PI_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || path.join(HOME, ".pi", "agent");
 const PI_SKILLS_DIR = path.join(PI_AGENT_DIR, "skills");
 const PI_MCP_CONFIG_FILE = path.join(PI_AGENT_DIR, "mcp.json");
 const PI_MD_FILE = path.join(PI_AGENT_DIR, "AGENTS.md");
+const OPENCODE_CONFIG_FILE = path.join(HOME, ".config", "opencode", "opencode.json");
+const OMP_AGENT_DIR = path.join(HOME, ".omp", "agent");
+const OMP_MCP_CONFIG_FILE = path.join(OMP_AGENT_DIR, "mcp.json");
 const AGY_SETTINGS_FILE = path.join(HOME, ".gemini", "antigravity-cli", "settings.json");
 const AGY_MCP_CONFIG_FILE = path.join(HOME, ".gemini", "config", "mcp_config.json");
 const CLAUDE_MD_FILE = path.join(HOME, ".claude", "CLAUDE.md");
@@ -419,10 +422,10 @@ export async function loadMcpServersForAcp(agentId, cwd) {
   const list = await resolveEffectiveServers(registry, secrets, agentId, cwd);
   const result = [];
   for (const srv of list) {
-    if (srv.transport === "http" && srv.url) {
+    if ((srv.transport === "http" || srv.transport === "sse") && srv.url) {
       result.push({
         name: tomlKey(srv.id),
-        type: "http",
+        type: srv.transport,
         url: srv.url,
         headers: Object.entries(srv.resolvedHeaders).map(([name, value]) => ({name, value: String(value)})),
       });
@@ -984,6 +987,82 @@ async function syncAntigravityMcpConfig(registry, secrets, previous) {
   return count;
 }
 
+/** 同步托管 MCP 服务器到 OpenCode 的 ~/.config/opencode/opencode.json（保留用户自定义条目，使 /tui 与 ACP 共享托管 MCP）。 */
+async function syncOpenCodeMcpConfig(registry, secrets, previous) {
+  const servers = await resolveEffectiveServers(registry, secrets, "opencode2", null);
+  const existing = await readJsonSafe(OPENCODE_CONFIG_FILE, {});
+  const mcpRoot = existing?.mcp && typeof existing.mcp === "object" && !Array.isArray(existing.mcp) ? {...existing.mcp} : {};
+  const current = mcpRoot?.servers && typeof mcpRoot.servers === "object" && !Array.isArray(mcpRoot.servers) ? {...mcpRoot.servers} : {};
+  let touched = pruneProjectedServers(current, "opencode2", servers, previous);
+  let count = 0;
+  for (const srv of servers) {
+    if (srv.scope && srv.scope !== "global") continue;
+    const key = tomlKey(srv.id);
+    if (Object.hasOwn(current, key)) continue;
+    if ((srv.transport === "http" || srv.transport === "sse") && srv.url) {
+      current[key] = {
+        type: "remote",
+        url: srv.url,
+        ...(Object.keys(srv.resolvedHeaders || {}).length ? {headers: srv.resolvedHeaders} : {}),
+        codemode: false,
+      };
+      count++;
+      touched = true;
+    } else if (srv.command) {
+      current[key] = {
+        type: "local",
+        command: [srv.command, ...(Array.isArray(srv.args) ? srv.args.map(String) : [])],
+        ...(Object.keys(srv.resolvedEnv || {}).length ? {environment: srv.resolvedEnv} : {}),
+        codemode: false,
+      };
+      count++;
+      touched = true;
+    }
+  }
+  if (touched || count > 0) {
+    mcpRoot.servers = current;
+    await writeJsonAtomic(OPENCODE_CONFIG_FILE, {...existing, mcp: mcpRoot}, 0o600);
+  }
+  return count;
+}
+
+/** 同步托管 MCP 服务器到 OMP 的 ~/.omp/agent/mcp.json（保留用户自定义条目）。 */
+async function syncOmpMcpConfig(registry, secrets, previous) {
+  const servers = await resolveEffectiveServers(registry, secrets, "omp", null);
+  const existing = await readJsonSafe(OMP_MCP_CONFIG_FILE, {});
+  const current = existing?.mcpServers && typeof existing.mcpServers === "object" && !Array.isArray(existing.mcpServers)
+    ? {...existing.mcpServers}
+    : {};
+  let touched = pruneProjectedServers(current, "omp", servers, previous);
+  let count = 0;
+  for (const srv of servers) {
+    if (srv.scope && srv.scope !== "global") continue;
+    const key = tomlKey(srv.id);
+    if (Object.hasOwn(current, key)) continue;
+    if ((srv.transport === "http" || srv.transport === "sse") && srv.url) {
+      current[key] = {
+        type: srv.transport,
+        url: srv.url,
+        ...(Object.keys(srv.resolvedHeaders || {}).length ? {headers: srv.resolvedHeaders} : {}),
+      };
+      count++;
+      touched = true;
+    } else if (srv.command) {
+      current[key] = {
+        command: srv.command,
+        args: Array.isArray(srv.args) ? srv.args : [],
+        ...(Object.keys(srv.resolvedEnv || {}).length ? {env: srv.resolvedEnv} : {}),
+      };
+      count++;
+      touched = true;
+    }
+  }
+  if (touched || count > 0) {
+    await writeJsonAtomic(OMP_MCP_CONFIG_FILE, {...existing, mcpServers: current}, 0o600);
+  }
+  return count;
+}
+
 async function syncMarkdownInstructions(filePath, items) {
   let existing = "";
   try { existing = await fs.readFile(filePath, "utf8"); }
@@ -1477,11 +1556,18 @@ description: PurrCat Host 插件开发与升级指南。适用于创建、修改
 
 ## 2. 安全边界与隔离执行层
 - 标记为 \`kind: "core"\` 核心服务严格锁定，严禁覆写或停用。
-- 推荐为含复杂计算或不受信任逻辑的插件在 Manifest 中设置 \`"executionTier": "worker-isolated"\`，运行于独立 \`worker_threads\`，超时时由宿主终止工作线程。
-- 禁止在插件代码中使用 \`child_process\`、\`eval\`、\`new Function\`、越界路径访问。
+- 优先使用 process-isolated。受限进程依赖 Linux 系统调用过滤，不支持时拒绝启动。只加载插件目录内的 .js 和 .mjs 相对模块，源码总计最多 2 MiB。不支持 npm、原生模块和直接文件或网络访问。
+- worker-isolated 隔离 JavaScript 线程，trusted-in-process 在宿主主线程执行。两者都共享系统权限，仅用于可信代码。
+- 在插件市场核对来源和公钥指纹，签名覆盖清单和源文件。自动更新由用户逐个开启，禁止跳过预检、扩展授权或覆盖本地修改。
+- 禁止在插件代码中使用 child_process、eval、new Function 或越界访问。workspace.read 和 workspace.write 只允许在工作区内操作，文件不能有硬链接。
 
-## 3. 20 项宿主能力与常用 SDK 接口
-- 全部能力：\`host.info\`、\`log\`、\`lifecycle\`、\`storage.local\`、\`settings.schema\`、\`commands\`、\`rpc\`、\`events.observe\`、\`ui.panel\`、\`ui.composerAction\`、\`ui.sdui\`、\`ui.slot\`、\`hooks.prompt\`、\`services.provide\`、\`services.consume\`、\`workspace.read\`、\`workspace.write\`、\`agent.driver\`、\`provider.translator\`、\`deps.npm\`。
+## 3. 宿主能力与常用 SDK 接口
+- 用 galiais_plugin_list 查看宿主能力和实际授权。galiais_plugin_scaffold 的 template 支持 basic、sdui、hook、translator、flow、bot。通过 executionTier 指定运行方式。
+- 读取源码后，将 generationId 作为 expectedGenerationId 传给更新或回滚请求。运行方式、权限或服务连接变更时，应从插件中心重新导入并确认。
+- 用 galiais_plugin_metrics 查看激活时间、调用耗时、错误和可用服务。命令行可用 galiais plugin metrics。
+- 声明 bridge.provide 和 bridgeClients 后用 ctx.bridge.provide(name, handler) 提供服务。调用方需要 bridge.call 和 bridgeTargets，调用 ctx.bridge.call(pluginId, name, data)。回调接收 data 和含 callerId 的对象。单次 JSON 限 64 KB，超时为 5 秒。
+- events.publish 允许 ctx.events.publish(topic, data)。订阅方使用 events.observe 和 ctx.events.observe("plugin:插件ID:主题", handler)。flows 数组中每条规则包含 when 和 steps。步骤填写 pluginId 和 name，前一步输出作为下一步输入。
+- bot.observe 配合 events.observe 接收 bot.started、bot.completed、bot.failed，只含阶段、引擎、模式和轮次。参与 Bot 对话的驱动仅使用受限进程，同时申请 agent.driver 与 bot.driver，不可申请其他业务权限。用户在 Bot 编辑器选择驱动，源码、版本或权限变化后须重新选择。
 - **原生 Compose SDUI**
   - \`ctx.ui.registerSurface({id, title, description, render: async ({cwd, params}) => ({title, subtitle, nodes: [...]})})\`
   - 节点类型：\`column | row | flow | card | section | divider | spacer | text | badge | metric | progress | kv | code | list | button | toggle | input\`
@@ -1518,7 +1604,7 @@ description: PurrCat 原生控制命令。支持 Android Root 与 Shizuku 命令
 
 - 先运行 \`galiais mobile status\` 或调用 \`galiais_ctl\` 的 \`mobileStatus\`。检查 \`hostShell.ready\`、\`backend\`、\`uid\`、\`root\`、\`approvalRequired\` 和 \`reason\`。顶层 \`ready\` 只反映手机操控状态，\`hostHealth\` 只检查服务。
 - 当前 Linux 环境与 Android 宿主权限独立。\`linuxRuntime.hubUid\` 是 Linux 控制服务的 UID。终端的 \`id\` 和 Linux 运行模式都不能证明 Android 已授权。
-- 用户需在「设置 → 手机操控」选择「控制当前屏幕」并开启「允许执行系统命令」。Root 驱动可直接执行 Android Root 命令。Shizuku 以授权 UID 执行，通常为 Shell 用户 2000。只有 UID 0 才是 Root。无障碍服务和独立副屏不支持系统命令。
+- 用户需在「设置 → 手机操控」选择「控制当前屏幕」并开启「执行系统命令」。Root 驱动可直接执行 Android Root 命令。Shizuku 以授权 UID 执行，通常为 Shell 用户 2000。只有 UID 0 才是 Root。无障碍服务和独立副屏不支持系统命令。
 - 已获授权时，用 \`galiais mobile host --json '{"operation":"shell","command":"id"}'\` 查看 Android 身份。等价工具调用为 \`galiais_ctl\`，参数为 \`{"action":"mobileHost","params":{"operation":"shell","command":"id"}}\`。检查返回的 \`scope\`、\`exitCode\` 和 \`output\`。
 - \`operation\` 支持 \`shell\`、\`logcat\`、\`settings_get\`、\`settings_put\`、\`getprop\`、\`setprop\`、\`dumpsys\` 和 \`ps\`。命令超时 \`timeoutSec\` 默认为 20 秒，可设为 1 至 90 秒。
 - 遵守用户授权、审批和急停。遇到拒绝或权限变化时停止操作，按 \`reason\` 提示用户。不要切换通道规避限制。电脑命令用 \`pcShell\`。运行 \`galiais actions\` 查看动作名。
@@ -1548,8 +1634,23 @@ description: PurrCat 原生控制命令。支持 Android Root 与 Shizuku 命令
 ## 4. 插件管理、设备操控和工具链
 - 健康检查：\`galiais health\`
 - 插件管理：\`galiais plugin list | read <id> | validate --json-file ... | apply --json-file ... | reload [id] | test --json ... | rollback --id <id>\`
-- 手机操控：\`galiais mobile status | screenshot | ui-tree | tap --json '{"x":500,"y":800}' | swipe --json '...' | type --json '{"text":"..."}'\`
-  - 截图自动落盘至 \`imagePath\`，直接用原生 \`read_file\` 查看图片，避免在 JSON 中嵌入大型图片。
+- 手机操控（全手机能力 + 用户分层授权）：
+  - 先用 \`galiais mobile status\` 查看 \`capabilities\` 矩阵、\`controlDaemonConnected\`（Root/Shizuku 零子进程常驻 Binder 极速引擎）、\`hostShell\`、驱动状态与权限开关（chroot 自动优先 Root 零手动直启；PRoot 优先 Shizuku → 无障碍 + Android 原生权限）。
+  - 高效组合交互：
+    - 一站式感知：\`galiais mobile observe --json '{"includeUiTree":true,"includeScreenshot":false,"diff":true}'\`（单次返回前台应用、锁屏状态、增量 UI 树含 \`hintText\`/\`stateDescription\`、可选标注截屏与活跃通知数）。
+    - 多步原子编排：\`galiais mobile batch --json '{"steps":[{"action":"app","params":{"operation":"launch","name":"设置"}},{"action":"tap","params":{"text":"网络","waitMs":4000}},{"action":"observe"}]}'\`（最多 15 步，每步仍遵守全部安全策略）。
+    - 智能点击与输入：\`tap\` 支持 \`waitMs\` 等待元素出现、\`scrollIfNotFound:true\` 自动滚动查找、\`hint\` 匹配输入框占位符；\`type\` 支持先按 \`hint\`/\`targetText\`/\`resourceId\`/\`nodeIndex\` 自动聚焦再清空输入并提交。
+    - 异步事件等待：\`sms.wait_otp\` 实时等待新验证码短信/通知到达；\`notification.wait\` 实时等待目标应用新通知。
+  - 视觉与基础交互：\`galiais mobile screenshot | ui-tree | tap --json '{"x":500,"y":800}' | swipe --json '...' | type --json '{"text":"..."}' | key --json '{"key":"back"}'\`
+    - 截图自动落盘至 \`imagePath\`，直接用原生 \`read_file\` 查看图片，避免在 JSON 中嵌入大型图片。
+  - 零手动打开应用与浏览器：\`galiais mobile intent --json '{"operation":"browser","url":"https://example.com"}'\` 或 \`galiais mobile app --json '{"operation":"launch","name":"Chrome","url":"https://..."}'\`（Root/Shizuku 走 \`am start -W\` 后台直启，独立副屏模式也可直接拉起浏览器网页）。
+  - 整机通信、数据与深度系统管理（遵守用户独立开关与高危二次确认）：
+    - 短信：\`galiais mobile sms --json '{"operation":"list|search|threads|otp|wait_otp|mark_read|send|draft",...}'\`
+    - 通讯录：\`galiais mobile contacts --json '{"operation":"list|search|lookup|add|delete",...}'\`
+    - 通话：\`galiais mobile phone --json '{"operation":"state|sim_info|call_log|dial|call|answer|end_call",...}'\`
+    - 日历/闹钟/相册媒体/系统数据：\`galiais mobile data --json '{"operation":"calendar_events|calendar_add|calendar_delete|alarms|media_list|downloads|content_query",...}'\`
+    - 应用深度管理：\`app\` 除启动/安装/卸载/冻结/权限外还支持 \`components\`（导出组件）、\`clear_cache\`、\`battery_whitelist\`、\`standby_bucket\`、\`usage_stats\`、\`memory\`。
+    - 通知/剪贴板/设备/文件：\`device\` 支持遥测/网络/电池/温控/Wi-Fi 扫描与连接/个人热点/蓝牙设备/输入法切换/语音播报 TTS/音量/响铃静音/亮度/勿扰/定位/非安全锁屏唤醒等。
 - 电脑操控：\`galiais pc hosts | screenshot --json '{"hostId":"..."}' | ui-tree --json '...' | shell --json '...' | browser --json '...'\`
 - 工具链/编译：\`galiais toolchain list\` / \`galiais deps scan --cwd .\` / \`galiais compile --json '{"cwd":"."}'\`
 - 安全文件工具：\`galiais file read <path>\` / \`galiais file search --json '...'\`
@@ -1600,7 +1701,7 @@ async function syncSkillSymlinks(registry) {
       if (!dir) continue;
       if (!projectSkillBuckets.has(dir)) projectSkillBuckets.set(dir, {codex: [], claude: [], pi: []});
       const b = projectSkillBuckets.get(dir);
-      if (["codex", "antigravity", "omp", "opencode2"].some(agent => matchesTarget(sk.targets, agent))) b.codex.push({safeId, dirPath: sk.dirPath});
+      if (["codex", "antigravity", "pi", "omp", "opencode2"].some(agent => matchesTarget(sk.targets, agent))) b.codex.push({safeId, dirPath: sk.dirPath});
       if (matchesTarget(sk.targets, "claude")) b.claude.push({safeId, dirPath: sk.dirPath});
       if (matchesTarget(sk.targets, "pi")) b.pi.push({safeId, dirPath: sk.dirPath});
       continue;
@@ -1655,6 +1756,8 @@ export function refreshCodexEnvironment() {
     const {count} = await syncCodexConfigToml(registry, secrets);
     await syncAntigravityMcpConfig(registry, secrets).catch(() => {});
     await syncPiMcpConfigNow({registry, secrets}).catch(() => null);
+    await syncOpenCodeMcpConfig(registry, secrets).catch(() => {});
+    await syncOmpMcpConfig(registry, secrets).catch(() => {});
     return count;
   });
   extensionSyncTail = current.catch(() => {});
@@ -1685,6 +1788,8 @@ async function syncExtensionsNow(payload) {
     webSearch: projectWebSearchConfig(payload),
     previousRegistry,
   }).catch(error => ({count: 0, changed: false, error: error?.message || String(error)}));
+  const openCodeMcpCount = await syncOpenCodeMcpConfig(cleanReg, effectiveSecrets, previousRegistry).catch(() => 0);
+  const ompMcpCount = await syncOmpMcpConfig(cleanReg, effectiveSecrets, previousRegistry).catch(() => 0);
   const skillStats = await syncSkillSymlinks(cleanReg);
   const instrStats = await syncAllInstructions(cleanReg).catch(() => ({}));
   const subagentStats = await syncAllSubagents(cleanReg, previousRegistry).catch(() => ({}));
@@ -1692,6 +1797,7 @@ async function syncExtensionsNow(payload) {
   return {
     ok: true, codexMcpCount, codexConfigChanged, antigravityMcpCount,
     piMcpCount: piMcp.count, piMcpChanged: piMcp.changed, ...(piMcp.error ? {piMcpError: piMcp.error} : {}),
+    openCodeMcpCount, ompMcpCount,
     ...skillStats, ...instrStats, ...subagentStats, ...hookStats,
   };
 }
@@ -1911,7 +2017,7 @@ export async function listDiscoveredSkills({cwd}) {
   const managed = await scanSkillsInDir(SKILLS_DIR, "local");
   const workspace = [];
   if (cwd) {
-    for (const rel of [".agents/skills", ".codex/skills", ".claude/skills", ".pi/skills", "skills"]) {
+    for (const rel of [".agents/skills", ".codex/skills", ".claude/skills", ".pi/skills", ".opencode/skills", ".omp/skills", "skills"]) {
       const found = await scanSkillsInDir(path.join(cwd, rel), "workspace");
       workspace.push(...found);
     }
@@ -2292,10 +2398,12 @@ export async function syncProfileExtensions({baseEngineId, profilePaths, registr
   const registryFile = path.join(extDir, "registry.json");
   const managedFile = path.join(extDir, "managed-mcp.json");
   const [dir, md, config] = {
-    codex:[profilePaths.codexHome,"AGENTS.md","config.toml"],
-    claude:[profilePaths.claudeConfigDir,"CLAUDE.md",".claude.json"],
-    pi:[profilePaths.piAgentDir,"AGENTS.md","mcp.json"],
-    antigravity:[profilePaths.geminiDir,"config/GEMINI.md","config/mcp_config.json"],
+    codex: [profilePaths.codexHome, "AGENTS.md", "config.toml"],
+    claude: [profilePaths.claudeConfigDir, "CLAUDE.md", ".claude.json"],
+    pi: [profilePaths.piAgentDir, "AGENTS.md", "mcp.json"],
+    opencode2: [profilePaths.openCodeConfigDir, "AGENTS.md", "opencode.json"],
+    omp: [profilePaths.ompAgentDir, "AGENTS.md", "mcp.json"],
+    antigravity: [profilePaths.geminiDir, "config/GEMINI.md", "config/mcp_config.json"],
   }[base];
   const file = path.join(dir, config);
   const instructions = path.join(dir, md);
@@ -2358,6 +2466,30 @@ export async function syncProfileExtensions({baseEngineId, profilePaths, registr
     const next = [stripped, lines.join("\n")].filter(Boolean).join("\n\n");
     toml.parse(next);
     await writeAtomic(cfgPath, next ? next + "\n" : "");
+  } else if (base === "opencode2") {
+    const existing = JSON.parse(await read(file, "{}"));
+    const prior = JSON.parse(await read(managedFile, "{}"));
+    const existingMcp = existing.mcp && typeof existing.mcp === "object" && !Array.isArray(existing.mcp) ? existing.mcp : {};
+    for (const obj of [existing, prior, existingMcp.servers ?? {}]) {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("分身扩展配置无效");
+    }
+    const hash = entry => createHash("sha256").update(JSON.stringify(entry)).digest("hex");
+    const mcp = Object.assign(Object.create(null), existingMcp.servers);
+    const managed = Object.create(null);
+    for (const [name, digest] of Object.entries(prior)) {
+      if (Object.hasOwn(mcp, name) && hash(mcp[name]) === digest) delete mcp[name];
+    }
+    for (const s of servers) {
+      const name = String(s.name || s.id || "mcp");
+      if (Object.hasOwn(mcp, name)) continue;
+      const entry = s.url
+        ? {type: "remote", url: s.url, ...(Object.keys(s.headers || {}).length ? {headers: s.headers} : {}), codemode: false}
+        : {type: "local", command: [s.command || "", ...(Array.isArray(s.args) ? s.args.map(String) : [])].filter(Boolean), ...(Object.keys(resolveEnv(s)).length ? {environment: resolveEnv(s)} : {}), codemode: false};
+      mcp[name] = entry;
+      managed[name] = hash(entry);
+    }
+    await writeJsonAtomic(file, {...existing, mcp: {...existingMcp, servers: mcp}});
+    await writeJsonAtomic(managedFile, managed);
   } else {
     const existing = JSON.parse(await read(file,"{}"));
     const prior = JSON.parse(await read(managedFile,"{}"));
@@ -2379,7 +2511,7 @@ export async function syncProfileExtensions({baseEngineId, profilePaths, registr
         ? {[base === "antigravity" ? "serverUrl" : "url"]:s.url, headers:s.headers || {}}
         : {command:s.command || "", args:Array.isArray(s.args) ? s.args : [], env:resolveEnv(s)};
       if (base === "pi") entry.exposure = exposure;
-      if (base === "claude") entry.type = s.url ? (s.transport === "sse" ? "sse" : "http") : "stdio";
+      if (base === "claude" || base === "omp") entry.type = s.url ? (s.transport === "sse" ? "sse" : "http") : "stdio";
       mcp[name] = entry;
       managed[name] = hash(entry);
     }
@@ -2394,9 +2526,11 @@ export async function syncProfileExtensions({baseEngineId, profilePaths, registr
 function baseEngineIdOf(agentId) {
   const id = String(agentId || "").trim().toLowerCase();
   if (id === "codex" || id.startsWith("cx_")) return "codex";
-  if (id === "claude" || id.startsWith("cc_")) return "claude";
+  if (id === "claude" || id.startsWith("cc_") || id.startsWith("cl_")) return "claude";
   if (id === "antigravity" || id.startsWith("ag_")) return "antigravity";
   if (id === "pi" || id.startsWith("pi_")) return "pi";
+  if (id === "opencode2" || id === "opencode" || id.startsWith("oc_")) return "opencode2";
+  if (id === "omp" || id.startsWith("omp_")) return "omp";
   return id;
 }
 
@@ -2515,6 +2649,20 @@ export async function inspectAgentEcosystem({agentId, cwd = "", home = HOME} = {
       nativeRoots.push({dir: path.join(effectiveCwd, ".codex", "skills"), source: "workspace"});
       nativeRoots.push({dir: path.join(effectiveCwd, ".agents", "skills"), source: "workspace"});
     }
+  } else if (base === "opencode2") {
+    nativeRoots.push({dir: path.join(home, ".config", "opencode", "skills"), source: "user"});
+    nativeRoots.push({dir: path.join(home, ".agents", "skills"), source: "user"});
+    if (effectiveCwd) {
+      nativeRoots.push({dir: path.join(effectiveCwd, ".opencode", "skills"), source: "workspace"});
+      nativeRoots.push({dir: path.join(effectiveCwd, ".agents", "skills"), source: "workspace"});
+    }
+  } else if (base === "omp") {
+    nativeRoots.push({dir: path.join(home, ".omp", "agent", "skills"), source: "user"});
+    nativeRoots.push({dir: path.join(home, ".agents", "skills"), source: "user"});
+    if (effectiveCwd) {
+      nativeRoots.push({dir: path.join(effectiveCwd, ".omp", "skills"), source: "workspace"});
+      nativeRoots.push({dir: path.join(effectiveCwd, ".agents", "skills"), source: "workspace"});
+    }
   }
   for (const r of nativeRoots) {
     const found = await scanNativeSkillsDir(r.dir, r.source, seenSkillPaths);
@@ -2556,6 +2704,45 @@ export async function inspectAgentEcosystem({agentId, cwd = "", home = HOME} = {
           enabled: entry.exposure !== "hidden" && entry.disabled !== true,
           exposure: String(entry.exposure || "codemode"),
           source: name.startsWith("galiais_") ? "managed" : pf.source,
+        });
+      }
+    }
+  } else if (base === "opencode2") {
+    const ocFiles = [
+      {file: path.join(home, ".config", "opencode", "opencode.json"), source: "global"},
+      ...(effectiveCwd ? [
+        {file: path.join(effectiveCwd, "opencode.json"), source: "project"},
+        {file: path.join(effectiveCwd, ".opencode", "opencode.json"), source: "project"},
+      ] : []),
+    ];
+    for (const ofile of ocFiles) {
+      const cfg = await readJsonSafe(ofile.file, {});
+      const srvMap = cfg?.mcp?.servers && typeof cfg.mcp.servers === "object" ? cfg.mcp.servers : (cfg?.mcp && typeof cfg.mcp === "object" ? cfg.mcp : {});
+      for (const [name, entry] of Object.entries(srvMap)) {
+        if (!entry || typeof entry !== "object" || name === "timeout" || name === "servers") continue;
+        const cmdStr = Array.isArray(entry.command) ? entry.command.join(" ") : [entry.command, ...(entry.args || [])].filter(Boolean).join(" ");
+        pushMcp(name, {
+          transport: entry.type === "remote" || entry.url ? "http" : "stdio",
+          target: entry.url || cmdStr,
+          enabled: entry.disabled !== true && entry.enabled !== false,
+          source: name.startsWith("galiais_") ? "managed" : ofile.source,
+        });
+      }
+    }
+  } else if (base === "omp") {
+    const ompFiles = [
+      {file: path.join(home, ".omp", "agent", "mcp.json"), source: "global"},
+      ...(effectiveCwd ? [{file: path.join(effectiveCwd, ".omp", "mcp.json"), source: "project"}] : []),
+    ];
+    for (const mf of ompFiles) {
+      const cfg = await readJsonSafe(mf.file, {});
+      for (const [name, entry] of Object.entries(cfg?.mcpServers || {})) {
+        if (!entry || typeof entry !== "object") continue;
+        pushMcp(name, {
+          transport: entry.type === "sse" ? "sse" : (entry.url ? "http" : "stdio"),
+          target: entry.url || [entry.command, ...(entry.args || [])].filter(Boolean).join(" "),
+          enabled: entry.disabled !== true && entry.enabled !== false,
+          source: name.startsWith("galiais_") ? "managed" : mf.source,
         });
       }
     }
