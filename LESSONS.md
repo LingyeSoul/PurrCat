@@ -25,6 +25,14 @@ MiniMax 登录态按真实目录与区域偏好读取并兼容旧路径，Kimi �
 - JVM `PiAndUniversalParityTest.subscriptionQuotaWindowsExposeUsageResetAndExpiry` `AgentProtocolAdaptationTest.rateLimitSummaryFormatsUsedAndRemainingPercent` `ChatInteractionSuiteTest.quotaWindowsRenderUsedAndRemainingAcrossSurfaces`
 - Node `tools/test-agent-hub-configure.mjs`
 
+## MiniMax Code 登录信息有效期显示为 12 小时 access token
+
+2026-12-17 对照本机 MiniMax Code 0.8.8 CLI 与真实凭据复现。`~/.minimax/auth/prod/cn/mcode-public/auth.json` 与 `auth-state.json` 的 `expiresAtMs` 记录约 12 小时 access token 有效期；CLI 在 access token 到期前或收到 401 时向 `https://account.minimax.cn/oauth2/token`（国际区为 `account.minimax.io`，`client_id=mcode-public`、`scope=agent.default`、`audience=agent-backend`）提交 refresh token 自动轮换，登录会话由 refresh token 维持，凭据中没有 refresh token 过期时间。旧实现把 access token 过期时间当作登录有效期展示并据此标记过期，登录约 12 小时后显示「已过期」；`fetchMiniMaxQuota` 也不按 CLI 协议刷新 token，access token 过期后官方额度接口返回 401，额度窗口缺失。
+
+MiniMax 认证状态在 refresh token 存在且 CLI 状态非 expired 时不再输出 access token 过期时间与过期标记，仅在缺少 refresh token 时按 access token 截止时间判定；`fetchMiniMaxQuota` 在 access token 即将过期时按 CLI 协议主动刷新，收到 401 时强制刷新并重试，复用 CLI 的 `auth.lock.lock` 互斥、同进程去重、0600 临时文件原子写回并同步 `auth.json`/`auth-state.json` 的世代号、过期时间与轮换令牌，失败时保留原凭据。回归覆盖过期与新鲜 access token、缺少 refresh token、CLI expired 状态、主动刷新、401 强刷重试、轮换写回权限和失败保护。
+
+- Node `tools/test-agent-hub-configure.mjs`
+
 ## Kimi Code 与 MiniMax Code 选择自定义服务商后仍调用官方订阅
 
 2026-12-16 对照真实 Kimi Code 2.10 与 MiniMax Code 0.8.8 CLI 复现。两个内置清单缺少 `providerBridge` 与 `customProvider` 能力，会话模型抽屉和 Agent 详情不展示自定义服务商；即使应用提交了服务商与模型，Hub 的 ACP 启动逻辑也只给 Pi、OpenCode、OMP 注入网关配置，Kimi 与 MiniMax 进程仍按自身默认配置使用已登录的官方订阅。旧测试只覆盖凭据读取、登录退出与套餐额度，没有从会话创建、模型切换和实际请求入口验证服务商选择。

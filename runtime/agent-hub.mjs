@@ -1394,8 +1394,17 @@ const SUBSCRIPTION_QUOTA_TTL_MS = 60_000;
 const KIMI_OAUTH_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const KIMI_ACCESS_TOKEN_MIN_REFRESH_SECONDS = 300;
 const KIMI_ACCESS_TOKEN_REFRESH_RATIO = 0.5;
+const MINIMAX_OAUTH_HOSTS = Object.freeze({
+  cn: {dev: "https://account.minimax.cn", test: "https://account.minimax.cn", staging: "https://account.minimax.cn", prod: "https://account.minimax.cn"},
+  en: {dev: "https://account.minimax.io", test: "https://account.minimax.io", staging: "https://account.minimax.io", prod: "https://account.minimax.io"},
+});
+const MINIMAX_OAUTH_CLIENT_ID = "mcode-public";
+const MINIMAX_OAUTH_SCOPE = "agent.default";
+const MINIMAX_OAUTH_AUDIENCE = "agent-backend";
+const MINIMAX_ACCESS_TOKEN_MIN_REFRESH_SECONDS = 300;
 const subscriptionQuotaCache = new Map();
 const kimiCredentialRefreshInFlight = new Map();
+const minimaxCredentialRefreshInFlight = new Map();
 
 function cleanOptionalText(value) {
   return typeof value === "string" && value.trim() ? value.trim() : "";
@@ -1882,6 +1891,22 @@ function minimaxRegionLabel(region) {
   return region === "en" ? "MiniMax 国际" : region === "cn" ? "MiniMax 中国" : "MiniMax 套餐";
 }
 
+function minimaxCredentialState(record, state, nowMs = Date.now()) {
+  const accessToken = cleanOptionalText(record?.accessToken);
+  const refreshToken = cleanOptionalText(record?.refreshToken);
+  const accessTokenExpiresAt = parseTimestampMs(record?.expiresAtMs ?? state?.expiresAtMs);
+  const stateStatus = cleanOptionalText(state?.status).toLowerCase();
+  const refreshBackedSession = Boolean(refreshToken) && stateStatus !== "expired";
+  return {
+    accessToken,
+    refreshToken,
+    accessTokenExpiresAt,
+    tokenExpiresAt: refreshBackedSession ? null : accessTokenExpiresAt,
+    tokenExpired: refreshBackedSession ? false : Boolean(accessTokenExpiresAt && accessTokenExpiresAt <= nowMs),
+    credHash: sha256Text(JSON.stringify([accessToken, refreshToken, accessTokenExpiresAt || 0])),
+  };
+}
+
 async function resolveMiniMaxAuthInfo() {
   const candidates = [];
   const directories = minimaxDataDirectories();
@@ -1908,22 +1933,24 @@ async function resolveMiniMaxAuthInfo() {
           const state = await readJsonObjectFile(stateFile);
           const stateStatus = cleanOptionalText(state?.status).toLowerCase();
           if (stateStatus && !["authenticated", "refreshing", "scope_upgrade_required"].includes(stateStatus)) continue;
-          const records = authData.records && typeof authData.records === "object" && !Array.isArray(authData.records)
-            ? Object.values(authData.records).filter(record => record && typeof record === "object" && !Array.isArray(record) && (cleanOptionalText(record.accessToken) || cleanOptionalText(record.refreshToken)))
+          const recordEntries = authData.records && typeof authData.records === "object" && !Array.isArray(authData.records)
+            ? Object.entries(authData.records).filter(([, record]) => record && typeof record === "object" && !Array.isArray(record) && (cleanOptionalText(record.accessToken) || cleanOptionalText(record.refreshToken)))
             : [];
-          if (!records.length) continue;
+          if (!recordEntries.length) continue;
           const expectedGeneration = Number.isInteger(state?.generation) ? state.generation : null;
-          const record = (expectedGeneration !== null ? records.find(item => item.generation === expectedGeneration) : null)
-            || records.slice().sort((a, b) => (Number(b.generation) || 0) - (Number(a.generation) || 0) || (parseTimestampMs(b.expiresAtMs) || 0) - (parseTimestampMs(a.expiresAtMs) || 0))[0];
-          if (!record) continue;
+          const chosenEntry = (expectedGeneration !== null ? recordEntries.find(([, item]) => item.generation === expectedGeneration) : null)
+            || recordEntries.slice().sort((a, b) => (Number(b[1].generation) || 0) - (Number(a[1].generation) || 0) || (parseTimestampMs(b[1].expiresAtMs) || 0) - (parseTimestampMs(a[1].expiresAtMs) || 0))[0];
+          if (!chosenEntry) continue;
+          const [recordKey, record] = chosenEntry;
           const region = MINIMAX_REGIONS.has(state?.region)
             ? state.region
             : (MINIMAX_REGIONS.has(regionEntry.name) ? regionEntry.name : (MINIMAX_REGIONS.has(preferredRegions[build.name]) ? preferredRegions[build.name] : "cn"));
           const buildEnv = MINIMAX_BUILD_ENVS.has(state?.buildEnv)
             ? state.buildEnv
             : (MINIMAX_BUILD_ENVS.has(build.name) ? build.name : "prod");
-          const accessToken = cleanOptionalText(record.accessToken);
-          const refreshToken = cleanOptionalText(record.refreshToken);
+          const session = minimaxCredentialState(record, state);
+          const accessToken = session.accessToken;
+          const refreshToken = session.refreshToken;
           const identity = await readJsonObjectFile(path.join(dataDir, "cli-auth", buildEnv, region, "account-identity.json"));
           const identityMatches = Boolean(
             identity &&
@@ -1938,7 +1965,6 @@ async function resolveMiniMaxAuthInfo() {
           const emailCandidate = identityMatches
             ? cleanOptionalText(identity.userEmail || identity.email)
             : (cleanOptionalText(record.userEmail || record.email) || "");
-          const tokenExpiresAt = parseTimestampMs(record.expiresAtMs ?? state?.expiresAtMs);
           candidates.push({
             agentId: "minimax",
             loggedIn: true,
@@ -1949,11 +1975,16 @@ async function resolveMiniMaxAuthInfo() {
             buildEnv,
             regionLabel: minimaxRegionLabel(region),
             raw: path.relative(dataDir, authFile).split(path.sep).join("/"),
-            tokenExpiresAt,
-            tokenExpired: Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now()),
+            tokenExpiresAt: session.tokenExpiresAt,
+            tokenExpired: session.tokenExpired,
             accessToken,
             refreshToken,
-            credHash: sha256Text(JSON.stringify([record.accessToken || "", record.refreshToken || "", record.expiresAtMs || 0])),
+            accessTokenExpiresAt: session.accessTokenExpiresAt,
+            credHash: session.credHash,
+            credentialFile: authFile,
+            stateFile,
+            recordKey,
+            clientDir,
             order: directoryIndex,
             realAuth: 1,
             preferred: preferredRegions[buildEnv] === region ? 1 : 0,
@@ -1984,7 +2015,10 @@ async function resolveMiniMaxAuthInfo() {
       const regionRaw = siblingScope?.region ?? legacyProjection?.region ?? data?.region;
       const region = regionRaw === "en" ? "en" : regionRaw === "cn" ? "cn" : "cn";
       const buildEnv = MINIMAX_BUILD_ENVS.has(data?.buildEnv) ? data.buildEnv : (MINIMAX_BUILD_ENVS.has(legacyProjection?.buildEnv) ? legacyProjection.buildEnv : "prod");
-      const tokenExpiresAt = parseTimestampMs(legacyAuth.expiresAtMs ?? data?.expiresAtMs);
+      const legacySession = minimaxCredentialState(
+        {accessToken, refreshToken, expiresAtMs: legacyAuth.expiresAtMs ?? data?.expiresAtMs},
+        {status: "authenticated", expiresAtMs: data?.expiresAtMs},
+      );
       const emailCandidate = cleanOptionalText(legacyAuth.userEmail || legacyAuth.email);
       candidates.push({
         agentId: "minimax",
@@ -1996,11 +2030,16 @@ async function resolveMiniMaxAuthInfo() {
         buildEnv,
         regionLabel: minimaxRegionLabel(region),
         raw: path.relative(dataDir, file).split(path.sep).join("/"),
-        tokenExpiresAt,
-        tokenExpired: Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now()),
+        tokenExpiresAt: legacySession.tokenExpiresAt,
+        tokenExpired: legacySession.tokenExpired,
         accessToken,
         refreshToken,
-        credHash: sha256Text(JSON.stringify([accessToken, refreshToken, tokenExpiresAt || 0])),
+        accessTokenExpiresAt: legacySession.accessTokenExpiresAt,
+        credHash: legacySession.credHash,
+        credentialFile: "",
+        stateFile: "",
+        recordKey: "",
+        clientDir: "",
         order: directoryIndex,
         realAuth: 0,
         preferred: 0,
@@ -2033,6 +2072,190 @@ async function resolveMiniMaxAuthInfo() {
     };
   }
   return chosen;
+}
+
+function minimaxAccessTokenNeedsRefresh(info, nowMs = Date.now()) {
+  if (!cleanOptionalText(info?.accessToken)) return true;
+  const expiresAt = info?.accessTokenExpiresAt;
+  if (!expiresAt) return false;
+  return expiresAt - nowMs <= MINIMAX_ACCESS_TOKEN_MIN_REFRESH_SECONDS * 1000;
+}
+
+function applyMiniMaxCredentialSnapshot(info, snapshot) {
+  if (!info || !snapshot) return false;
+  info.accessToken = snapshot.accessToken;
+  info.refreshToken = snapshot.refreshToken;
+  info.accessTokenExpiresAt = snapshot.accessTokenExpiresAt;
+  info.tokenExpiresAt = snapshot.tokenExpiresAt;
+  info.tokenExpired = snapshot.tokenExpired;
+  info.credHash = snapshot.credHash;
+  return true;
+}
+
+async function withMiniMaxRefreshLock(lockPath, fn) {
+  const lockDir = `${lockPath}.lock`;
+  const deadline = Date.now() + 8_000;
+  let acquired = false;
+  while (Date.now() <= deadline) {
+    try {
+      await fs.mkdir(path.dirname(lockPath), {recursive: true, mode: 0o700});
+      const handle = await fs.open(lockPath, "a", 0o600).catch(() => null);
+      if (handle) await handle.close().catch(() => {});
+      await fs.mkdir(lockDir, {mode: 0o700});
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") return null;
+      const stat = await fs.stat(lockDir).catch(() => null);
+      if (!stat) continue;
+      if (Date.now() - stat.mtimeMs > 90_000) {
+        await fs.rm(lockDir, {recursive: true, force: true}).catch(() => {});
+        continue;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  if (!acquired) return null;
+  const touch = setInterval(() => {
+    const now = new Date();
+    fs.utimes(lockDir, now, now).catch(() => {});
+  }, 2_000);
+  touch.unref?.();
+  try {
+    return await fn();
+  } finally {
+    clearInterval(touch);
+    await fs.rm(lockDir, {recursive: true, force: true}).catch(() => {});
+  }
+}
+
+async function requestMiniMaxTokenRefresh(info, refreshToken) {
+  const region = info.region === "en" ? "en" : "cn";
+  const buildEnv = MINIMAX_BUILD_ENVS.has(info.buildEnv) ? info.buildEnv : "prod";
+  const hosts = MINIMAX_OAUTH_HOSTS[region] || MINIMAX_OAUTH_HOSTS.cn;
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+    client_id: MINIMAX_OAUTH_CLIENT_ID,
+    scope: MINIMAX_OAUTH_SCOPE,
+    audience: MINIMAX_OAUTH_AUDIENCE,
+  }).toString();
+  const response = await fetchJsonResponseWithTimeout(`${hosts[buildEnv] || hosts.prod}/oauth2/token`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body,
+  }, 10_000);
+  if (!response.ok || !response.payload) return null;
+  const payload = response.payload;
+  const accessToken = cleanOptionalText(payload.access_token);
+  const nextRefreshToken = cleanOptionalText(payload.refresh_token) || refreshToken;
+  const expiresIn = scalarNumber(payload.expires_in);
+  const tokenType = cleanOptionalText(payload.token_type);
+  const scopeText = cleanOptionalText(payload.scope);
+  const scopes = scopeText ? scopeText.split(/\s+/u).filter(Boolean) : [];
+  if (!accessToken || !nextRefreshToken || !expiresIn || expiresIn <= 0) return null;
+  if (tokenType.toLowerCase() !== "bearer" || !scopes.includes(MINIMAX_OAUTH_SCOPE)) return null;
+  return {accessToken, refreshToken: nextRefreshToken, expiresIn, scopes};
+}
+
+async function performMiniMaxAccessTokenRefresh(info, {force = false, failedAccessToken = ""} = {}) {
+  const credentialFile = cleanOptionalText(info?.credentialFile);
+  const stateFile = cleanOptionalText(info?.stateFile);
+  const recordKey = cleanOptionalText(info?.recordKey);
+  const clientDir = cleanOptionalText(info?.clientDir);
+  if (!credentialFile || !stateFile || !recordKey || !clientDir) return null;
+  return await withMiniMaxRefreshLock(path.join(clientDir, "auth.lock"), async () => {
+    const authData = await readJsonObjectFile(credentialFile);
+    const state = await readJsonObjectFile(stateFile);
+    const record = authData?.records && typeof authData.records === "object" && !Array.isArray(authData.records)
+      ? authData.records[recordKey]
+      : null;
+    if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+    const stateStatus = cleanOptionalText(state?.status).toLowerCase();
+    if (stateStatus === "expired" || (stateStatus && !["authenticated", "refreshing", "scope_upgrade_required"].includes(stateStatus))) return null;
+    const diskSnapshot = minimaxCredentialState(record, state);
+    const failedToken = cleanOptionalText(failedAccessToken);
+    const diskChanged = Boolean(diskSnapshot.accessToken)
+      && diskSnapshot.accessToken !== cleanOptionalText(info.accessToken)
+      && diskSnapshot.accessToken !== failedToken;
+    const diskUsable = diskSnapshot.accessTokenExpiresAt
+      ? diskSnapshot.accessTokenExpiresAt > Date.now() + 1_000
+      : Boolean(diskSnapshot.accessToken);
+    if (diskChanged && diskUsable) return diskSnapshot;
+    if (!force && diskSnapshot.accessToken === cleanOptionalText(info.accessToken) && !minimaxAccessTokenNeedsRefresh({
+      accessToken: diskSnapshot.accessToken,
+      accessTokenExpiresAt: diskSnapshot.accessTokenExpiresAt,
+    })) {
+      return diskSnapshot;
+    }
+    const currentRefresh = diskSnapshot.refreshToken || cleanOptionalText(info.refreshToken);
+    if (!currentRefresh) return null;
+    const refreshed = await requestMiniMaxTokenRefresh(info, currentRefresh);
+    if (!refreshed) return null;
+    const generation = Math.max(
+      Number.isSafeInteger(state?.generation) ? state.generation : 0,
+      Number.isSafeInteger(record.generation) ? record.generation : 0,
+    ) + 1;
+    const expiresAtMs = Date.now() + refreshed.expiresIn * 1000;
+    const nextRecord = {
+      ...record,
+      schemaVersion: record.schemaVersion ?? 1,
+      accessToken: refreshed.accessToken,
+      refreshToken: refreshed.refreshToken,
+      tokenType: "Bearer",
+      clientId: cleanOptionalText(record.clientId) || MINIMAX_OAUTH_CLIENT_ID,
+      scopes: refreshed.scopes.length ? refreshed.scopes : [MINIMAX_OAUTH_SCOPE],
+      audience: cleanOptionalText(record.audience) || MINIMAX_OAUTH_AUDIENCE,
+      expiresAtMs,
+      generation,
+    };
+    const nextAuthData = {
+      ...authData,
+      schemaVersion: authData.schemaVersion ?? 1,
+      records: {...authData.records, [recordKey]: nextRecord},
+    };
+    const nextState = {
+      ...(state && typeof state === "object" && !Array.isArray(state) ? state : {}),
+      schemaVersion: state?.schemaVersion ?? 2,
+      status: "authenticated",
+      storeKind: cleanOptionalText(state?.storeKind) || "file",
+      clientId: cleanOptionalText(state?.clientId) || MINIMAX_OAUTH_CLIENT_ID,
+      scopes: refreshed.scopes.length ? refreshed.scopes : [MINIMAX_OAUTH_SCOPE],
+      audience: cleanOptionalText(state?.audience) || MINIMAX_OAUTH_AUDIENCE,
+      buildEnv: cleanOptionalText(state?.buildEnv) || (MINIMAX_BUILD_ENVS.has(info.buildEnv) ? info.buildEnv : "prod"),
+      region: cleanOptionalText(state?.region) || (MINIMAX_REGIONS.has(info.region) ? info.region : "cn"),
+      generation,
+      expiresAtMs,
+    };
+    delete nextState.refresh;
+    await writeFileAtomicPrivate(credentialFile, JSON.stringify(nextAuthData, null, 2) + "\n");
+    await writeFileAtomicPrivate(stateFile, JSON.stringify(nextState, null, 2) + "\n");
+    return minimaxCredentialState(nextRecord, nextState);
+  });
+}
+
+async function refreshMiniMaxAccessToken(info, options = {}) {
+  if (!info?.loggedIn) return null;
+  const file = cleanOptionalText(info?.credentialFile);
+  if (!file) return null;
+  const existing = minimaxCredentialRefreshInFlight.get(file);
+  if (existing) {
+    const shared = await existing.catch(() => null);
+    if (shared) applyMiniMaxCredentialSnapshot(info, shared);
+    return shared;
+  }
+  const task = performMiniMaxAccessTokenRefresh(info, options).catch(() => null);
+  minimaxCredentialRefreshInFlight.set(file, task);
+  try {
+    const snapshot = await task;
+    if (snapshot) applyMiniMaxCredentialSnapshot(info, snapshot);
+    return snapshot;
+  } finally {
+    if (minimaxCredentialRefreshInFlight.get(file) === task) minimaxCredentialRefreshInFlight.delete(file);
+  }
 }
 
 async function fetchJsonResponseWithTimeout(url, options, timeoutMs) {
@@ -2111,14 +2334,18 @@ async function requestMinimaxJson(pathname, {region, buildEnv, accessToken, user
   const nowMs = Date.now();
   const url = buildMinimaxUrl(pathname, {region, buildEnv, nowMs, userId});
   const headers = minimaxSignedHeaders({accessToken, url, method, body, nowMs});
-  const payload = await fetchJsonWithTimeout(url.toString(), {
+  const response = await fetchJsonResponseWithTimeout(url.toString(), {
     method,
     headers,
     ...(method === "POST" ? {body} : {}),
   }, timeoutMs);
-  if (!payload) throw new Error(`MiniMax ${label} request failed`);
-  assertMinimaxPayload(payload, label);
-  return payload;
+  if (!response.ok || !response.payload) {
+    const error = new Error(`MiniMax ${label} request failed`);
+    error.httpStatus = response.status;
+    throw error;
+  }
+  assertMinimaxPayload(response.payload, label);
+  return response.payload;
 }
 
 function parseMinimaxMembership(payload) {
@@ -2368,21 +2595,40 @@ async function fetchKimiQuota(info) {
 }
 
 async function fetchMiniMaxQuota(info) {
-  if (!info?.loggedIn || !info.accessToken) return null;
+  if (!info?.loggedIn || (!info.accessToken && !info.refreshToken)) return null;
   const region = info.region === "en" ? "en" : "cn";
   const buildEnv = MINIMAX_BUILD_ENVS.has(info.buildEnv) ? info.buildEnv : "prod";
   const regionLabel = minimaxRegionLabel(region);
+  let refreshAttempted = false;
+  if (info.refreshToken && minimaxAccessTokenNeedsRefresh(info)) {
+    refreshAttempted = true;
+    await refreshMiniMaxAccessToken(info);
+  }
+  if (!info.accessToken) return null;
+  const loadIdentity = () => requestMinimaxJson("/v1/api/user/info", {
+    region,
+    buildEnv,
+    accessToken: info.accessToken,
+    method: "GET",
+    label: "account identity",
+  });
   let identity;
   try {
-    identity = await requestMinimaxJson("/v1/api/user/info", {
-      region,
-      buildEnv,
-      accessToken: info.accessToken,
-      method: "GET",
-      label: "account identity",
-    });
-  } catch {
-    identity = null;
+    identity = await loadIdentity();
+  } catch (error) {
+    if (error?.httpStatus === 401 && info.refreshToken && !refreshAttempted) {
+      const failedToken = info.accessToken;
+      refreshAttempted = true;
+      const refreshed = await refreshMiniMaxAccessToken(info, {force: true, failedAccessToken: failedToken});
+      if (!refreshed) return null;
+      try {
+        identity = await loadIdentity();
+      } catch {
+        identity = null;
+      }
+    } else {
+      identity = null;
+    }
   }
   const identityData = identity?.data && typeof identity.data === "object" && !Array.isArray(identity.data) ? identity.data : {};
   const userInfo = identityData.userInfo ?? identityData.user_info ?? identity?.userInfo ?? identity?.user_info ?? {};

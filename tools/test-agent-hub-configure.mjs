@@ -257,7 +257,7 @@ async function subscriptionAuthFlow(home) {
     assert.equal(before[1].loggedIn, true);
     assert.equal(before[1].authMethod, "minimax-oauth");
     assert.equal(before[1].subscriptionType, "MiniMax 国际");
-    assert.equal(before[1].tokenExpiresAt, expiresAtMs);
+    assert.equal(before[1].tokenExpiresAt, null);
     assert.equal(before[1].tokenExpired, false);
     assert.ok(!String(before[1].raw).includes("token-minimax-secret"));
 
@@ -449,7 +449,8 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(mq.email, "dev@example.test");
     assert.equal(mq.tier, "M Plan");
     assert.equal(mq.planExpiresAtMs, planExpiresAtMs);
-    assert.equal(mq.tokenExpiresAt, tokenExpiresAtMs);
+    assert.equal(mq.tokenExpiresAt, null);
+    assert.equal(mq.tokenExpired, false);
     assert.ok(!JSON.stringify(mq).includes("token-minimax-quota"));
     assert.equal(mq.windows.length, 2);
     assert.equal(mq.windows[0].label, "5 小时额度");
@@ -751,6 +752,372 @@ globalThis.fetch = async (input, init = {}) => {
     const statusAfterC = await rpc("agents/authStatus", {agentId: "kimi"});
     assert.equal(statusAfterC.loggedIn, true);
     assert.equal(statusAfterC.tokenExpired, true);
+  }, {
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${pathToFileURL(mockFetchPath).href}`.trim(),
+  });
+}
+
+async function minimaxSessionExpiryFlow(home) {
+  const nowMs = Date.now();
+  const authDir = path.join(home, ".minimax", "auth", "prod", "cn", "mcode-public");
+  const authFile = path.join(authDir, "auth.json");
+  const stateFile = path.join(authDir, "auth-state.json");
+  const recordKey = "com.minimax.mcode.oauth.prod.cn\u0000acct";
+  const writeCredential = async ({accessToken, refreshToken, expiresAtMs, generation = 1, status = "authenticated"}) => {
+    await fs.mkdir(authDir, {recursive: true});
+    await fs.writeFile(stateFile, JSON.stringify({
+      schemaVersion: 2,
+      status,
+      storeKind: "file",
+      clientId: "mcode-public",
+      scopes: ["agent.default"],
+      audience: "agent-backend",
+      buildEnv: "prod",
+      region: "cn",
+      generation,
+      expiresAtMs,
+    }));
+    await fs.writeFile(authFile, JSON.stringify({
+      schemaVersion: 1,
+      records: {
+        [recordKey]: {
+          schemaVersion: 1,
+          accessToken,
+          refreshToken,
+          tokenType: "Bearer",
+          clientId: "mcode-public",
+          scopes: ["agent.default"],
+          audience: "agent-backend",
+          expiresAtMs,
+          generation,
+          loginEpoch: "01234567-89ab-cdef-0123-456789abcdef",
+        },
+      },
+    }));
+  };
+  await withHub(home, async rpc => {
+    const configured = await rpc("hub/configure", {manifests: [
+      subscriptionManifest("minimax", "MiniMax Code", path.join(home, ".local", "bin", "mcode"), "@minimax-ai/code@0.8.8"),
+    ]});
+    assert.deepEqual(configured, {ok: true, count: 1});
+
+    // Real MiniMax access tokens live about 12 hours; the CLI refreshes them with the stored refresh token.
+    await writeCredential({accessToken: "token-minimax-expired", refreshToken: "token-minimax-refresh", expiresAtMs: nowMs - 60_000});
+    const expiredStatus = await rpc("agents/authStatus", {agentId: "minimax"});
+    assert.equal(expiredStatus.loggedIn, true);
+    assert.equal(expiredStatus.tokenExpired, false);
+    assert.equal(expiredStatus.tokenExpiresAt, null);
+    const expiredPool = await rpc("accounts/list", {agentId: "minimax"});
+    assert.equal(expiredPool.pool.live.exists, true);
+    assert.equal(expiredPool.pool.live.tokenExpired, false);
+    assert.equal(expiredPool.pool.live.tokenExpiresAt, null);
+
+    // A fresh 12 hour access token must not be presented as the login session expiry either.
+    await writeCredential({accessToken: "token-minimax-fresh", refreshToken: "token-minimax-refresh", expiresAtMs: nowMs + 12 * 3600 * 1000});
+    const freshStatus = await rpc("agents/authStatus", {agentId: "minimax"});
+    assert.equal(freshStatus.loggedIn, true);
+    assert.equal(freshStatus.tokenExpired, false);
+    assert.equal(freshStatus.tokenExpiresAt, null);
+
+    // Without a refresh token the access token expiry is the only credential deadline.
+    await writeCredential({accessToken: "token-minimax-access-only", refreshToken: "", expiresAtMs: nowMs - 60_000});
+    const accessOnlyStatus = await rpc("agents/authStatus", {agentId: "minimax"});
+    assert.equal(accessOnlyStatus.loggedIn, true);
+    assert.equal(accessOnlyStatus.tokenExpiresAt, nowMs - 60_000);
+    assert.equal(accessOnlyStatus.tokenExpired, true);
+
+    // A revoked CLI session is not reported as logged in.
+    await writeCredential({accessToken: "token-minimax-revoked", refreshToken: "token-minimax-refresh", expiresAtMs: nowMs - 60_000, status: "expired"});
+    const revokedStatus = await rpc("agents/authStatus", {agentId: "minimax"});
+    assert.equal(revokedStatus.loggedIn, false);
+  });
+}
+
+async function minimaxQuotaRefreshFlow(home) {
+  const authDir = path.join(home, ".minimax", "auth", "prod", "cn", "mcode-public");
+  const authFile = path.join(authDir, "auth.json");
+  const stateFile = path.join(authDir, "auth-state.json");
+  const recordKey = "com.minimax.mcode.oauth.prod.cn\u0000acct";
+  const nowMs = Date.now();
+  const oldAccessToken = "minimax-expired-access-token";
+  const oldRefreshToken = "minimax-refresh-token";
+  const newAccessToken = "minimax-rotated-access-token";
+  const newRefreshToken = "minimax-rotated-refresh-token";
+  const staleOpaqueAccess = "minimax-unexpired-but-rejected";
+  const refreshFor401 = "minimax-refresh-for-401";
+  const secondAccessToken = "minimax-rotated-access-token-2";
+  const secondRefreshToken = "minimax-rotated-refresh-token-2";
+  const invalidAccessToken = "minimax-expired-invalid-refresh";
+  const invalidRefreshToken = "minimax-invalid-refresh-token";
+  const planExpiresAtMs = 1_800_000_000_000;
+  const fiveResetMs = 1_799_900_000_000;
+  const weekResetMs = 1_800_100_000_000;
+  const initialExpiresAtMs = nowMs - 60_000;
+  const writeCredential = async ({accessToken, refreshToken, expiresAtMs, generation = 1}) => {
+    await fs.mkdir(authDir, {recursive: true});
+    await fs.writeFile(stateFile, JSON.stringify({
+      schemaVersion: 2,
+      status: "authenticated",
+      storeKind: "file",
+      clientId: "mcode-public",
+      scopes: ["agent.default"],
+      audience: "agent-backend",
+      buildEnv: "prod",
+      region: "cn",
+      generation,
+      expiresAtMs,
+    }), {mode: 0o600});
+    await fs.chmod(stateFile, 0o600);
+    await fs.writeFile(authFile, JSON.stringify({
+      schemaVersion: 1,
+      records: {
+        [recordKey]: {
+          schemaVersion: 1,
+          accessToken,
+          refreshToken,
+          tokenType: "Bearer",
+          clientId: "mcode-public",
+          scopes: ["agent.default"],
+          audience: "agent-backend",
+          expiresAtMs,
+          generation,
+          loginEpoch: "01234567-89ab-cdef-0123-456789abcdef",
+        },
+      },
+    }), {mode: 0o600});
+    await fs.chmod(authFile, 0o600);
+  };
+  await writeCredential({accessToken: oldAccessToken, refreshToken: oldRefreshToken, expiresAtMs: initialExpiresAtMs});
+  const initialCredHash = createHash("sha256")
+    .update(JSON.stringify([oldAccessToken, oldRefreshToken, initialExpiresAtMs]))
+    .digest("hex");
+  const requestLog = path.join(home, "minimax-refresh-log.jsonl");
+  const mockFetchPath = path.join(home, "minimax-refresh-fetch.mjs");
+  const quote = JSON.stringify;
+  await fs.writeFile(mockFetchPath, `
+import {appendFileSync} from "node:fs";
+const logFile = ${quote(requestLog)};
+const reply = (body, status = 200) => new Response(JSON.stringify(body), {
+  status,
+  headers: {"content-type": "application/json"},
+});
+const tokens = {
+  oldRefreshToken: ${quote(oldRefreshToken)},
+  newAccessToken: ${quote(newAccessToken)},
+  newRefreshToken: ${quote(newRefreshToken)},
+  refreshFor401: ${quote(refreshFor401)},
+  secondAccessToken: ${quote(secondAccessToken)},
+  secondRefreshToken: ${quote(secondRefreshToken)},
+  invalidRefreshToken: ${quote(invalidRefreshToken)},
+};
+const planExpiresAtMs = ${planExpiresAtMs};
+const fiveResetMs = ${fiveResetMs};
+const weekResetMs = ${weekResetMs};
+function apiReply(url, token) {
+  if (url.startsWith("https://agent.minimaxi.com/v1/api/user/info?")) {
+    return reply({data: {userInfo: {realUserID: "acct-42", userEmail: "dev@example.test", userName: "Dev"}}});
+  }
+  if (url.startsWith("https://agent.minimaxi.com/matrix/api/v1/user/get_user_extra_info?")) {
+    return reply({data: {workspaces: [{
+      workspace_type: 0,
+      workspace_id: 12345,
+      has_token_plan: true,
+      op_group_id: "grp-minimax",
+      token_plan_tier: "M Plan",
+      token_plan_expires_at: planExpiresAtMs,
+      op_credit_summary: {total_remaining_amount: "12.5"},
+    }]}});
+  }
+  if (url.startsWith("https://agent.minimaxi.com/matrix/api/v1/commerce/get_membership_info?")) {
+    return reply({data: {
+      has_token_plan: true,
+      op_group_id: "grp-minimax",
+      token_plan_tier: "M Plan",
+      token_plan_expires_at: planExpiresAtMs,
+    }});
+  }
+  if (url.startsWith("https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains?")) {
+    const second = token === tokens.secondAccessToken;
+    return reply({
+      base_resp: {status_code: 0},
+      model_remains: [{
+        model_name: "MiniMax-M3",
+        current_interval_status: 1,
+        current_interval_remaining_percent: second ? 75 : 70,
+        current_interval_total_count: 100,
+        current_interval_usage_count: second ? 25 : 30,
+        end_time: fiveResetMs,
+        current_weekly_status: 1,
+        current_weekly_remaining_percent: second ? 50 : 40,
+        current_weekly_total_count: 100,
+        current_weekly_usage_count: second ? 50 : 60,
+        weekly_end_time: weekResetMs,
+      }],
+    });
+  }
+  return reply({error: "unexpected request", url}, 404);
+}
+globalThis.fetch = async (input, init = {}) => {
+  const url = typeof input === "string" ? input : input?.url ?? String(input);
+  const headers = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  const body = typeof init.body === "string" ? init.body : "";
+  appendFileSync(logFile, JSON.stringify({url, method: init.method ?? "GET", headers, body}) + "\\n");
+  if (url === "https://account.minimax.cn/oauth2/token") {
+    const params = new URLSearchParams(body);
+    if (params.get("client_id") !== "mcode-public" || params.get("grant_type") !== "refresh_token"
+      || params.get("scope") !== "agent.default" || params.get("audience") !== "agent-backend") {
+      return reply({error: "invalid_request"}, 400);
+    }
+    const refreshToken = params.get("refresh_token");
+    if (refreshToken === tokens.oldRefreshToken) {
+      return reply({access_token: tokens.newAccessToken, refresh_token: tokens.newRefreshToken, expires_in: 900, scope: "agent.default", token_type: "Bearer"});
+    }
+    if (refreshToken === tokens.refreshFor401) {
+      return reply({access_token: tokens.secondAccessToken, refresh_token: tokens.secondRefreshToken, expires_in: 900, scope: "agent.default", token_type: "Bearer"});
+    }
+    if (refreshToken === tokens.invalidRefreshToken) {
+      return reply({error: "invalid_grant", error_description: "refresh token expired"}, 400);
+    }
+    return reply({error: "invalid_grant"}, 400);
+  }
+  const auth = headers.authorization ?? "";
+  if (url.startsWith("https://agent.minimaxi.com/") || url.startsWith("https://www.minimaxi.com/")) {
+    if (auth === "Bearer " + tokens.newAccessToken || auth === "Bearer " + tokens.secondAccessToken) {
+      return apiReply(url, auth.slice(7));
+    }
+    return reply({error: "unauthorized"}, 401);
+  }
+  return reply({error: "unexpected request", url}, 404);
+};
+`.trimStart());
+  const readLog = async () => {
+    try {
+      const raw = await fs.readFile(requestLog, "utf8");
+      return raw.trim() ? raw.trim().split("\n").map(line => JSON.parse(line)) : [];
+    } catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+  };
+  await withHub(home, async rpc => {
+    const configured = await rpc("hub/configure", {manifests: [
+      subscriptionManifest("minimax", "MiniMax Code", path.join(home, ".local", "bin", "mcode"), "@minimax-ai/code@0.8.8"),
+    ]});
+    assert.deepEqual(configured, {ok: true, count: 1});
+
+    // Phase A: expired access token triggers CLI-protocol refresh and atomic write-back.
+    const beforeA = Date.now();
+    const phaseA = await rpc("accounts/quotaRefresh", {agentId: "minimax", fast: false, force: true});
+    const afterA = Date.now();
+    const mq = phaseA.quotas?.minimax;
+    assert.ok(mq, "MiniMax quota snapshot must be returned after token refresh");
+    assert.equal(mq.fiveHourUsedPercent, 30);
+    assert.equal(mq.weeklyUsedPercent, 60);
+    assert.equal(mq.email, "dev@example.test");
+    assert.equal(mq.tier, "M Plan");
+    assert.equal(mq.planExpiresAtMs, planExpiresAtMs);
+    assert.equal(mq.tokenExpiresAt, null);
+    assert.equal(mq.tokenExpired, false);
+    assert.equal(mq.windows.length, 2);
+    assert.equal(mq.windows[0].label, "5 小时额度");
+    assert.equal(mq.windows[0].resetTime, new Date(fiveResetMs).toISOString());
+    assert.equal(mq.windows[1].label, "7 天额度");
+    assert.equal(mq.windows[1].resetTime, new Date(weekResetMs).toISOString());
+    assert.equal(mq.credHash, phaseA.pools?.minimax?.live?.credHash);
+    assert.notEqual(mq.credHash, initialCredHash);
+    assert.ok(!JSON.stringify(phaseA).includes(newAccessToken));
+    assert.ok(!JSON.stringify(phaseA).includes(newRefreshToken));
+
+    const storedAuthA = JSON.parse(await fs.readFile(authFile, "utf8"));
+    const storedRecordA = storedAuthA.records[recordKey];
+    assert.equal(storedRecordA.accessToken, newAccessToken);
+    assert.equal(storedRecordA.refreshToken, newRefreshToken);
+    assert.equal(storedRecordA.tokenType, "Bearer");
+    assert.equal(storedRecordA.clientId, "mcode-public");
+    assert.deepEqual(storedRecordA.scopes, ["agent.default"]);
+    assert.equal(storedRecordA.audience, "agent-backend");
+    assert.equal(storedRecordA.generation, 2);
+    assert.equal(storedRecordA.loginEpoch, "01234567-89ab-cdef-0123-456789abcdef");
+    assert.ok(storedRecordA.expiresAtMs >= beforeA + 900_000);
+    assert.ok(storedRecordA.expiresAtMs <= afterA + 901_000);
+    const storedStateA = JSON.parse(await fs.readFile(stateFile, "utf8"));
+    assert.equal(storedStateA.status, "authenticated");
+    assert.equal(storedStateA.generation, 2);
+    assert.equal(storedStateA.expiresAtMs, storedRecordA.expiresAtMs);
+    assert.equal(storedStateA.buildEnv, "prod");
+    assert.equal(storedStateA.region, "cn");
+    assert.equal((await fs.stat(authFile)).mode & 0o777, 0o600);
+    assert.equal((await fs.stat(stateFile)).mode & 0o777, 0o600);
+    const authDirNamesA = await fs.readdir(authDir);
+    assert.deepEqual(authDirNamesA.filter(name => name.endsWith(".tmp") || name === "auth.lock.lock"), []);
+    const expectedHashA = createHash("sha256")
+      .update(JSON.stringify([newAccessToken, newRefreshToken, storedRecordA.expiresAtMs]))
+      .digest("hex");
+    assert.equal(mq.credHash, expectedHashA);
+
+    const logA = await readLog();
+    const tokenPostsA = logA.filter(entry => entry.url === "https://account.minimax.cn/oauth2/token");
+    assert.equal(tokenPostsA.length, 1);
+    assert.equal(tokenPostsA[0].method, "POST");
+    assert.ok((tokenPostsA[0].headers["content-type"] ?? "").includes("application/x-www-form-urlencoded"));
+    const tokenBodyA = new URLSearchParams(tokenPostsA[0].body);
+    assert.equal(tokenBodyA.get("client_id"), "mcode-public");
+    assert.equal(tokenBodyA.get("grant_type"), "refresh_token");
+    assert.equal(tokenBodyA.get("refresh_token"), oldRefreshToken);
+    assert.equal(tokenBodyA.get("scope"), "agent.default");
+    assert.equal(tokenBodyA.get("audience"), "agent-backend");
+    assert.equal(logA[0].url, "https://account.minimax.cn/oauth2/token");
+    assert.ok(logA[1].url.startsWith("https://agent.minimaxi.com/v1/api/user/info?"));
+    assert.equal(logA[1].headers.authorization, `Bearer ${newAccessToken}`);
+    assert.ok(logA.filter(entry => entry.url.startsWith("https://agent.minimaxi.com/") || entry.url.startsWith("https://www.minimaxi.com/"))
+      .every(entry => entry.headers.authorization === `Bearer ${newAccessToken}`));
+
+    const statusAfterA = await rpc("agents/authStatus", {agentId: "minimax"});
+    assert.equal(statusAfterA.loggedIn, true);
+    assert.equal(statusAfterA.tokenExpired, false);
+    assert.equal(statusAfterA.tokenExpiresAt, null);
+
+    // Phase B: opaque unexpired access token rejected with 401 triggers forced refresh and retry.
+    await writeCredential({accessToken: staleOpaqueAccess, refreshToken: refreshFor401, expiresAtMs: nowMs + 3600_000});
+    const phaseBStart = (await readLog()).length;
+    const phaseB = await rpc("accounts/quotaRefresh", {agentId: "minimax", fast: false, force: true});
+    const bq = phaseB.quotas?.minimax;
+    assert.ok(bq);
+    assert.equal(bq.fiveHourUsedPercent, 25);
+    assert.equal(bq.weeklyUsedPercent, 50);
+    assert.equal(bq.tokenExpiresAt, null);
+    assert.equal(bq.tokenExpired, false);
+    assert.equal(bq.credHash, phaseB.pools?.minimax?.live?.credHash);
+    const storedAuthB = JSON.parse(await fs.readFile(authFile, "utf8"));
+    const storedRecordB = storedAuthB.records[recordKey];
+    assert.equal(storedRecordB.accessToken, secondAccessToken);
+    assert.equal(storedRecordB.refreshToken, secondRefreshToken);
+    assert.equal((await fs.stat(authFile)).mode & 0o777, 0o600);
+    const logB = (await readLog()).slice(phaseBStart);
+    assert.ok(logB[0].url.startsWith("https://agent.minimaxi.com/v1/api/user/info?"));
+    assert.equal(logB[0].headers.authorization, `Bearer ${staleOpaqueAccess}`);
+    assert.equal(logB[1].url, "https://account.minimax.cn/oauth2/token");
+    assert.equal(new URLSearchParams(logB[1].body).get("refresh_token"), refreshFor401);
+    assert.ok(logB[2].url.startsWith("https://agent.minimaxi.com/v1/api/user/info?"));
+    assert.equal(logB[2].headers.authorization, `Bearer ${secondAccessToken}`);
+
+    // Phase C: invalid refresh must leave both credential files untouched.
+    await writeCredential({accessToken: invalidAccessToken, refreshToken: invalidRefreshToken, expiresAtMs: nowMs - 60_000});
+    const beforeAuthC = await fs.readFile(authFile, "utf8");
+    const beforeStateC = await fs.readFile(stateFile, "utf8");
+    const phaseCStart = (await readLog()).length;
+    const phaseC = await rpc("accounts/quotaRefresh", {agentId: "minimax", fast: false, force: true});
+    const cq = phaseC.quotas?.minimax;
+    assert.ok(cq);
+    assert.ok(!Array.isArray(cq.windows) || cq.windows.length === 0);
+    assert.equal(cq.fiveHourUsedPercent ?? null, null);
+    assert.equal(await fs.readFile(authFile, "utf8"), beforeAuthC);
+    assert.equal(await fs.readFile(stateFile, "utf8"), beforeStateC);
+    assert.equal((await fs.stat(authFile)).mode & 0o777, 0o600);
+    assert.equal((await fs.stat(stateFile)).mode & 0o777, 0o600);
+    const logC = (await readLog()).slice(phaseCStart);
+    assert.equal(logC.filter(entry => entry.url === "https://account.minimax.cn/oauth2/token").length, 1);
+    assert.equal(new URLSearchParams(logC.find(entry => entry.url === "https://account.minimax.cn/oauth2/token").body).get("refresh_token"), invalidRefreshToken);
   }, {
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${pathToFileURL(mockFetchPath).href}`.trim(),
   });
@@ -1061,6 +1428,8 @@ const fifth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"))
 const sixth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 const seventh = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 const eighth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
+const ninth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
+const tenth = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-hub-configure-"));
 try {
   await uninstalledConfiguration(first);
   await installedConfiguration(second);
@@ -1070,6 +1439,8 @@ try {
   await kimiSessionExpiryFlow(sixth);
   await kimiQuotaRefreshFlow(seventh);
   await providerRoutingFlow(eighth);
+  await minimaxSessionExpiryFlow(ninth);
+  await minimaxQuotaRefreshFlow(tenth);
   console.log("AGENT_HUB_CONFIGURE_TESTS_PASSED");
 } finally {
   await fs.rm(first, {recursive: true, force: true});
@@ -1080,4 +1451,6 @@ try {
   await fs.rm(sixth, {recursive: true, force: true});
   await fs.rm(seventh, {recursive: true, force: true});
   await fs.rm(eighth, {recursive: true, force: true});
+  await fs.rm(ninth, {recursive: true, force: true});
+  await fs.rm(tenth, {recursive: true, force: true});
 }
