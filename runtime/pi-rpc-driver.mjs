@@ -189,8 +189,9 @@ function normalizedUsage(usage) {
   };
 }
 
-function wireModelId(model) {
+function wireModelId(model, gatewayProviderKey = null) {
   if (!model || typeof model !== "object" || !model.id) return null;
+  if (gatewayProviderKey && model.provider === gatewayProviderKey) return String(model.id);
   return model.provider ? `${model.provider}/${model.id}` : String(model.id);
 }
 
@@ -563,7 +564,7 @@ export class PiRpcDriver {
     const raw = Array.isArray(modelsData?.models) ? modelsData.models : [];
     this._availableModels = raw;
     this.availableModels = raw.map(model => ({
-      modelId: wireModelId(model) || String(model.id || ""),
+      modelId: wireModelId(model, this.gatewayProviderKey) || String(model.id || ""),
       rawId: String(model.id || ""),
       provider: String(model.provider || ""),
       name: String(model.name || model.id || ""),
@@ -1256,7 +1257,7 @@ export class PiRpcDriver {
   currentModelId() {
     const model = this.stateSnapshot?.model || this._state?.model;
     if (!model) return null;
-    return wireModelId(model);
+    return wireModelId(model, this.gatewayProviderKey);
   }
 
   async sessionMeta(stateOverride = null) {
@@ -1397,7 +1398,7 @@ export class PiRpcDriver {
     }
     const configOptions = this.getConfigOptions();
     this.emit({sessionUpdate: "config_option_update", configOptions});
-    return {model, modelId: wireModelId(model), configOptions};
+    return {model, modelId: wireModelId(model, this.gatewayProviderKey), configOptions};
   }
 
   async abortRetry() {

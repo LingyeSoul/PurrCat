@@ -4,6 +4,15 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 自定义服务商仅启用 max 档位时会话 UI 显示多档且缺少 Max
+
+2026-12-18 复现。Pi 网关会话新建时 Hub 把 Pi RPC 的网关模型线名 `galiais/<model>` 直接写入会话状态，未映射回应用侧模型 ID；同时 `CustomProvider` 的 `modelEfforts`/`modelMap` 查询只做大小写敏感的精确键匹配，不识别网关前缀、通配符别名或反向别名。供应商仅配置 `max` 时，会话 UI 的模型 ID 无法命中显式档位，退回 Agent 上报的 `off/low/medium/high/xhigh` 或协议默认 `low/medium/high/xhigh`，出现多个档位、最高档为“极高”且没有 Max。旧测试只覆盖无前缀模型 ID 和 Pi 模型配置落盘，没有覆盖会话状态模型 ID 的往返和会话 UI 档位选择。
+
+Pi RPC 在网关模式下统一暴露应用侧模型 ID，Agent Hub 对 Pi 的模型、配置项和会话读取使用网关前缀双向映射；`CustomProvider` 对网关前缀、别名映射（含通配符与大小写）、反向别名统一解析显式模型能力，会话 UI 档位计算改为共用纯函数。回归覆盖显式 max 下各引擎会话 UI 排除 Agent 多档上报、无显式配置时的原有回退、前缀/别名/通配符/大小写模型 ID，以及 Pi 网关 RPC 模型 ID。
+
+- JVM `ProviderModelEffortsTest.gatewayPrefixedModelIdsKeepExplicitMaxEffort` `ProviderModelEffortsTest.explicitEffortsResolveMappedAliasesCaseAndWildcards` `ProviderModelEffortsTest.sessionUiShowsOnlyExplicitMaxInsteadOfAgentReportedTiers`
+- Node `tools/test-pi-rpc-driver.mjs`
+
 ## 容器时区补丁未生效且失败时假报同步
 
 2026-12-16 检查 ffebcc0 与当前容器复现。提交只新增 runtime/prepare-timezone.sh，未登记到 runtime/components.json 的 runtimeFiles，装配与启动脚本都没有调用；离线安装工具包与基础 rootfs 也没有 tzdata，脚本只能输出主机时区后退出 0。失败路径仍把主机时区写到 stdout，警告却声称回退 UTC；has_zone 用 -L 把悬空符号链接视为存在，zoneinfo 为悬空链接时同样假报成功。旧测试未覆盖清单注册、装配调用和失败分支。

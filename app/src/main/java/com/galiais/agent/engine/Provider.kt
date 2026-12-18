@@ -238,19 +238,106 @@ data class CustomProvider(
     val balanceConfig: ProviderBalanceConfig = ProviderBalanceConfig(),
     val modelProtocols: Map<String, String> = emptyMap(),
 ) {
-    fun hasExplicitEfforts(model: String): Boolean =
-        modelEfforts.containsKey(model) || modelMap[model]?.let { modelEfforts.containsKey(it) } == true
+    /** Split gateway-qualified, prefixed and case-varied ids into lookup candidates while keeping the raw id first. */
+    private fun modelIdCandidates(model: String): List<String> {
+        val out = linkedSetOf<String>()
+        fun put(value: String) {
+            val clean = value.trim()
+            if (clean.isNotEmpty()) out += clean
+        }
+        put(model)
+        var cursor = 0
+        while (cursor < out.size) {
+            val raw = out.elementAt(cursor++)
+            if (raw.startsWith("custom_provider:")) put(raw.removePrefix("custom_provider:"))
+            if (raw.startsWith("galiais/")) put(raw.removePrefix("galiais/"))
+            if (raw.startsWith("solbraid-")) {
+                val slash = raw.indexOf('/')
+                if (slash > 0) put(raw.substring(slash + 1))
+            }
+            val stripped = raw.replace(Regex("\\[\\d+(?:\\.\\d+)?[km]\\]$", RegexOption.IGNORE_CASE), "").trim()
+            if (stripped != raw) put(stripped)
+        }
+        return out.toList()
+    }
 
-    fun hasExplicitServiceTiers(model: String): Boolean =
-        modelServiceTiers.containsKey(model) || modelMap[model]?.let { modelServiceTiers.containsKey(it) } == true
+    private fun wildcardMatches(pattern: String, value: String): Boolean {
+        val regex = buildString {
+            append('^')
+            for (ch in pattern) {
+                when (ch) {
+                    '*' -> append(".*")
+                    '.', '\\', '+', '?', '^', '$', '(', ')', '[', ']', '{', '}', '|' -> {
+                        append('\\')
+                        append(ch)
+                    }
+                    else -> append(ch)
+                }
+            }
+            append('$')
+        }
+        return Regex(regex, RegexOption.IGNORE_CASE).matches(value)
+    }
 
-    fun hasExplicitCapability(model: String): Boolean =
-        modelCapabilities.containsKey(model) || modelMap[model]?.let { modelCapabilities.containsKey(it) } == true
+    private fun modelMapTarget(candidate: String): String? {
+        modelMap[candidate]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        modelMap.entries.firstOrNull { it.key.trim().equals(candidate, ignoreCase = true) }
+            ?.let { return it.value.trim().takeIf(String::isNotEmpty) }
+        modelMap.entries.firstOrNull { entry ->
+            val pattern = entry.key.trim()
+            pattern != "*" && pattern.contains('*') && wildcardMatches(pattern, candidate)
+        }?.let { return it.value.trim().takeIf(String::isNotEmpty) }
+        return modelMap["*"]?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun canonicalModelId(model: String): String {
+        for (candidate in modelIdCandidates(model)) {
+            models.firstOrNull { it == candidate }?.let { return it }
+            models.firstOrNull { it.equals(candidate, ignoreCase = true) }?.let { return it }
+        }
+        return modelIdCandidates(model).firstOrNull { candidate ->
+            modelMap.keys.any { it.trim().equals(candidate, ignoreCase = true) }
+        } ?: model.trim()
+    }
+
+    private fun <T> explicitEntry(map: Map<String, T>, model: String): Pair<String, T>? {
+        if (map.containsKey(model)) return model to map.getValue(model)
+        val candidates = modelIdCandidates(model)
+        for (candidate in candidates) {
+            if (map.containsKey(candidate)) return candidate to map.getValue(candidate)
+            map.keys.firstOrNull { it.equals(candidate, ignoreCase = true) }?.let { return it to map.getValue(it) }
+        }
+        for (candidate in candidates) {
+            val canonical = models.firstOrNull { it == candidate } ?: models.firstOrNull { it.equals(candidate, true) }
+            for (key in listOfNotNull(candidate, canonical)) {
+                val target = modelMapTarget(key) ?: continue
+                if (map.containsKey(target)) return target to map.getValue(target)
+                map.keys.firstOrNull { it.equals(target, ignoreCase = true) }?.let { return it to map.getValue(it) }
+            }
+            for ((alias, target) in modelMap) {
+                if (!target.equals(candidate, ignoreCase = true)) continue
+                if (map.containsKey(alias)) return alias to map.getValue(alias)
+                map.keys.firstOrNull { it.equals(alias, ignoreCase = true) }?.let { return it to map.getValue(it) }
+            }
+        }
+        return null
+    }
+
+    fun explicitEffortsFor(model: String): List<String>? = explicitEntry(modelEfforts, model)?.second
+
+    fun explicitEffortsKey(model: String): String? = explicitEntry(modelEfforts, model)?.first
+
+    fun hasExplicitEfforts(model: String): Boolean = explicitEntry(modelEfforts, model) != null
+
+    fun hasExplicitServiceTiers(model: String): Boolean = explicitEntry(modelServiceTiers, model) != null
+
+    fun hasExplicitCapability(model: String): Boolean = explicitEntry(modelCapabilities, model) != null
 
     /** Explicit edits first, then the alias target, then offline inference from the model id. */
     fun capabilityFor(model: String): ModelCapability {
-        val target = modelMap[model] ?: model
-        val explicit = modelCapabilities[model] ?: modelCapabilities[target]
+        val canonical = canonicalModelId(model)
+        val target = modelMapTarget(canonical) ?: canonical
+        val explicit = explicitEntry(modelCapabilities, model)?.second
         val inferred = inferModelCapability(target)
         return explicit?.mergedWith(inferred) ?: inferred
     }
@@ -266,7 +353,7 @@ data class CustomProvider(
         reported: List<String>? = null,
         extraCustomEfforts: List<String> = emptyList(),
     ): List<String> {
-        val explicit = modelEfforts[model] ?: modelMap[model]?.let { modelEfforts[it] }
+        val explicit = explicitEffortsFor(model)
         if (explicit != null) return explicit
         val base = reported ?: when (protocol) {
             ProviderProtocol.OPENAI_RESPONSES -> listOf("low", "medium", "high", "xhigh", "max", "ultra")
@@ -284,7 +371,7 @@ data class CustomProvider(
         reported: List<ServiceTierOption>? = null,
         extraCustomTiers: List<String> = emptyList(),
     ): List<ServiceTierOption> {
-        val explicit = modelServiceTiers[model] ?: modelMap[model]?.let { modelServiceTiers[it] }
+        val explicit = explicitEntry(modelServiceTiers, model)?.second
         if (explicit != null) {
             val reportedById = reported.orEmpty().associateBy { it.id }
             return explicit.mapNotNull(::normalizeModelOptionToken).distinct().map { id ->
@@ -312,15 +399,16 @@ data class CustomProvider(
         extraCustomEfforts: List<String> = emptyList(),
         extraCustomTiers: List<String> = emptyList(),
     ): ModelOption {
-        val target = modelMap[model] ?: model
-        val native = catalog.selectedModel(model) ?: catalog.selectedModel(target)
-        val explicit = modelCapabilities[model] ?: modelMap[model]?.let { modelCapabilities[it] }
+        val canonical = canonicalModelId(model)
+        val target = modelMapTarget(canonical) ?: canonical
+        val native = catalog.selectedModel(model) ?: catalog.selectedModel(canonical) ?: catalog.selectedModel(target)
+        val explicit = explicitEntry(modelCapabilities, model)?.second
         val capability = capabilityFor(model)
         val efforts = reasoningEffortsFor(model, native?.reasoningEfforts(), extraCustomEfforts)
         val tiers = serviceTiersFor(model, native?.serviceTiers, extraCustomTiers)
         return (native ?: ModelOption(model, model, name)).copy(
             id = model,
-            resolvedModel = if (target != model) target else native?.resolvedModel,
+            resolvedModel = if (target != canonical) target else native?.resolvedModel,
             efforts = efforts,
             defaultEffort = native?.defaultEffort?.takeIf { it in efforts },
             serviceTiers = tiers,

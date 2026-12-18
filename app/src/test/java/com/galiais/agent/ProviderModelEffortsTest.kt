@@ -8,7 +8,9 @@ import com.galiais.agent.engine.ServiceTierOption
 import com.galiais.agent.engine.mergeReasoningEfforts
 import com.galiais.agent.engine.mergeServiceTiers
 import com.galiais.agent.engine.normalizeModelOptionToken
+import com.galiais.agent.engine.reasoningEfforts
 import com.galiais.agent.engine.serviceTierDisplayName
+import com.galiais.agent.ui.resolveConversationBaseEfforts
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -127,5 +129,86 @@ class ProviderModelEffortsTest {
 
         val openAi = provider(ProviderProtocol.OPENAI_RESPONSES)
         assertEquals(listOf("priority", "ultrafast", "flex"), openAi.serviceTiersFor("gpt-6.2-astra").map { it.id })
+    }
+
+    @Test fun gatewayPrefixedModelIdsKeepExplicitMaxEffort() {
+        val custom = provider(ProviderProtocol.OPENAI_CHAT).copy(
+            models = listOf("gpt-6.1-sol"),
+            modelEfforts = mapOf("gpt-6.1-sol" to listOf("max")),
+        )
+        val reported = ModelOption("gpt-6.1-sol", "GPT 6.1 Sol", efforts = listOf("low", "medium", "high", "xhigh"))
+        for (id in listOf(
+            "gpt-6.1-sol",
+            "galiais/gpt-6.1-sol",
+            "solbraid-test/gpt-6.1-sol",
+            "custom_provider:solbraid-test/gpt-6.1-sol",
+        )) {
+            assertTrue("Explicit efforts must resolve for $id", custom.hasExplicitEfforts(id))
+            assertEquals("Explicit efforts must override protocol defaults for $id", listOf("max"), custom.reasoningEffortsFor(id))
+            assertEquals("Model option must keep explicit efforts for $id", listOf("max"), custom.modelOption(id, listOf(reported)).reasoningEfforts())
+            assertTrue("Capability lookup must resolve $id", custom.capabilityFor(id).inputTypes.contains("text"))
+        }
+    }
+
+    @Test fun explicitEffortsResolveMappedAliasesCaseAndWildcards() {
+        val aliasOnly = provider(ProviderProtocol.OPENAI_CHAT).copy(
+            models = listOf("alias"),
+            modelMap = mapOf("alias" to "upstream"),
+            modelEfforts = mapOf("alias" to listOf("max")),
+        )
+        assertTrue(aliasOnly.hasExplicitEfforts("upstream"))
+        assertEquals(listOf("max"), aliasOnly.reasoningEffortsFor("upstream"))
+
+        val wildcard = provider(ProviderProtocol.OPENAI_CHAT).copy(
+            models = listOf("gpt-6.1-sol"),
+            modelMap = mapOf("gpt-*" to "upstream"),
+            modelEfforts = mapOf("upstream" to listOf("max")),
+        )
+        assertTrue(wildcard.hasExplicitEfforts("gpt-6.1-sol"))
+        assertEquals(listOf("max"), wildcard.reasoningEffortsFor("gpt-6.1-sol"))
+
+        val mixedCase = provider(ProviderProtocol.OPENAI_CHAT).copy(
+            models = listOf("mixed-model"),
+            modelEfforts = mapOf("mixed-model" to listOf("max")),
+        )
+        assertTrue(mixedCase.hasExplicitEfforts("MIXED-MODEL"))
+        assertEquals(listOf("max"), mixedCase.reasoningEffortsFor("Mixed-Model"))
+    }
+
+    @Test fun sessionUiShowsOnlyExplicitMaxInsteadOfAgentReportedTiers() {
+        val custom = provider(ProviderProtocol.OPENAI_CHAT).copy(
+            models = listOf("gpt-6.1-sol"),
+            modelEfforts = mapOf("gpt-6.1-sol" to listOf("max")),
+        )
+        val agentLevels = listOf("off", "low", "medium", "high", "xhigh")
+        for (modelId in listOf("gpt-6.1-sol", "galiais/gpt-6.1-sol", "solbraid-test/gpt-6.1-sol", "custom_provider:solbraid-test/gpt-6.1-sol")) {
+            for ((builtin, isAgy, hasThought) in listOf(
+                Triple(false, false, true),
+                Triple(true, false, false),
+                Triple(false, true, true),
+            )) {
+                val efforts = resolveConversationBaseEfforts(
+                    customProvider = custom,
+                    builtin = builtin,
+                    isAgy = isAgy,
+                    hasThoughtOption = hasThought,
+                    acpEfforts = agentLevels,
+                    modelId = modelId,
+                    model = ModelOption("gpt-6.1-sol", "GPT 6.1 Sol", efforts = listOf("low", "medium", "high", "xhigh")),
+                )
+                assertEquals("model=$modelId builtin=$builtin isAgy=$isAgy", listOf("max"), efforts)
+            }
+        }
+
+        val noExplicit = provider(ProviderProtocol.OPENAI_CHAT).copy(models = listOf("custom-model"))
+        assertEquals(
+            agentLevels,
+            resolveConversationBaseEfforts(noExplicit, builtin = false, isAgy = false, hasThoughtOption = true,
+                acpEfforts = agentLevels, modelId = "custom-model", model = null),
+        )
+        assertTrue(
+            resolveConversationBaseEfforts(noExplicit, builtin = false, isAgy = false, hasThoughtOption = true,
+                acpEfforts = listOf("off"), modelId = "custom-model", model = null).isEmpty(),
+        )
     }
 }

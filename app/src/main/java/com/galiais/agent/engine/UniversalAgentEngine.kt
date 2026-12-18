@@ -899,10 +899,9 @@ class AgentHubController(val repo: ConversationRepository) {
         }
         val efforts = JSONObject().apply {
             modelIds.forEach { m ->
-                val target = p.modelMap[m] ?: m
-                val explicit = p.modelEfforts[m] ?: p.modelEfforts[target]
+                val explicit = p.explicitEffortsFor(m)
                 val resolved = when {
-                    p.modelEfforts.containsKey(m) || p.modelEfforts.containsKey(target) -> explicit.orEmpty()
+                    explicit != null -> explicit
                     p.capabilityFor(m).supportsReasoning == true ->
                         p.reasoningEffortsFor(m, extraCustomEfforts = settings.state.value.customReasoningEfforts)
                     else -> emptyList()

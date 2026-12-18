@@ -9,10 +9,16 @@ import {inspectAgentEcosystem, normalizeManagedSkillFrontmatter, parseSkillFront
 
 const MOCK_CHILD_SOURCE = `
 let buf = Buffer.alloc(0);
+const argValue = name => {
+  const index = process.argv.indexOf(name);
+  return index >= 0 ? process.argv[index + 1] : null;
+};
+const argProvider = argValue("--provider") || "openai";
+const argModel = argValue("--model") || "gpt-5";
 let state = {
   sessionId: "pi-sess-1",
   sessionFile: "/tmp/pi-sess-1.jsonl",
-  model: {provider: "openai", id: "gpt-5", name: "GPT-5", contextWindow: 200000},
+  model: {provider: argProvider, id: argModel, name: argModel, contextWindow: 200000},
   thinkingLevel: "medium",
   steeringMode: "one-at-a-time",
   followUpMode: "one-at-a-time",
@@ -30,7 +36,7 @@ function handle(cmd) {
       return send({type: "response", id, command: cmd.type, success: true, data: state});
     case "get_available_models":
       return send({type: "response", id, command: cmd.type, success: true, data: {models: [
-        {provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true, contextWindow: 200000},
+        {provider: argProvider, id: argModel, name: argModel, reasoning: true, contextWindow: 200000},
         {provider: "anthropic", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", reasoning: true, contextWindow: 200000},
       ]}});
     case "get_available_thinking_levels":
@@ -183,6 +189,22 @@ async function runTests() {
   const linkedSettings = await fs.readFile(path.join(prepared.overlayDir, "settings.json"), "utf8");
   assert.equal(linkedSettings, '{"theme":"dark"}');
 
+  const limitedPrepared = await preparePiGatewayAgentDir({
+    baseAgentDir,
+    overlayDir: path.join(tmpDir, "overlay-pi-agent-max-only"),
+    providerInfo: {
+      id: "relay", name: "Max Only", models: ["max-only"],
+      modelEfforts: {"max-only": ["max"]},
+    },
+    gatewayConfig: {port: 49999, token: secretToken},
+    sessionId: "s-max",
+    modelId: "max-only",
+  });
+  const limitedModels = JSON.parse(await fs.readFile(path.join(limitedPrepared.overlayDir, "models.json"), "utf8"));
+  const limitedEntry = limitedModels.providers.galiais.models.find(model => model.id === "max-only");
+  assert.equal(limitedEntry.thinkingLevelMap.max, "max");
+  assert.equal(limitedEntry.thinkingLevelMap.xhigh, null, "Models configured with only max must keep xhigh unavailable");
+
   // 2. 冗余 cd 剥离 + 受管 Pi 扩展在 tool_call 阶段改写命令
   const workdir = path.join(tmpDir, "workspace");
   await fs.mkdir(workdir, {recursive: true});
@@ -305,6 +327,31 @@ async function runTests() {
   assert.equal(bash2.output, "ran:pwd:silent");
 
   await driver.close();
+
+  // 7b. 网关模式下 Pi 的模型 ID 保持应用侧形态，不暴露 galiais/ 前缀
+  const gatewayDriver = new PiRpcDriver({
+    agentId: "pi",
+    manifest: {launch: {command: process.execPath, args: [mockScript]}},
+    env: {...process.env, PI_CODING_AGENT_DIR: path.join(tmpDir, "gateway-pi-agent")},
+    cwd: tmpDir,
+    sessionId: "sol-pi-gw-1",
+    providerInfo: {
+      id: "relay", name: "Relay", protocol: "openai_chat",
+      models: ["max-only"], model: "max-only",
+      modelEfforts: {"max-only": ["max"]},
+    },
+    gatewayConfig: {port: 18080, token: secretToken},
+    onEvent: () => {},
+  });
+  await gatewayDriver.start();
+  assert.equal(gatewayDriver.currentModelId(), "max-only", "Pi gateway mode must expose the app-facing model id");
+  const gatewayModelOption = gatewayDriver.getConfigOptions().find(option => option.id === "model");
+  assert.equal(gatewayModelOption.currentValue, "max-only");
+  assert.deepEqual(gatewayModelOption.options.map(option => option.value), ["max-only", "anthropic/claude-sonnet-4-6"]);
+  const gatewaySet = await gatewayDriver.setModel("sol-pi-gw-1", "galiais/max-only");
+  assert.equal(gatewaySet.modelId, "max-only");
+  assert.equal(gatewayDriver.currentModelId(), "max-only");
+  gatewayDriver.close();
 
   // 8. 验证 ACP 形状兼容层（agent-hub 以会话方式驱动 Pi）
   const acpEvents = [];

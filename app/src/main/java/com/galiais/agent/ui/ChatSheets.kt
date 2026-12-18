@@ -671,6 +671,38 @@ internal fun ModelOptionGroup(
     }
 }
 
+/** Resolve session-level reasoning tiers; provider-declared tiers win over agent defaults regardless of wire model prefix. */
+internal fun resolveConversationBaseEfforts(
+    customProvider: CustomProvider?,
+    builtin: Boolean,
+    isAgy: Boolean,
+    hasThoughtOption: Boolean,
+    acpEfforts: List<String>,
+    modelId: String,
+    model: ModelOption?,
+    extraCustomEfforts: List<String> = emptyList(),
+    extraCustomTiers: List<String> = emptyList(),
+): List<String> {
+    val acpMaterialEfforts = acpEfforts.takeUnless {
+        it.size == 1 && it.first().equals("off", ignoreCase = true)
+    }.orEmpty()
+    val providerEfforts = customProvider?.modelOption(
+        modelId,
+        listOfNotNull(model),
+        extraCustomEfforts = extraCustomEfforts,
+        extraCustomTiers = extraCustomTiers,
+    )?.reasoningEfforts().orEmpty()
+    return when {
+        customProvider != null && !isAgy && customProvider.hasExplicitEfforts(modelId) -> providerEfforts
+        customProvider != null && !isAgy && hasThoughtOption -> acpMaterialEfforts
+        customProvider != null -> providerEfforts
+        builtin -> model?.reasoningEfforts().orEmpty()
+        isAgy -> model?.efforts.orEmpty().ifEmpty { acpEfforts }
+        acpEfforts.isNotEmpty() -> acpEfforts
+        else -> model?.efforts.orEmpty()
+    }
+}
+
 @Composable
 fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, state: ConversationState?, model: ModelOption?, compact: Boolean = false) {
     val settings by app.settings.state.collectAsState()
@@ -688,21 +720,17 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     val acpMaterialEfforts = acpEfforts.takeUnless {
         it.size == 1 && it.first().equals("off", ignoreCase = true)
     }.orEmpty()
-    val providerEfforts = customProvider?.modelOption(
-        modelId,
-        listOfNotNull(model),
+    val baseEfforts = resolveConversationBaseEfforts(
+        customProvider = customProvider,
+        builtin = builtin,
+        isAgy = isAgy,
+        hasThoughtOption = thoughtOpt != null,
+        acpEfforts = acpEfforts,
+        modelId = modelId,
+        model = model,
         extraCustomEfforts = settings.customReasoningEfforts,
         extraCustomTiers = settings.customServiceTiers,
-    )?.reasoningEfforts().orEmpty()
-    val baseEfforts = when {
-        customProvider != null && !isAgy && customProvider.hasExplicitEfforts(modelId) -> providerEfforts
-        customProvider != null && !isAgy && thoughtOpt != null -> acpMaterialEfforts
-        customProvider != null -> providerEfforts
-        builtin -> model?.reasoningEfforts().orEmpty()
-        isAgy -> model?.efforts.orEmpty().ifEmpty { acpEfforts }
-        acpEfforts.isNotEmpty() -> acpEfforts
-        else -> model?.efforts.orEmpty()
-    }
+    )
     val stalePersistent = key.engine.isCodexFamily && state?.effort == "persistent" && "persistent" !in baseEfforts
     val explicitEffort = normalizeEffortValue(state?.effort)
     val currentEffort = if (explicitEffort.equals("off", ignoreCase = true) &&
@@ -868,9 +896,10 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
             customItems = settings.customReasoningEfforts,
             onAdd = { raw ->
                 val added = app.settings.addCustomReasoningEffort(raw)
-                if (customProvider != null && modelId.isNotBlank() && customProvider.hasExplicitEfforts(modelId)) {
+                val explicitKey = customProvider?.explicitEffortsKey(modelId)
+                if (customProvider != null && explicitKey != null) {
                     val nextEfforts = (customProvider.reasoningEffortsFor(modelId) + added).distinct()
-                    app.settings.saveProvider(customProvider.copy(modelEfforts = customProvider.modelEfforts + (modelId to nextEfforts)))
+                    app.settings.saveProvider(customProvider.copy(modelEfforts = customProvider.modelEfforts + (explicitKey to nextEfforts)))
                 }
                 repo.setEffort(key, added)
                 app.conversations.notify("已添加并切换推理强度：$added")

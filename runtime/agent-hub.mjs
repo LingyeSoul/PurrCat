@@ -449,7 +449,8 @@ function isMiniMaxEngine(idOrManifest) {
 
 /** Engines whose app-facing model ids are rewritten for a provider-qualified wire model. */
 function supportsGatewayProviderModels(idOrManifest) {
-  return isUnifiedGatewayEngine(idOrManifest) || isKimiEngine(idOrManifest) || isMiniMaxEngine(idOrManifest);
+  return isUnifiedGatewayEngine(idOrManifest) || isKimiEngine(idOrManifest) ||
+    isMiniMaxEngine(idOrManifest) || isPiEngine(idOrManifest);
 }
 
 function isAgyEngine(idOrManifest) {
@@ -3199,6 +3200,8 @@ const UNIFIED_GATEWAY_PROVIDER_PREFIX = "solbraid";
 const UNIFIED_GATEWAY_REF_RE = new RegExp(`^${UNIFIED_GATEWAY_PROVIDER_PREFIX}-[a-z0-9][a-z0-9_-]*/`);
 
 function gatewayProviderPrefix(agentId, providerId) {
+  // PiRpcDriver's isolated models.json always registers the local provider under "galiais".
+  if (isPiEngine(agentId)) return "galiais/";
   const key = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}`;
   return isMiniMaxEngine(agentId) ? `${MINIMAX_CUSTOM_PROVIDER_PREFIX}${key}/` : `${key}/`;
 }
@@ -8914,19 +8917,30 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const created = await drv.newSession();
           remoteSessionId = created?.sessionId || null;
           availableCommands = Array.isArray(created?.commands) ? created.commands : [];
-          if (Array.isArray(created?.models?.availableModels)) availableModels = created.models.availableModels;
-          if (Array.isArray(created?.configOptions)) configOptions = created.configOptions;
-          currentModel = created?.models?.currentModelId || params.model || null;
+          const piProviderId = params.provider?.id || null;
+          if (Array.isArray(created?.models?.availableModels)) {
+            availableModels = normalizeGatewayModels(m.id, piProviderId, created.models.availableModels);
+          }
+          if (Array.isArray(created?.configOptions)) {
+            const normalized = normalizeConfigOptionsForAgent(m.id, piProviderId, created.configOptions);
+            configOptions = normalized.configOptions;
+            if (Object.keys(normalized.aliases).length) acpConfigAliases = normalized.aliases;
+          }
+          currentModel = toAppModel(m.id, piProviderId, created?.models?.currentModelId) || params.model || null;
           defaultModel = currentModel;
           currentMode = requestedMode || "default";
           if (params.model && params.model !== currentModel) {
             const setRes = await drv.setModel(remoteSessionId, params.model).catch(() => null);
-            if (setRes?.modelId) currentModel = setRes.modelId;
+            if (setRes?.modelId) currentModel = toAppModel(m.id, piProviderId, setRes.modelId) || params.model;
             else currentModel = params.model;
           }
           if (explicitEffort) {
             const cfgRes = await drv.setConfigOption(remoteSessionId, "thought_level", explicitEffort).catch(() => null);
-            if (Array.isArray(cfgRes?.configOptions)) configOptions = cfgRes.configOptions;
+            if (Array.isArray(cfgRes?.configOptions)) {
+              const normalized = normalizeConfigOptionsForAgent(m.id, piProviderId, cfgRes.configOptions);
+              configOptions = normalized.configOptions;
+              if (Object.keys(normalized.aliases).length) acpConfigAliases = normalized.aliases;
+            }
           }
         } else if (m.protocol === "plugin-driver") {
           const rawModels = await pluginKernel.listPluginDriverModels(m.driverId || m.id).catch(() => []);
@@ -9070,9 +9084,15 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const found = await collectSessionBrainPlans(record.remoteSessionId, null, agentId).catch(() => []);
         brainPlans = found.filter(p => !existingPaths.has(p.path));
       }
+      const responseModel = toAppModel(agentId, record.providerId, record.model);
+      const responseAvailableModels = normalizeGatewayModels(agentId, record.providerId, record.availableModels);
+      const responseConfigOptions = normalizeGatewayConfigOptions(agentId, record.providerId, record.configOptions);
       const result = {
         session: {
           ...record,
+          ...(typeof responseModel === "string" ? {model: responseModel} : {}),
+          ...(Array.isArray(responseAvailableModels) ? {availableModels: responseAvailableModels} : {}),
+          ...(Array.isArray(responseConfigOptions) ? {configOptions: responseConfigOptions} : {}),
           title: sessionTitle(record),
           messages,
           driverName: record.driverName || m?.name || null,
